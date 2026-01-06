@@ -1,0 +1,33 @@
+title: PowerShell Encoded Command Detection
+id: sentinel-001
+status: stable
+description: Detects encoded PowerShell commands that may indicate payload execution
+author: Sentinel EDR
+tags:
+  - attack.execution
+  - attack.t1059.001
+logsource:
+  category: process_creation
+  product: sentinel
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'pwsh.exe'
+    process.cmdline|contains|all:
+      - '-e'
+      - '-enc'
+  condition: selection
+fields:
+  - process.pid
+  - process.cmdline
+  - process.path
+  - process.username
+falsepositives:
+  - Administrative scripts
+  - CI/CD pipelines
+level: high
+actions:
+  - type: alert
+  - type: quarantine
+    enabled: false

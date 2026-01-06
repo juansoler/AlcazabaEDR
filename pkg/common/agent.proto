@@ -1,0 +1,148 @@
+syntax = "proto3";
+
+package agent;
+
+option go_package = "sentinel/pkg/common";
+
+// Event types supported by the system
+enum EventType {
+    EVENT_TYPE_UNSPECIFIED = 0;
+    EVENT_TYPE_PROCESS = 1;
+    EVENT_TYPE_NETWORK = 2;
+    EVENT_TYPE_RESOURCE = 3;
+    EVENT_TYPE_HASH = 4;
+}
+
+// Process event information
+message ProcessEvent {
+    int32 pid = 1;
+    string name = 2;
+    string path = 3;
+    string command_line = 4;
+    string parent_name = 5;
+    int32 parent_pid = 6;
+    string user = 7;
+    int64 timestamp = 8;
+    string hash = 9;
+    int32 session_id = 10;
+}
+
+// Network event information
+message NetworkEvent {
+    string protocol = 1;
+    string local_address = 2;
+    int32 local_port = 3;
+    string remote_address = 4;
+    int32 remote_port = 5;
+    string state = 6;
+    int32 pid = 7;
+    string process_name = 8;
+    int64 timestamp = 9;
+}
+
+// Resource usage event
+message ResourceEvent {
+    int32 pid = 1;
+    string process_name = 2;
+    double cpu_percent = 3;
+    int64 memory_bytes = 4;
+    int64 timestamp = 5;
+    int32 thread_count = 6;
+    int64 handle_count = 7;
+}
+
+// File hash event
+message HashEvent {
+    string file_path = 1;
+    string md5 = 2;
+    string sha1 = 3;
+    string sha256 = 4;
+    int64 file_size = 5;
+    string process_name = 6;
+    int32 pid = 7;
+    int64 timestamp = 8;
+}
+
+// Unified event structure
+message Event {
+    string event_id = 1;
+    string host_id = 2;
+    EventType event_type = 3;
+    int64 timestamp = 4;
+    oneof event_data {
+        ProcessEvent process = 5;
+        NetworkEvent network = 6;
+        ResourceEvent resource = 7;
+        HashEvent hash = 8;
+    }
+}
+
+// Agent registration message
+message AgentRegistration {
+    string host_id = 1;
+    string hostname = 2;
+    string os = 3;
+    string arch = 4;
+    string version = 5;
+    map<string, string> metadata = 6;
+}
+
+// Heartbeat message
+message Heartbeat {
+    string host_id = 1;
+    int64 timestamp = 2;
+    map<string, string> status = 3;
+}
+
+// Action from server to agent
+message Action {
+    string action_id = 1;
+    string action_type = 2; // "kill", "quarantine", "isolate", "collect"
+    bytes parameters = 3;
+    bool dry_run = 4;
+    string reason = 5;
+}
+
+// Action response from agent to server
+message ActionResult {
+    string action_id = 1;
+    bool success = 2;
+    string error_message = 3;
+    bytes result = 4;
+    int64 timestamp = 5;
+}
+
+// Agent to server streaming service
+service AgentService {
+    // Bidirectional streaming for events and actions
+    rpc Stream(stream Event) returns (stream Action);
+    
+    // One-way event streaming
+    rpc SendEvents(stream Event) returns (SendEventsResponse);
+    
+    // Get pending actions
+    rpc GetActions(AgentRegistration) returns (stream Action);
+    
+    // Register agent
+    rpc Register(AgentRegistration) returns (RegisterResponse);
+    
+    // Send heartbeat
+    rpc SendHeartbeat(Heartbeat) returns (HeartbeatResponse);
+}
+
+// Response messages
+message SendEventsResponse {
+    int32 events_received = 1;
+    string status = 2;
+}
+
+message RegisterResponse {
+    bool success = 1;
+    string message = 2;
+    string server_version = 3;
+}
+
+message HeartbeatResponse {
+    bool success = 1;
+    int64 timestamp = 2;
+}
