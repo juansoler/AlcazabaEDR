@@ -26,9 +26,7 @@ elastic-restart:
 	docker compose -f docker-compose.elastic.yml restart
 
 # Build commands
-build-agent-linux:
-	GOOS=linux GOARCH=amd64 go build -o bin/sentinel-agent-linux ./cmd/agent
-
+# Note: the agent is Windows-only (uses Windows APIs). There is no Linux agent build.
 build-agent-windows:
 	GOOS=windows GOARCH=amd64 go build -o bin/sentinel-agent-windows.exe ./cmd/agent
 
@@ -103,8 +101,7 @@ deps:
 help:
 	@echo "Sentinel EDR - Build Commands"
 	@echo "============================"
-	@echo "build-agent         - Build agent for current platform"
-	@echo "build-agent-linux   - Build agent for Linux"
+	@echo "build-agent         - Build agent for current platform (Windows only)"
 	@echo "build-agent-windows - Build agent for Windows"
 	@echo "build-server        - Build server"
 	@echo "build-ui            - Build Next.js UI"

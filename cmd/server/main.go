@@ -65,8 +65,11 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
+// version is injected at build time via -ldflags "-X main.version=x.y.z".
+var version = "dev"
+
 func main() {
-	log.Println("Starting Sentinel Server with Detection Engine and mTLS...")
+	log.Printf("Starting Sentinel Server %s with Detection Engine and mTLS...", version)
 
 	// Read configuration from environment variables with defaults
 	clickhouseDSN := getEnv("CLICKHOUSE_DSN", "tcp://clickhouse:9000?username=sentinel&password=sentinel&database=sentinel")

@@ -36,6 +36,9 @@ var (
 	agentTray  *AgentTrayUI
 )
 
+// version is injected at build time via -ldflags "-X main.version=x.y.z".
+var version = "dev"
+
 type AgentTrayUI struct {
 	ConnectedItem *systray.MenuItem
 	StatusItem    *systray.MenuItem
@@ -82,7 +85,7 @@ func onSystrayReady() {
 		StatusItem:    systray.AddMenuItem("Status: Starting...", "Agent status"),
 		AgentIDItem:   systray.AddMenuItem("Agent ID: ...", "Agent identifier"),
 		EventsItem:    systray.AddMenuItem("Events sent: 0", "Event counter"),
-		VersionItem:   systray.AddMenuItem("Version: 1.0.0", "Agent version"),
+		VersionItem:   systray.AddMenuItem("Version: "+version, "Agent version"),
 	}
 
 	agentTray.ConnectedItem.Disable()
@@ -182,7 +185,7 @@ func runAgent() {
 		Hostname: hostname,
 		Os:       "windows",
 		Arch:     "amd64",
-		Version:  "1.0.0",
+		Version:  version,
 		Metadata: map[string]string{
 			"platform": "windows",
 		},
@@ -198,7 +201,7 @@ func runAgent() {
 	updateTrayConnected(true)
 	updateTrayStatus("Running")
 	updateTrayAgentID(hostID)
-	updateTrayVersion("1.0.0")
+	updateTrayVersion(version)
 
 	stream, err := client.Stream(ctx)
 	if err != nil {

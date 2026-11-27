@@ -7,8 +7,7 @@ This file provides guidelines for AI coding agents working on this codebase.
 ### Core Commands
 ```bash
 make build              # Build all components (agent, server, UI)
-make build-agent        # Build agent for current platform
-make build-agent-linux  # Build Linux agent
+make build-agent        # Build agent (Windows only - uses Windows APIs)
 make build-agent-windows # Build Windows agent
 make build-server       # Build server
 make build-ui           # Build Next.js UI
@@ -18,6 +17,16 @@ make test-server        # Run server tests
 make lint               # Run golangci-lint
 make clean              # Clean build artifacts
 ```
+
+### CI/CD (GitHub Actions)
+- `.github/workflows/ci.yml` - On push/PR to main: gofmt, vet, build, tests
+  (server packages on Linux, agent on Windows), UI build, Docker image build
+- `.github/workflows/release.yml` - On tag `v*`: verify, cross-compile
+  binaries (agent Windows, server Linux/Windows, simulator), SHA256 checksums,
+  push Docker image to GHCR (`ghcr.io/<owner>/alcazabaedr-server`), and create
+  a GitHub Release with artifacts and generated notes
+- Version is injected at build time: `-ldflags "-X main.version=<tag>"`
+- To cut a release: `git tag v1.0.0 && git push origin v1.0.0`
 
 ### Development Commands
 ```bash

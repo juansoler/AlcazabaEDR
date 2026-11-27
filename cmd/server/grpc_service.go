@@ -262,7 +262,7 @@ func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.R
 	return &pb.RegisterResponse{
 		Success:       true,
 		Message:       "Agent registered successfully",
-		ServerVersion: "1.0.0",
+		ServerVersion: version,
 	}, nil
 }
 

@@ -1,0 +1,112 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+# Cancel older runs of the same ref
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # Server-side packages are cross-platform: build and test on Linux.
+  server:
+    name: Server (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting
+        run: |
+          FILES=$(gofmt -l ./pkg ./cmd)
+          if [ -n "$FILES" ]; then
+            echo "Files not formatted with gofmt:"
+            echo "$FILES"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./pkg/server/... ./pkg/common/... ./cmd/server ./cmd/attack_simulator
+
+      - name: Build
+        run: go build ./pkg/server/... ./pkg/common/... ./cmd/server ./cmd/attack_simulator
+
+      - name: Test
+        run: go test ./pkg/server/... -cover
+
+  # The agent and its collectors use Windows APIs: build and test on Windows.
+  agent:
+    name: Agent (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Build all
+        run: go build ./...
+
+      - name: Test
+        run: go test ./pkg/... -cover
+
+      - name: Build agent binary
+        run: go build -o bin/sentinel-agent-windows-amd64.exe ./cmd/agent
+
+      - name: Upload agent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-agent-windows-amd64
+          path: bin/sentinel-agent-windows-amd64.exe
+          retention-days: 7
+
+  ui:
+    name: UI (Next.js)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: ui
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+  # Docker image must always build (it is what gets deployed)
+  docker:
+    name: Docker image
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Build server image
+        run: docker build -f Dockerfile.server -t sentinel-server:ci .

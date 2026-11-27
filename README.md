@@ -96,6 +96,28 @@ make lint
 go run scripts/generate_certs.go
 ```
 
+## CI/CD and Releases
+
+GitHub Actions builds and tests every push to `main` (`.github/workflows/ci.yml`).
+
+To publish a release, push a semver tag:
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The release workflow (`.github/workflows/release.yml`) then:
+
+1. Verifies builds and tests pass
+2. Cross-compiles `sentinel-agent-windows-amd64.exe`,
+   `sentinel-server-linux-amd64`, `sentinel-server-windows-amd64.exe` and the
+   attack simulator, with the tag injected as version (`-X main.version`)
+3. Generates SHA256 checksums
+4. Builds and pushes the server image to
+   `ghcr.io/<owner>/alcazabaedr-server:<version>` (plus `latest`)
+5. Creates a GitHub Release with all artifacts and auto-generated notes
+
 ## Detection Rules
 
 Currently implements automated detection for:
