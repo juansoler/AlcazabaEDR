@@ -191,24 +191,36 @@ func TestProcessCollector_DetectChanges(t *testing.T) {
 ```
 sentinel/
 ├── cmd/
-│   ├── agent/main.go
-│   └── server/main.go
+│   ├── agent/            # Agent entrypoint (main_windows.go)
+│   ├── server/           # Server entrypoint, split by concern:
+│   │   ├── main.go          # Startup/wiring only
+│   │   ├── grpc_service.go  # AgentService gRPC (Stream, Register, Heartbeat)
+│   │   ├── http_api.go      # REST routes (gin)
+│   │   ├── ws_hub.go        # WebSocket hub + origin-checked upgrader
+│   │   ├── auth.go          # X-API-Key middleware
+│   │   └── response_api.go  # Threat response endpoints
+│   ├── attack_simulator/ # Test event generator (uses SENTINEL_API_KEY)
+│   └── test/             # Manual test scripts (//go:build ignore)
 ├── pkg/
 │   ├── agent/
 │   │   ├── collectors/    # Process, network, hash, resource
-│   │   ├── normalizer/    # Event normalization
-│   │   ├── queue/         # Encrypted disk queue
-│   │   ├── transport/     # gRPC client
-│   │   └── actions/       # Action handlers
+│   │   └── platform/      # Platform helpers
 │   ├── server/
-│   │   ├── ingest/        # gRPC server
-│   │   ├── storage/       # ClickHouse, PostgreSQL
-│   │   ├── detection/     # Sigma, YARA, heuristics
+│   │   ├── actions/       # Action execution + audit
 │   │   ├── alerts/        # Alert generation
-│   │   ├── response/      # Action orchestration
-│   │   └── enrichment/    # Open-source intelligence
+│   │   ├── detection/     # Sigma, YARA, heuristics
+│   │   ├── enrichment/    # Threat intel (AbuseIPDB, GreyNoise)
+│   │   ├── pipeline/      # Layered filtering: dedup, baseline, scoring, correlation
+│   │   ├── response/      # Response orchestration (quarantine, allowlist)
+│   │   ├── storage/       # ClickHouse, PostgreSQL
+│   │   ├── telemetry/     # Elastic providers
+│   │   └── threatintel/   # IOC manager
 │   └── common/            # Shared types, proto
 ├── ui/                    # Next.js application
+│   └── src/
+│       ├── app/           # page.tsx (orchestration only)
+│       ├── components/    # Views, modals, cards
+│       └── lib/           # api.ts (apiFetch + X-API-Key), types.ts, utils.ts
 ├── rules/
 │   ├── sigma/            # Detection rules
 │   └── yara/             # YARA rules
@@ -232,18 +244,31 @@ sentinel/
 
 ## API Conventions
 
+### Authentication
+- All `/api/v1/*` endpoints require the `X-API-Key` header (except `/health`)
+- Key comes from `SENTINEL_API_KEY` env var; if unset, a random key is
+  generated and logged at server startup (dev mode)
+- WebSocket clients pass it as `?api_key=` query param
+- The UI reads `NEXT_PUBLIC_API_KEY`; all fetches go through `src/lib/api.ts`
+
 ### REST Endpoints
 - `GET /api/v1/alerts` - List alerts
-- `POST /api/v1/actions/kill` - Kill process
-- `POST /api/v1/actions/quarantine` - Quarantine file
+- `POST /api/v1/alerts/:id/action` - Execute response action on alert
+- `GET /api/v1/quarantine` - List quarantined files
+- `GET /api/v1/allowlist` - List allowlist entries
+- `DELETE /api/v1/data/clear` - Clear all data (requires `?confirm=CLEAR_ALL_DATA`)
 
 ### gRPC (Agent-Server)
-- `SendEvents` - Stream events from agent
-- `GetActions` - Get pending actions
-- `Heartbeat` - Health check
+- `Stream` - Bidirectional: agent sends events, server pushes actions
+- `SendEvents` - Stream events from agent (one-way)
+- `Register` - Agent registration
+- `SendHeartbeat` - Health check
+- `GetActions` - Deprecated (returns Unimplemented; use Stream)
+- mTLS required by default; `GRPC_INSECURE=true` for local dev only
 
 ### WebSocket
 - `WS /api/v1/ws/alerts` - Real-time alert streaming
+- Origin checked against `CORS_ORIGINS`
 
 ## Common Patterns
 

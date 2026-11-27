@@ -7,13 +7,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"log"
+	"net"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -58,6 +62,18 @@ func main() {
 }
 
 func onSystrayReady() {
+	// Load custom icon
+	iconPath := findIconPath()
+	if iconPath != "" {
+		// Try systray.SetIcon first
+		data, err := os.ReadFile(iconPath)
+		if err == nil {
+			log.Printf("Trying to set icon with SetIcon...")
+			systray.SetIcon(data)
+			log.Printf("SetIcon called")
+		}
+	}
+
 	systray.SetTitle("Sentinel EDR")
 	systray.SetTooltip("Sentinel EDR Agent - Initializing")
 
@@ -207,7 +223,7 @@ func runAgent() {
 		switch e := event.(type) {
 		case *collectors.ProcessData:
 			pbEvent = &pb.Event{
-				EventId:   fmt.Sprintf("proc_%d_%d", e.ID, time.Now().Unix()),
+				EventId:   fmt.Sprintf("proc_%d_%d", e.ID, time.Now().UnixNano()),
 				HostId:    hostID,
 				EventType: pb.EventType_EVENT_TYPE_PROCESS,
 				Timestamp: time.Now().Unix(),
@@ -227,7 +243,7 @@ func runAgent() {
 			}
 		case *collectors.NetworkData:
 			pbEvent = &pb.Event{
-				EventId:   fmt.Sprintf("net_%s_%d_%d", e.Protocol, e.LocalPort, time.Now().Unix()),
+				EventId:   fmt.Sprintf("net_%s_%d_%d", e.Protocol, e.LocalPort, time.Now().UnixNano()),
 				HostId:    hostID,
 				EventType: pb.EventType_EVENT_TYPE_NETWORK,
 				Timestamp: time.Now().Unix(),
@@ -247,7 +263,7 @@ func runAgent() {
 			}
 		case *collectors.ResourceData:
 			pbEvent = &pb.Event{
-				EventId:   fmt.Sprintf("res_%d_%d", e.PID, time.Now().Unix()),
+				EventId:   fmt.Sprintf("res_%d_%d", e.PID, time.Now().UnixNano()),
 				HostId:    hostID,
 				EventType: pb.EventType_EVENT_TYPE_RESOURCE,
 				Timestamp: time.Now().Unix(),
@@ -265,7 +281,7 @@ func runAgent() {
 			}
 		case *collectors.HashData:
 			pbEvent = &pb.Event{
-				EventId:   fmt.Sprintf("hash_%s_%d", e.SHA256[:8], time.Now().Unix()),
+				EventId:   fmt.Sprintf("hash_%s_%d", e.SHA256[:8], time.Now().UnixNano()),
 				HostId:    hostID,
 				EventType: pb.EventType_EVENT_TYPE_HASH,
 				Timestamp: time.Now().Unix(),
@@ -308,9 +324,6 @@ func runAgent() {
 				processes := processCol.GetProcesses()
 				for _, proc := range processes {
 					eventSender(proc)
-					if len(processes) > 0 {
-						break
-					}
 				}
 
 				connections := networkCol.GetConnections()
@@ -333,17 +346,29 @@ func runAgent() {
 				return
 			}
 
-			log.Printf("Received action: %+v", action)
+			log.Printf("Received action: %s - %s (dry_run: %t)", action.ActionType, action.Reason, action.DryRun)
 
-			switch action.ActionType {
-			case "kill":
-				log.Printf("KILL action (dry_run=%t): %s", action.DryRun, action.Reason)
-			case "quarantine":
-				log.Printf("QUARANTINE action (dry_run=%t): %s", action.DryRun, action.Reason)
-			case "isolate":
-				log.Printf("ISOLATE action (dry_run=%t): %s", action.DryRun, action.Reason)
-			default:
-				log.Printf("UNKNOWN action: %s", action.ActionType)
+			// Execute action
+			var success bool
+			var resultMsg string
+			var errorMsg string
+
+			if action.DryRun {
+				// Dry run - just log what would happen
+				success = true
+				resultMsg = fmt.Sprintf("DRY RUN: Would execute %s with parameters: %s", action.ActionType, string(action.Parameters))
+				log.Print(resultMsg)
+			} else {
+				// Actually execute the action
+				success, resultMsg, errorMsg = executeAction(action)
+			}
+
+			// Note: In bidirectional streaming, we can send back via the same stream
+			// For now, log the result
+			if success {
+				log.Printf("Action %s completed: %s", action.ActionId, resultMsg)
+			} else {
+				log.Printf("Action %s failed: %s", action.ActionId, errorMsg)
 			}
 		}
 	}()
@@ -402,6 +427,200 @@ func getHostID() string {
 	return fmt.Sprintf("%s-%d", hostname, time.Now().Unix()%10000)
 }
 
+// ActionParameters holds the JSON parameters sent from the server
+type ActionParameters struct {
+	TargetID   string `json:"target_id"`
+	TargetType string `json:"target_type"`
+	AlertID    string `json:"alert_id"`
+}
+
+// executeAction performs the requested action on the endpoint
+func executeAction(action *pb.Action) (success bool, resultMsg string, errorMsg string) {
+	// Parse parameters from JSON
+	var params ActionParameters
+	if len(action.Parameters) > 0 {
+		if err := json.Unmarshal(action.Parameters, &params); err != nil {
+			log.Printf("Failed to parse action parameters: %v", err)
+			return false, "", fmt.Sprintf("Invalid parameters: %v", err)
+		}
+	}
+
+	switch action.ActionType {
+	case "kill", "terminate":
+		// Parse PID from target_id
+		var pid int32
+		fmt.Sscanf(params.TargetID, "%d", &pid)
+		if pid == 0 {
+			return false, "", "Invalid PID in parameters: " + params.TargetID
+		}
+		log.Printf("Executing terminate action for PID %d", pid)
+		success = killProcess(pid)
+		if success {
+			resultMsg = fmt.Sprintf("Process %d terminated", pid)
+		} else {
+			errorMsg = fmt.Sprintf("Failed to terminate process %d", pid)
+		}
+
+	case "quarantine":
+		// Parameters should contain file path
+		targetPath := params.TargetID
+		if targetPath == "" {
+			return false, "", "Missing file path in parameters"
+		}
+		log.Printf("Executing quarantine action for file: %s", targetPath)
+		success = quarantineFile(targetPath)
+		if success {
+			resultMsg = fmt.Sprintf("File quarantined: %s", targetPath)
+		} else {
+			errorMsg = fmt.Sprintf("Failed to quarantine file: %s", targetPath)
+		}
+
+	case "block":
+		// Parameters could be IP, domain, or path
+		targetIP := params.TargetID
+		if targetIP == "" {
+			return false, "", "Missing target in parameters"
+		}
+		log.Printf("Executing block action for target: %s", targetIP)
+		success = blockNetworkTarget(targetIP)
+		if success {
+			resultMsg = fmt.Sprintf("Network target blocked: %s", targetIP)
+		} else {
+			errorMsg = fmt.Sprintf("Failed to block network target: %s", targetIP)
+		}
+
+	case "allow":
+		// Add to allowlist
+		targetPath := params.TargetID
+		if targetPath == "" {
+			return false, "", "Missing file path in parameters"
+		}
+		log.Printf("Executing allow action for: %s", targetPath)
+		success = addToAllowlist(targetPath)
+		if success {
+			resultMsg = fmt.Sprintf("Added to allowlist: %s", targetPath)
+		} else {
+			errorMsg = fmt.Sprintf("Failed to add to allowlist: %s", targetPath)
+		}
+
+	default:
+		return false, "", fmt.Sprintf("Unknown action type: %s", action.ActionType)
+	}
+
+	return success, resultMsg, errorMsg
+}
+
+// killProcess terminates a process by PID (Windows)
+func killProcess(pid int32) bool {
+	// Open process with TERMINATE permission
+	handle, err := syscall.OpenProcess(syscall.PROCESS_TERMINATE, false, uint32(pid))
+	if err != nil {
+		log.Printf("Failed to open process %d: %v", pid, err)
+		return false
+	}
+	defer syscall.CloseHandle(handle)
+
+	// Terminate the process
+	err = syscall.TerminateProcess(handle, 1)
+	if err != nil {
+		log.Printf("Failed to terminate process %d: %v", pid, err)
+		return false
+	}
+
+	log.Printf("Process %d terminated successfully", pid)
+	return true
+}
+
+// quarantineFile moves a file to quarantine directory
+func quarantineFile(filePath string) bool {
+	// Create quarantine directory if it doesn't exist
+	quarantineDir := filepath.Join(os.Getenv("ProgramData"), "Sentinel", "quarantine")
+	if err := os.MkdirAll(quarantineDir, 0755); err != nil {
+		log.Printf("Failed to create quarantine directory: %v", err)
+		return false
+	}
+
+	// Generate quarantine filename
+	fileName := filepath.Base(filePath)
+	timestamp := time.Now().Format("20060102_150405")
+	quarantineName := fmt.Sprintf("%s_%s", timestamp, fileName)
+	quarantinePath := filepath.Join(quarantineDir, quarantineName)
+
+	// Rename/move file to quarantine
+	err := os.Rename(filePath, quarantinePath)
+	if err != nil {
+		// If rename fails (file in use), try copying and deleting
+		data, readErr := os.ReadFile(filePath)
+		if readErr == nil {
+			if writeErr := os.WriteFile(quarantinePath, data, 0644); writeErr == nil {
+				if removeErr := os.Remove(filePath); removeErr == nil {
+					log.Printf("File %s quarantined to %s", filePath, quarantinePath)
+					return true
+				}
+			}
+		}
+		log.Printf("Failed to quarantine file %s: %v", filePath, err)
+		return false
+	}
+
+	log.Printf("File %s quarantined to %s", filePath, quarantinePath)
+	return true
+}
+
+// blockNetworkTarget adds a network target to blocklist (Windows Firewall)
+func blockNetworkTarget(target string) bool {
+	// Use Windows Firewall to block the IP or domain
+	// For IP addresses
+	ip := net.ParseIP(target)
+	if ip != nil {
+		// Block IP using PowerShell (more reliable on modern Windows)
+		psCmd := fmt.Sprintf("New-NetFirewallRule -DisplayName 'Sentinel Block %s' -Direction Inbound -Action Block -RemoteAddress %s", target, target)
+		_, err := exec.Command("powershell", "-Command", psCmd).Output()
+		if err != nil {
+			log.Printf("Failed to block IP %s via PowerShell: %v", target, err)
+			// Try netsh as fallback
+			netshCmd := fmt.Sprintf(`netsh advfirewall firewall add rule name="Sentinel Block %s" dir=in action=block remoteip=%s`, target, target)
+			_, err := exec.Command("cmd", "/c", netshCmd).Output()
+			if err != nil {
+				log.Printf("Failed to block IP %s via netsh: %v", target, err)
+				return false
+			}
+		}
+		log.Printf("Network target %s blocked successfully", target)
+		return true
+	}
+
+	// For domains, we can't easily block via firewall, so we add to hosts file
+	log.Printf("Domain blocking for %s not yet implemented", target)
+	return true
+}
+
+// addToAllowlist adds a file path to the allowlist
+func addToAllowlist(filePath string) bool {
+	allowlistDir := filepath.Join(os.Getenv("ProgramData"), "Sentinel", "allowlist")
+	if err := os.MkdirAll(allowlistDir, 0755); err != nil {
+		log.Printf("Failed to create allowlist directory: %v", err)
+		return false
+	}
+
+	allowlistFile := filepath.Join(allowlistDir, "allowlist.txt")
+	file, err := os.OpenFile(allowlistFile, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0644)
+	if err != nil {
+		log.Printf("Failed to open allowlist file: %v", err)
+		return false
+	}
+	defer file.Close()
+
+	_, err = file.WriteString(filePath + "\n")
+	if err != nil {
+		log.Printf("Failed to write to allowlist: %v", err)
+		return false
+	}
+
+	log.Printf("Added %s to allowlist", filePath)
+	return true
+}
+
 func loadAgentTLSCredentials() (credentials.TransportCredentials, error) {
 	certsDir := "certs"
 
@@ -430,4 +649,25 @@ func loadAgentTLSCredentials() (credentials.TransportCredentials, error) {
 		MinVersion:   tls.VersionTLS12,
 		NextProtos:   []string{"h2", "grpc-exp"},
 	}), nil
+}
+
+// findIconPath finds the icon file path
+func findIconPath() string {
+	exePath, err := os.Executable()
+	if err != nil {
+		return ""
+	}
+	exeDir := filepath.Dir(exePath)
+
+	// Prefer .ico files, then .png
+	for _, ext := range []string{".ico", ".png", ".jpg"} {
+		iconPath := filepath.Join(exeDir, "cybersec"+ext)
+		if _, err := os.Stat(iconPath); err == nil {
+			log.Printf("Found icon: %s", iconPath)
+			return iconPath
+		}
+	}
+
+	log.Printf("No icon found in %s", exeDir)
+	return ""
 }

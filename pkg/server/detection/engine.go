@@ -2,28 +2,35 @@ package detection
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"sync"
+	"time"
 
 	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/ml"
 )
 
 type MasterEngine struct {
-	sigmaEngine     *DetectionEngine
-	yaraEngine      *YaraEngine
-	heuristicEngine *HeuristicEngine
-	enabled         bool
-	alertChannel    chan Alert
-	mu              sync.RWMutex
+	sigmaEngine        *DetectionEngine
+	yaraEngine         *YaraEngine
+	heuristicEngine    *HeuristicEngine
+	mlClassifier       *ml.MalwareClassifier
+	mlFeatureExtractor *ml.FeatureExtractor
+	enabled            bool
+	alertChannel       chan Alert
+	mu                 sync.RWMutex
 }
 
 func NewMasterEngine() *MasterEngine {
 	return &MasterEngine{
-		sigmaEngine:     NewDetectionEngine(),
-		yaraEngine:      NewYaraEngine(),
-		heuristicEngine: NewHeuristicEngine(),
-		enabled:         true,
-		alertChannel:    make(chan Alert, 1000),
+		sigmaEngine:        NewDetectionEngine(),
+		yaraEngine:         NewYaraEngine(),
+		heuristicEngine:    NewHeuristicEngine(),
+		mlClassifier:       ml.NewMalwareClassifier(),
+		mlFeatureExtractor: ml.NewFeatureExtractor(),
+		enabled:            true,
+		alertChannel:       make(chan Alert, 1000),
 	}
 }
 
@@ -50,7 +57,7 @@ func (m *MasterEngine) Initialize() error {
 	return nil
 }
 
-func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event) ([]Alert, error) {
+func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]Alert, error) {
 	if !m.enabled {
 		return nil, nil
 	}
@@ -65,7 +72,7 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event) ([]Al
 		allAlerts = append(allAlerts, sigmaAlerts...)
 	}
 
-	yaraAlerts, err := m.yaraEngine.EvaluateEvent(ctx, event)
+	yaraAlerts, err := m.yaraEngine.EvaluateEvent(ctx, event, agentOS)
 	if err != nil {
 		log.Printf("YARA engine error: %v", err)
 	} else {
@@ -77,6 +84,12 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event) ([]Al
 		log.Printf("Heuristic engine error: %v", err)
 	} else {
 		allAlerts = append(allAlerts, heuristicAlerts...)
+	}
+
+	// ML Classification
+	mlAlert := m.evaluateWithML(event)
+	if mlAlert != nil {
+		allAlerts = append(allAlerts, *mlAlert)
 	}
 
 	// Send alerts to channel for processing
@@ -166,4 +179,103 @@ func boolToInt(b bool) int {
 		return 1
 	}
 	return 0
+}
+
+// evaluateWithML performs ML-based classification on events
+func (m *MasterEngine) evaluateWithML(event *pb.Event) *Alert {
+	if event == nil || m.mlClassifier == nil {
+		return nil
+	}
+
+	// Only evaluate process events with command line
+	if event.EventType != pb.EventType_EVENT_TYPE_PROCESS {
+		return nil
+	}
+
+	// Get process data
+	processData := event.GetProcess()
+	if processData == nil || processData.CommandLine == "" {
+		return nil
+	}
+
+	// Extract features for ML classification
+	data := map[string]interface{}{
+		"path":         processData.Path,
+		"command_line": processData.CommandLine,
+		"parent_name":  processData.ParentName,
+	}
+
+	features := m.mlFeatureExtractor.ExtractFeatures(data)
+	result := m.mlClassifier.Classify(features)
+
+	// Only create alert if ML detects malicious activity
+	if result.IsMalicious {
+		// Generate unique alert ID
+		alertID := fmt.Sprintf("ml-%d-%s", event.Timestamp, event.HostId)
+
+		alert := Alert{
+			ID:              alertID,
+			RuleID:          "ml-classifier-001",
+			RuleTitle:       "ML Classification: " + result.Reason,
+			Severity:        classifySeverityFromScore(result.Confidence),
+			Description:     result.Reason,
+			Category:        "ml",
+			Tags:            []string{"ml", "classifier"},
+			HostID:          event.HostId,
+			EventID:         event.EventId,
+			Timestamp:       time.Unix(event.Timestamp, 0),
+			Score:           result.Confidence * 100,
+			DetectionMethod: "ml",
+			DetectionType:   "machine_learning",
+		}
+
+		// Add MITRE techniques
+		alert.MitreTechniques = result.MITRETechniques
+
+		// Add indicators
+		indicators := []string{}
+		if features.SuspiciousImports > 0.3 {
+			indicators = append(indicators, "suspicious_imports")
+		}
+		if features.ProcessAPIs > 0.3 {
+			indicators = append(indicators, "process_apis")
+		}
+		if features.NetworkAPIs > 0.3 {
+			indicators = append(indicators, "network_apis")
+		}
+		if features.CryptoAPIs > 0.2 {
+			indicators = append(indicators, "crypto_apis")
+		}
+		if len(indicators) > 0 {
+			alert.Indicators = indicators
+		}
+
+		// Add score breakdown
+		alert.ScoreBreakdown = &ScoreBreakdown{
+			BaseScore:  50,
+			FinalScore: result.Confidence * 100,
+			Factors: []ScoreFactor{
+				{Name: "ML Confidence", Weight: result.Confidence, Description: "ML model confidence score"},
+				{Name: "Suspicious Imports", Weight: features.SuspiciousImports, Description: "Import analysis"},
+				{Name: "Process APIs", Weight: features.ProcessAPIs, Description: "Process manipulation indicators"},
+				{Name: "Network APIs", Weight: features.NetworkAPIs, Description: "Network communication indicators"},
+			},
+		}
+
+		log.Printf("ML Alert: %s (confidence: %.2f)", alert.RuleTitle, result.Confidence)
+		return &alert
+	}
+
+	return nil
+}
+
+func classifySeverityFromScore(score float64) string {
+	if score >= 0.8 {
+		return "critical"
+	} else if score >= 0.6 {
+		return "high"
+	} else if score >= 0.4 {
+		return "medium"
+	}
+	return "low"
 }

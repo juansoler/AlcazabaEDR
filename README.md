@@ -47,11 +47,22 @@ http://localhost:3002
 
 ## API Endpoints
 
-- `GET /health` - Health check
+All `/api/v1/*` endpoints require authentication via the `X-API-Key` header
+(see [Configuration](#configuration)). `/health` is open.
+
+- `GET /health` - Health check (no auth)
 - `GET /api/v1/stats` - System statistics
 - `GET /api/v1/agents` - Connected agents
 - `GET /api/v1/events` - Recent events
 - `GET /api/v1/alerts` - Security alerts
+- `GET /api/v1/quarantine` - Quarantined files
+- `GET /api/v1/allowlist` - Allowlist entries
+- `WS /api/v1/ws/alerts` - Real-time alerts (uses `?api_key=` query param)
+
+```bash
+# Example with authentication
+curl -H "X-API-Key: $SENTINEL_API_KEY" http://localhost:8080/api/v1/stats
+```
 
 ## Security Features
 
@@ -106,12 +117,18 @@ Agent (mTLS) → Server → Detection Engines → Alerts → Dashboard
 ### Environment Variables
 | Variable | Default | Description |
 |----------|---------|-------------|
-| SERVER_GRPC_PORT | 50051 | gRPC listening port |
-| SERVER_HTTP_PORT | 8080 | HTTP API port |
-| CLICKHOUSE_DSN | localhost:9000 | ClickHouse connection |
-| POSTGRES_DSN | localhost:5432 | PostgreSQL connection |
-| MTLS_CERT | /certs/server-cert.pem | Server TLS certificate |
-| MTLS_KEY | /certs/server-key.pem | Server TLS key |
+| GRPC_PORT | 50051 | gRPC listening port |
+| HTTP_PORT | 8080 | HTTP API port |
+| SENTINEL_API_KEY | (random, logged at startup) | API key for HTTP/WebSocket auth. Set explicitly in production |
+| GRPC_INSECURE | false | Set `true` to run gRPC without mTLS (dev only) |
+| CLICKHOUSE_DSN | tcp://clickhouse:9000?... | ClickHouse connection |
+| POSTGRES_DSN | postgresql://... | PostgreSQL connection |
+| CORS_ORIGINS | http://localhost:3002,... | Allowed origins (HTTP + WebSocket) |
+| MTLS_CERT_DIR | certs | Directory with server.crt/server.key/ca.crt |
+| NEXT_PUBLIC_API_KEY | - | UI: same value as SENTINEL_API_KEY |
+
+Copy `.env.example` to `.env` and set strong values for `SENTINEL_API_KEY`,
+`POSTGRES_PASSWORD` and `CLICKHOUSE_PASSWORD` before running Docker Compose.
 
 ### Agent Configuration
 ```yaml

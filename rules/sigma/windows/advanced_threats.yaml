@@ -1,0 +1,650 @@
+title: Living-off-the-Land PowerShell Execution
+id: sentinel-002
+status: stable
+description: Detects living-off-the-land binary (LOLBIN) abuse via PowerShell with suspicious patterns
+author: Sentinel EDR
+tags:
+  - attack.defense_evasion
+  - attack.t1218
+  - attack.execution
+  - attack.t1059.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'pwsh.exe'
+    process.command_line|contains:
+      - 'Invoke-Command'
+      - 'Invoke-Expression'
+      - 'Invoke-WebRequest'
+      - 'DownloadString'
+      - 'DownloadFile'
+      - 'Start-Process -FilePath'
+      - '-nop -w hidden -c'
+      - 'Bypass -NoProfile'
+      - 'Hidden -ExecBypass'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.path
+  - process.username
+falsepositives:
+  - Administrative scripts
+  - CI/CD pipelines
+  - Configuration management
+level: high
+actions:
+  - type: alert
+  - type: log
+---
+title: Process Injection Detection
+id: sentinel-003
+status: stable
+description: Detects process injection techniques commonly used by malware
+author: Sentinel EDR
+tags:
+  - attack.privilege_escalation
+  - attack.t1055
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'cmd.exe'
+      - 'rundll32.exe'
+      - 'regsvr32.exe'
+    process.command_line|contains:
+      - 'OpenProcess'
+      - 'VirtualAllocEx'
+      - 'WriteProcessMemory'
+      - 'CreateRemoteThread'
+      - 'NtCreateThreadEx'
+      - 'QueueUserAPC'
+      - 'ShellExecute'
+      - 'Inject.*-Process'
+      - ' Invoke-ReflectivePEInjection'
+      - 'Mavinject'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Debugging tools
+  - Some legitimate system tools
+level: high
+actions:
+  - type: alert
+  - type: quarantine
+    enabled: false
+---
+title: Account Manipulation for Persistence
+id: sentinel-004
+status: stable
+description: Detects attempts to create or modify accounts for persistence
+author: Sentinel EDR
+tags:
+  - attack.persistence
+  - attack.t1098
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'net.exe'
+      - 'net1.exe'
+    process.command_line|contains:
+      - 'user /add'
+      - 'group /add'
+      - 'localgroup /add'
+      - 'administrators /add'
+      - 'net user * * /add'
+      - 'New-LocalUser'
+      - 'Add-LocalGroupMember'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Active Directory administration
+  - New employee onboarding scripts
+level: high
+actions:
+  - type: alert
+---
+title: Registry Autorun Persistence
+id: sentinel-005
+status: stable
+description: Detects modifications to registry autorun keys for persistence
+author: Sentinel EDR
+tags:
+  - attack.persistence
+  - attack.t1547.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'reg.exe'
+      - 'powershell.exe'
+      - 'cmd.exe'
+    process.command_line|contains:
+      - 'HKCU\Software\Microsoft\Windows\CurrentVersion\Run'
+      - 'HKLM\Software\Microsoft\Windows\CurrentVersion\Run'
+      - 'HKCU\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+      - 'HKLM\Software\Microsoft\Windows\CurrentVersion\RunOnce'
+      - 'HKCU\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run'
+      - 'HKLM\Software\Wow6432Node\Microsoft\Windows\CurrentVersion\Run'
+      - 'CurrentVersion\RunOnceEx'
+      - 'Add-ItemProperty.*-Name.*-Value'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Some legitimate software installations
+level: medium
+actions:
+  - type: alert
+---
+title: Service Creation for Persistence
+id: sentinel-006
+status: stable
+description: Detects creation of new services for persistence
+author: Sentinel EDR
+tags:
+  - attack.persistence
+  - attack.t1543.003
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'sc.exe'
+      - 'powershell.exe'
+    process.command_line|contains:
+      - 'sc create'
+      - 'sc config'
+      - 'New-Service'
+      - 'Set-Service'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Legitimate software installations
+  - System administration scripts
+level: medium
+actions:
+  - type: alert
+---
+title: Lateral Movement via SMB
+id: sentinel-007
+status: stable
+description: Detects potential lateral movement via SMB protocols
+author: Sentinel EDR
+tags:
+  - attack.lateral_movement
+  - attack.t1021.002
+logsource:
+  category: network_connection
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'smb.exe'
+      - 'net.exe'
+      - 'powershell.exe'
+    process.command_line|contains:
+      - '\\*IPC$'
+      - 'net use \\'
+      - 'New-SmbMapping'
+      - 'Copy-Item \\'
+      - 'Invoke-Command -ComputerName'
+      - 'Enter-PSSession'
+  condition: selection
+fields:
+  - process.pid
+  - process.remote_address
+  - process.remote_port
+falsepositives:
+  - Administrative operations
+  - File sharing in normal workflow
+level: medium
+actions:
+  - type: alert
+---
+title: Data Exfiltration via HTTP
+id: sentinel-008
+status: stable
+description: Detects potential data exfiltration via HTTP POST requests
+author: Sentinel EDR
+tags:
+  - attack.exfiltration
+  - attack.t1041
+logsource:
+  category: network_connection
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'cmd.exe'
+      - 'curl.exe'
+      - 'wget.exe'
+    process.command_line|contains:
+      - 'Invoke-WebRequest.*-Method Post'
+      - 'curl.*-X POST'
+      - 'wget.*--post-file'
+      - 'UploadData'
+      - 'UploadString'
+      - 'exfil'
+      - 'exfiltration'
+      - 'curl.*--data-binary'
+  condition: selection
+fields:
+  - process.pid
+  - process.remote_address
+  - process.remote_port
+falsepositives:
+  - Legitimate API calls
+  - Cloud backup services
+level: high
+actions:
+  - type: alert
+---
+title: Encrypted Traffic Detection
+id: sentinel-009
+status: stable
+description: Detects processes establishing encrypted connections to suspicious endpoints
+author: Sentinel EDR
+tags:
+  - attack.command_and_control
+  - attack.t1071
+logsource:
+  category: network_connection
+  product: windows
+detection:
+  selection:
+    process.remote_port:
+      - 443
+      - 8443
+      - 9443
+  condition: selection
+fields:
+  - process.pid
+  - process.remote_address
+  - process.remote_port
+  - process.process_name
+level: low
+actions:
+  - type: log
+---
+title: DCOM Lateral Movement
+id: sentinel-010
+status: stable
+description: Detects DCOM-based lateral movement techniques
+author: Sentinel EDR
+tags:
+  - attack.lateral_movement
+  - attack.t1021.003
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'cmd.exe'
+    process.command_line|contains:
+      - 'Invoke-DCOM'
+      - 'Get-CimInstance.*Win32_DCOMApplication'
+      - 'ObjectInvoker'
+      - 'Marshal.*GetObject'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+falsepositives:
+  - Legitimate administrative scripts
+level: high
+actions:
+  - type: alert
+---
+title: LSASS Access for Credential Dumping
+id: sentinel-011
+status: stable
+description: Detects access to LSASS process commonly associated with credential dumping
+author: Sentinel EDR
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'lsass.exe'
+    process.parent_name:
+      - 'powershell.exe'
+      - 'cmd.exe'
+      - 'rundll32.exe'
+      - 'wininit.exe'
+  condition: selection
+fields:
+  - process.pid
+  - process.parent_pid
+  - process.username
+falsepositives:
+  - Local Security Authority service
+level: critical
+actions:
+  - type: alert
+  - type: terminate
+    enabled: true
+---
+title: Scheduled Task Creation via At
+id: sentinel-012
+status: stable
+description: Detects suspicious scheduled task creation patterns
+author: Sentinel EDR
+tags:
+  - attack.persistence
+  - attack.t1053
+logsource:
+  category: scheduled_task
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'at.exe'
+      - 'schtasks.exe'
+      - 'powershell.exe'
+    process.command_line|contains:
+      - 'schtasks /create'
+      - '/tn * /tr *'
+      - 'New-ScheduledTask'
+      - 'Register-ScheduledTask'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+falsepositives:
+  - Legitimate system administration
+level: medium
+actions:
+  - type: alert
+---
+title: LSASS Memory Dump via Procdump
+id: sentinel-013
+status: stable
+description: Detects procdump usage to dump LSASS memory
+author: Sentinel EDR
+tags:
+  - attack.credential_access
+  - attack.t1003.001
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'procdump.exe'
+      - 'procdump64.exe'
+    process.command_line|contains:
+      - 'lsass'
+      - '-ma'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Microsoft troubleshooting tools
+level: critical
+actions:
+  - type: alert
+---
+title: Remote Windows Management via WinRM
+id: sentinel-014
+status: stable
+description: Detects WinRM-based remote execution
+author: Sentinel EDR
+tags:
+  - attack.lateral_movement
+  - attack.t1021.006
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'winrm.cmd'
+      - 'powershell.exe'
+    process.command_line|contains:
+      - 'winrm quickconfig'
+      - 'Invoke-WSManAction'
+      - 'New-WSManInstance'
+      - 'Enter-PSSession'
+      - 'Invoke-Command.*-ComputerName'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+falsepositives:
+  - Legitimate remote administration
+level: medium
+actions:
+  - type: alert
+---
+title: Suspicious MSHTA Behavior
+id: sentinel-015
+status: stable
+description: Detects mshta.exe executing suspicious scripts
+author: Sentinel EDR
+tags:
+  - attack.defense_evasion
+  - attack.t1218.005
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'mshta.exe'
+    process.command_line|contains:
+      - 'javascript:'
+      - 'vbscript:'
+      - '.hta'
+      - 'downloadstring'
+      - 'GetObject'
+      - 'CreateObject'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Some enterprise applications
+level: high
+actions:
+  - type: alert
+---
+title: Regsvr32 Script Execution
+id: sentinel-016
+status: stable
+description: Detects regsvr32.exe executing suspicious COM scriptlets
+author: Sentinel EDR
+tags:
+  - attack.defense_evasion
+  - attack.t1218.010
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'regsvr32.exe'
+    process.command_line|contains:
+      - '/s /n /u'
+      - '/i:http'
+      - '/i:https'
+      - '.sct'
+      - 'scrobj.dll'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Some legitimate COM registrations
+level: high
+actions:
+  - type: alert
+---
+title: Bitsadmin Download Activity
+id: sentinel-017
+status: stable
+description: Detects suspicious Bitsadmin download activity
+author: Sentinel EDR
+tags:
+  - attack.command_and_control
+  - attack.t1197
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'bitsadmin.exe'
+    process.command_line|contains:
+      - '/transfer'
+      - '/create'
+      - '/addfile'
+      - '/setpriority'
+      - '/resume'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.remote_address
+falsepositives:
+  - Legitimate Windows updates
+  - Some enterprise applications
+level: medium
+actions:
+  - type: alert
+---
+title: SQL Injection Detection Pattern
+id: sentinel-018
+status: stable
+description: Detects potential SQL injection attempts in process arguments
+author: Sentinel EDR
+tags:
+  - attack.initial_access
+  - attack.t1190
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'sqlcmd.exe'
+      - 'sqlplus.exe'
+      - 'psql.exe'
+    process.command_line|contains:
+      - "' OR '1'='1"
+      - 'UNION SELECT'
+      - '--'
+      - 'DROP TABLE'
+      - 'xp_cmdshell'
+      - 'EXEC xp_'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+falsepositives:
+  - Database administration scripts
+level: high
+actions:
+  - type: alert
+---
+title: WMI Event Subscription Persistence
+id: sentinel-019
+status: stable
+description: Detects WMI event subscription creation for persistence
+author: Sentinel EDR
+tags:
+  - attack.persistence
+  - attack.t1546.003
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'cmd.exe'
+    process.command_line|contains:
+      - 'Register-WmiEvent'
+      - 'New-EventSubscriber'
+      - '__EventFilter'
+      - 'CommandLineEventConsumer'
+      - 'ActiveScriptEventConsumer'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Some legitimate monitoring scripts
+level: high
+actions:
+  - type: alert
+---
+title: Bypass UAC via FodHelper
+id: sentinel-020
+status: stable
+description: Detects UAC bypass via fodhelper.exe
+author: Sentinel EDR
+tags:
+  - attack.privilege_escalation
+  - attack.t1548.002
+logsource:
+  category: process_creation
+  product: windows
+detection:
+  selection:
+    process.name:
+      - 'powershell.exe'
+      - 'cmd.exe'
+    process.command_line|contains:
+      - 'fodhelper'
+      - 'computerdefaults'
+      - 'slui.exe'
+      - 'sysprep'
+      - 'change pk'
+      - 'dJoin'
+  condition: selection
+fields:
+  - process.pid
+  - process.command_line
+  - process.username
+falsepositives:
+  - Legitimate system operations
+level: high
+actions:
+  - type: alert

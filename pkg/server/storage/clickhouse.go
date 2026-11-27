@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
-	"strings"
 	"time"
 
 	_ "github.com/ClickHouse/clickhouse-go/v2"
@@ -17,44 +16,39 @@ type ClickHouseClient struct {
 }
 
 type EventRecord struct {
-	EventID   string    `db:"event_id"`
-	HostID    string    `db:"host_id"`
-	EventType string    `db:"event_type"`
-	Timestamp time.Time `db:"timestamp"`
+	EventID   string    `json:"event_id" db:"event_id"`
+	HostID    string    `json:"host_id" db:"host_id"`
+	EventType string    `json:"event_type" db:"event_type"`
+	Timestamp time.Time `json:"timestamp" db:"timestamp"`
 	// Process fields
-	PID         int    `db:"pid"`
-	Name        string `db:"name"`
-	Path        string `db:"path"`
-	CommandLine string `db:"command_line"`
-	ParentName  string `db:"parent_name"`
-	ParentPID   int    `db:"parent_pid"`
-	User        string `db:"user"`
-	Hash        string `db:"hash"`
-	SessionID   int    `db:"session_id"`
+	PID         int    `json:"pid" db:"pid"`
+	Name        string `json:"name" db:"name"`
+	Path        string `json:"path" db:"path"`
+	CommandLine string `json:"command_line" db:"command_line"`
+	ParentName  string `json:"parent_name" db:"parent_name"`
+	ParentPID   int    `json:"parent_pid" db:"parent_pid"`
+	User        string `json:"user" db:"user"`
+	Hash        string `json:"hash" db:"hash"`
+	SessionID   int    `json:"session_id" db:"session_id"`
 	// Network fields
-	Protocol           string `db:"protocol"`
-	LocalAddress       string `db:"local_address"`
-	LocalPort          int    `db:"local_port"`
-	RemoteAddress      string `db:"remote_address"`
-	RemotePort         int    `db:"remote_port"`
-	State              string `db:"state"`
-	NetworkPID         int    `db:"network_pid"`
-	NetworkProcessName string `db:"network_process_name"`
+	Protocol      string `json:"protocol" db:"protocol"`
+	LocalAddress  string `json:"local_address" db:"local_address"`
+	LocalPort     int    `json:"local_port" db:"local_port"`
+	RemoteAddress string `json:"remote_address" db:"remote_address"`
+	RemotePort    int    `json:"remote_port" db:"remote_port"`
+	State         string `json:"state" db:"state"`
+	ProcessName   string `json:"process_name" db:"process_name"`
 	// Resource fields
-	ResourcePID         int     `db:"resource_pid"`
-	ResourceProcessName string  `db:"resource_process_name"`
-	CPUPercent          float64 `db:"cpu_percent"`
-	MemoryBytes         int64   `db:"memory_bytes"`
-	ThreadCount         int     `db:"thread_count"`
-	HandleCount         int64   `db:"handle_count"`
+	CPUPercent  float64 `json:"cpu_percent" db:"cpu_percent"`
+	MemoryBytes int64   `json:"memory_bytes" db:"memory_bytes"`
+	ThreadCount int     `json:"thread_count" db:"thread_count"`
+	HandleCount int64   `json:"handle_count" db:"handle_count"`
 	// Hash fields
-	FilePath        string `db:"file_path"`
-	MD5             string `db:"md5"`
-	SHA1            string `db:"sha1"`
-	SHA256          string `db:"sha256"`
-	FileSize        int64  `db:"file_size"`
-	HashPID         int    `db:"hash_pid"`
-	HashProcessName string `db:"hash_process_name"`
+	FilePath string `json:"file_path" db:"file_path"`
+	MD5      string `json:"md5" db:"md5"`
+	SHA1     string `json:"sha1" db:"sha1"`
+	SHA256   string `json:"sha256" db:"sha256"`
+	FileSize int64  `json:"file_size" db:"file_size"`
 }
 
 type ProcessData struct {
@@ -100,19 +94,19 @@ type HashData struct {
 }
 
 type AlertRecord struct {
-	AlertID       string    `db:"alert_id"`
-	HostID        string    `db:"host_id"`
-	Severity      string    `db:"severity"`
-	Title         string    `db:"title"`
-	Description   string    `db:"description"`
-	DetectionType string    `db:"detection_type"`
-	RuleID        string    `db:"rule_id"`
-	Score         int32     `db:"score"`
-	Timestamp     time.Time `db:"timestamp"`
-	Status        string    `db:"status"`
-	AssignedTo    string    `db:"assigned_to"`
-	ResolvedAt    time.Time `db:"resolved_at"`
-	Resolution    string    `db:"resolution"`
+	AlertID       string     `json:"alert_id" db:"alert_id"`
+	HostID        string     `json:"host_id" db:"host_id"`
+	Severity      string     `json:"severity" db:"severity"`
+	Title         string     `json:"title" db:"title"`
+	Description   string     `json:"description" db:"description"`
+	DetectionType string     `json:"detection_type" db:"detection_type"`
+	RuleID        string     `json:"rule_id" db:"rule_id"`
+	Score         int32      `json:"score" db:"score"`
+	Timestamp     time.Time  `json:"timestamp" db:"timestamp"`
+	Status        string     `json:"status" db:"status"`
+	AssignedTo    string     `json:"assigned_to" db:"assigned_to"`
+	ResolvedAt    *time.Time `json:"resolved_at" db:"resolved_at"`
+	Resolution    string     `json:"resolution" db:"resolution"`
 }
 
 func NewClickHouseClient(dsn string) (*ClickHouseClient, error) {
@@ -146,6 +140,7 @@ func (c *ClickHouseClient) initTables() error {
 		host_id String,
 		event_type String,
 		timestamp DateTime,
+		-- Process fields
 		pid Int32 DEFAULT 0,
 		name String DEFAULT '',
 		path String DEFAULT '',
@@ -155,6 +150,7 @@ func (c *ClickHouseClient) initTables() error {
 		user String DEFAULT '',
 		hash String DEFAULT '',
 		session_id Int32 DEFAULT 0,
+		-- Network fields
 		protocol String DEFAULT '',
 		local_address String DEFAULT '',
 		local_port Int32 DEFAULT 0,
@@ -162,10 +158,12 @@ func (c *ClickHouseClient) initTables() error {
 		remote_port Int32 DEFAULT 0,
 		state String DEFAULT '',
 		process_name String DEFAULT '',
+		-- Resource fields
 		cpu_percent Float64 DEFAULT 0,
 		memory_bytes Int64 DEFAULT 0,
 		thread_count Int32 DEFAULT 0,
 		handle_count Int64 DEFAULT 0,
+		-- Hash fields
 		file_path String DEFAULT '',
 		md5 String DEFAULT '',
 		sha1 String DEFAULT '',
@@ -194,7 +192,7 @@ func (c *ClickHouseClient) initTables() error {
 		timestamp DateTime,
 		status String DEFAULT 'new',
 		assigned_to String DEFAULT '',
-		resolved_at DateTime DEFAULT NULL,
+		resolved_at Nullable(DateTime) DEFAULT NULL,
 		resolution String DEFAULT ''
 	) ENGINE = MergeTree()
 	PARTITION BY toYYYYMM(timestamp)
@@ -294,33 +292,30 @@ func (c *ClickHouseClient) StoreEvent(ctx context.Context, event *pb.Event) erro
 		v.FileSize = hashData.FileSize
 	}
 
-	query := fmt.Sprintf(`
+	query := `
 		INSERT INTO events (
 			event_id, host_id, event_type, timestamp,
 			pid, name, path, command_line, parent_name, parent_pid, user, hash, session_id,
 			protocol, local_address, local_port, remote_address, remote_port, state, process_name,
 			cpu_percent, memory_bytes, thread_count, handle_count,
 			file_path, md5, sha1, sha256, file_size
-		) VALUES ('%s', '%s', '%s', '%s', %d, '%s', '%s', '%s', '%s', %d, '%s', '%s', %d,
-			'%s', '%s', %d, '%s', %d, '%s', '%s', %f, %d, %d, %d, '%s', '%s', '%s', '%s', %d)
-	`,
-		escapeString(v.EventID), escapeString(v.HostID), escapeString(v.EventType), v.Timestamp.Format("2006-01-02 15:04:05"),
-		v.PID, escapeString(v.Name), escapeString(v.Path), escapeString(v.CommandLine), escapeString(v.ParentName), v.ParentPID, escapeString(v.User), escapeString(v.Hash), v.SessionID,
-		escapeString(v.Protocol), escapeString(v.LocalAddress), v.LocalPort, escapeString(v.RemoteAddress), v.RemotePort, escapeString(v.State), escapeString(v.ProcessName),
-		v.CPUPercent, v.MemoryBytes, v.ThreadCount, v.HandleCount,
-		escapeString(v.FilePath), escapeString(v.MD5), escapeString(v.SHA1), escapeString(v.SHA256), v.FileSize,
-	)
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`
 
-	_, err := c.db.ExecContext(ctx, query)
+	args := []interface{}{
+		v.EventID, v.HostID, v.EventType, v.Timestamp,
+		v.PID, v.Name, v.Path, v.CommandLine, v.ParentName, v.ParentPID, v.User, v.Hash, v.SessionID,
+		v.Protocol, v.LocalAddress, v.LocalPort, v.RemoteAddress, v.RemotePort, v.State, v.ProcessName,
+		v.CPUPercent, v.MemoryBytes, v.ThreadCount, v.HandleCount,
+		v.FilePath, v.MD5, v.SHA1, v.SHA256, v.FileSize,
+	}
+
+	_, err := c.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return fmt.Errorf("failed to store event: %w", err)
 	}
 
 	return nil
-}
-
-func escapeString(s string) string {
-	return strings.Replace(s, "'", "''", -1)
 }
 
 func (c *ClickHouseClient) GetRecentEvents(ctx context.Context, hostID string, limit int) ([]EventRecord, error) {
@@ -348,7 +343,7 @@ func (c *ClickHouseClient) GetRecentEvents(ctx context.Context, hostID string, l
 		err := rows.Scan(
 			&event.EventID, &event.HostID, &event.EventType, &event.Timestamp,
 			&event.PID, &event.Name, &event.Path, &event.CommandLine, &event.ParentName, &event.ParentPID, &event.User, &event.Hash, &event.SessionID,
-			&event.Protocol, &event.LocalAddress, &event.LocalPort, &event.RemoteAddress, &event.RemotePort, &event.State, &event.NetworkProcessName,
+			&event.Protocol, &event.LocalAddress, &event.LocalPort, &event.RemoteAddress, &event.RemotePort, &event.State, &event.ProcessName,
 			&event.CPUPercent, &event.MemoryBytes, &event.ThreadCount, &event.HandleCount,
 			&event.FilePath, &event.MD5, &event.SHA1, &event.SHA256, &event.FileSize,
 		)
@@ -395,17 +390,25 @@ func (c *ClickHouseClient) StoreAlert(ctx context.Context, alert *AlertRecord) e
 	query := `
 		INSERT INTO alerts (
 			alert_id, host_id, severity, title, description,
-			detection_type, rule_id, score, timestamp, status
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			detection_type, rule_id, score, timestamp, status,
+			assigned_to, resolution
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
+
+	log.Printf("Storing alert: ID=%s, HostID=%s, Severity=%s, Title=%s, RuleID=%s",
+		alert.AlertID, alert.HostID, alert.Severity, alert.Title, alert.RuleID)
 
 	_, err := c.db.ExecContext(ctx, query,
 		alert.AlertID, alert.HostID, alert.Severity, alert.Title, alert.Description,
 		alert.DetectionType, alert.RuleID, alert.Score, alert.Timestamp, alert.Status,
+		alert.AssignedTo, alert.Resolution,
 	)
 	if err != nil {
+		log.Printf("Failed to store alert: %v", err)
 		return fmt.Errorf("failed to store alert: %w", err)
 	}
+
+	log.Printf("Successfully stored alert: %s", alert.AlertID)
 
 	return nil
 }
@@ -419,7 +422,7 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 			SELECT 
 				alert_id, host_id, severity, title, description,
 				detection_type, rule_id, score, timestamp, status,
-				assigned_to, resolved_at, resolution
+				assigned_to, resolution, resolved_at
 			FROM alerts 
 			ORDER BY timestamp DESC
 			LIMIT ?
@@ -427,11 +430,11 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 		args = []interface{}{limit}
 	} else {
 		query = `
-			SELECT 
+		SELECT 
 				alert_id, host_id, severity, title, description,
 				detection_type, rule_id, score, timestamp, status,
-				assigned_to, resolved_at, resolution
-			FROM alerts 
+				assigned_to, resolution, resolved_at
+			FROM alerts
 			WHERE host_id = ?
 			ORDER BY timestamp DESC
 			LIMIT ?
@@ -451,7 +454,7 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 		err := rows.Scan(
 			&alert.AlertID, &alert.HostID, &alert.Severity, &alert.Title, &alert.Description,
 			&alert.DetectionType, &alert.RuleID, &alert.Score, &alert.Timestamp, &alert.Status,
-			&alert.AssignedTo, &alert.ResolvedAt, &alert.Resolution,
+			&alert.AssignedTo, &alert.Resolution, &alert.ResolvedAt,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan alert: %w", err)
@@ -501,6 +504,169 @@ func (c *ClickHouseClient) GetEventCount(ctx context.Context) (int64, error) {
 	}
 
 	return count, nil
+}
+
+// GetProcessList returns a list of recent process events for a host
+func (c *ClickHouseClient) GetProcessList(ctx context.Context, hostID string, limit int) ([]ProcessData, error) {
+	var query string
+	var args []interface{}
+
+	if hostID != "" {
+		query = `
+			SELECT pid, name, path, command_line, parent_name, parent_pid, user, hash, session_id
+			FROM events
+			WHERE host_id = ? AND event_type = 'EVENT_TYPE_PROCESS'
+			ORDER BY timestamp DESC
+			LIMIT ?
+		`
+		args = []interface{}{hostID, limit}
+	} else {
+		query = `
+			SELECT pid, name, path, command_line, parent_name, parent_pid, user, hash, session_id
+			FROM events
+			WHERE event_type = 'EVENT_TYPE_PROCESS'
+			ORDER BY timestamp DESC
+			LIMIT ?
+		`
+		args = []interface{}{limit}
+	}
+
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query processes: %w", err)
+	}
+	defer rows.Close()
+
+	var processes []ProcessData
+	for rows.Next() {
+		var proc ProcessData
+		err := rows.Scan(
+			&proc.PID, &proc.Name, &proc.Path, &proc.CommandLine,
+			&proc.ParentName, &proc.ParentPID, &proc.User, &proc.Hash, &proc.SessionID,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan process: %w", err)
+		}
+		processes = append(processes, proc)
+	}
+
+	return processes, rows.Err()
+}
+
+// GetNetworkConnections returns recent network connections for a host
+func (c *ClickHouseClient) GetNetworkConnections(ctx context.Context, hostID string, limit int) ([]NetworkData, error) {
+	var query string
+	var args []interface{}
+
+	if hostID != "" {
+		query = `
+			SELECT protocol, local_address, local_port, remote_address, remote_port, state, pid, process_name
+			FROM events
+			WHERE host_id = ? AND event_type = 'EVENT_TYPE_NETWORK'
+			ORDER BY timestamp DESC
+			LIMIT ?
+		`
+		args = []interface{}{hostID, limit}
+	} else {
+		query = `
+			SELECT protocol, local_address, local_port, remote_address, remote_port, state, pid, process_name
+			FROM events
+			WHERE event_type = 'EVENT_TYPE_NETWORK'
+			ORDER BY timestamp DESC
+			LIMIT ?
+		`
+		args = []interface{}{limit}
+	}
+
+	rows, err := c.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("failed to query network connections: %w", err)
+	}
+	defer rows.Close()
+
+	var connections []NetworkData
+	for rows.Next() {
+		var conn NetworkData
+		err := rows.Scan(
+			&conn.Protocol, &conn.LocalAddress, &conn.LocalPort,
+			&conn.RemoteAddress, &conn.RemotePort, &conn.State,
+			&conn.PID, &conn.ProcessName,
+		)
+		if err != nil {
+			return nil, fmt.Errorf("failed to scan network connection: %w", err)
+		}
+		connections = append(connections, conn)
+	}
+
+	return connections, rows.Err()
+}
+
+func (c *ClickHouseClient) GetAlertCount(ctx context.Context) (int64, error) {
+	query := `SELECT count() FROM alerts`
+
+	var count int64
+	err := c.db.QueryRowContext(ctx, query).Scan(&count)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get alert count: %w", err)
+	}
+
+	return count, nil
+}
+
+func (c *ClickHouseClient) ClearEvents(ctx context.Context) (int64, error) {
+	// Get count before clearing
+	count, err := c.GetEventCount(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get event count before clearing: %w", err)
+	}
+
+	query := `TRUNCATE TABLE events`
+	_, err = c.db.ExecContext(ctx, query)
+	if err != nil {
+		return 0, fmt.Errorf("failed to clear events: %w", err)
+	}
+
+	return count, nil
+}
+
+func (c *ClickHouseClient) ClearAlerts(ctx context.Context) (int64, error) {
+	// Get count before clearing
+	count, err := c.GetAlertCount(ctx)
+	if err != nil {
+		return 0, fmt.Errorf("failed to get alert count before clearing: %w", err)
+	}
+
+	query := `TRUNCATE TABLE alerts`
+	_, err = c.db.ExecContext(ctx, query)
+	if err != nil {
+		return 0, fmt.Errorf("failed to clear alerts: %w", err)
+	}
+
+	return count, nil
+}
+
+func (c *ClickHouseClient) ClearEventsByHost(ctx context.Context, hostID string) (int64, error) {
+	query := `ALTER TABLE events DELETE WHERE host_id = ?`
+
+	result, err := c.db.ExecContext(ctx, query, hostID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to clear events for host %s: %w", hostID, err)
+	}
+
+	affected, _ := result.RowsAffected()
+	return affected, nil
+}
+
+func (c *ClickHouseClient) ClearAlertsByHost(ctx context.Context, hostID string) (int64, error) {
+	query := `ALTER TABLE alerts DELETE WHERE host_id = ?`
+
+	result, err := c.db.ExecContext(ctx, query, hostID)
+	if err != nil {
+		return 0, fmt.Errorf("failed to clear alerts for host %s: %w", hostID, err)
+	}
+
+	affected, _ := result.RowsAffected()
+	return affected, nil
 }
 
 func (c *ClickHouseClient) Close() error {
