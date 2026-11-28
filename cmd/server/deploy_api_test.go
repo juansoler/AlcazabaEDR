@@ -1,7 +1,11 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"text/template"
@@ -84,6 +88,52 @@ func TestLinuxScriptNoTLS(t *testing.T) {
 	out := renderToString(t, linuxInstallScript, false)
 	if !strings.Contains(out, `TLS_ON=false`) {
 		t.Error("expected TLS_ON=false when TLS disabled")
+	}
+}
+
+func TestWindowsScriptVerifiesChecksum(t *testing.T) {
+	out := renderToString(t, windowsInstallScript, true)
+	for _, want := range []string{
+		`$ServerChecksums = "`,
+		`# 2b. Verify the downloaded binary against the SHA256 published by the server`,
+		`if ($downloaded.Hash.ToLower() -ne $expected.ToLower()) {`,
+		`Write-Error "Agent binary checksum mismatch for windows. Expected $expected, got $($downloaded.Hash). Aborting installation."`,
+		`exit 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("windows script missing checksum verification: %q", want)
+		}
+	}
+}
+
+func TestLinuxScriptVerifiesChecksum(t *testing.T) {
+	out := renderToString(t, linuxInstallScript, true)
+	for _, want := range []string{
+		`EXPECTED_SHA256="` + strings.Repeat("0", 64) + `"`,
+		`ACTUAL_SHA256=$(sha256sum "$INSTALL_DIR/sentinel-agent" | awk '{print $1}')`,
+		`if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then`,
+		`exit 1`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("linux script missing checksum verification: %q", want)
+		}
+	}
+}
+
+func TestComputeChecksumsHashesBinaries(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "sentinel-agent-linux-amd64"), []byte("not-a-binary"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	d := NewDeployServer(dir, "certs", "50051", true)
+	checksums := d.computeChecksums()
+
+	wantSum := sha256.Sum256([]byte("not-a-binary"))
+	if got := checksums.Binaries.Linux.SHA256; got != hex.EncodeToString(wantSum[:]) {
+		t.Errorf("linux checksum = %q, want %q", got, hex.EncodeToString(wantSum[:]))
+	}
+	if checksums.Binaries.Windows.File == "" || checksums.Binaries.Windows.SHA256 != strings.Repeat("0", 64) {
+		t.Errorf("missing windows binary must report a zero checksum: %+v", checksums.Binaries.Windows)
 	}
 }
 

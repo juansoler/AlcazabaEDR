@@ -1,6 +1,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"log"
 	"net/http"
@@ -36,6 +38,52 @@ var agentBinaries = map[string]string{
 	"linux":   "sentinel-agent-linux-amd64",
 }
 
+// binaryChecksum describes one downloadable agent binary.
+type binaryChecksum struct {
+	File   string `json:"file"`
+	SHA256 string `json:"sha256"`
+}
+
+// Binaries groups the checksums of the downloadable agent binaries.
+type Binaries struct {
+	Windows binaryChecksum `json:"windows"`
+	Linux   binaryChecksum `json:"linux"`
+}
+
+// Checksums is the payload of GET /api/v1/deploy/checksums.
+type Checksums struct {
+	Version  string   `json:"version"`
+	Binaries Binaries `json:"binaries"`
+}
+
+// computeChecksums hashes the agent binaries of the deploy directory.
+// Missing binaries get a zero checksum so the installer fails loudly instead
+// of silently installing an empty file.
+func (d *DeployServer) computeChecksums() Checksums {
+	checksums := Checksums{Version: version, Binaries: Binaries{}}
+	for platform, file := range agentBinaries {
+		data, err := os.ReadFile(filepath.Join(d.deployDir, file))
+		sum := binaryChecksum{File: file, SHA256: strings.Repeat("0", 64)}
+		if err == nil {
+			digest := sha256.Sum256(data)
+			sum.SHA256 = hex.EncodeToString(digest[:])
+		}
+		switch platform {
+		case "windows":
+			checksums.Binaries.Windows = sum
+		case "linux":
+			checksums.Binaries.Linux = sum
+		}
+	}
+	return checksums
+}
+
+// GetChecksums returns the SHA256 of every downloadable agent binary.
+func (d *DeployServer) GetChecksums(c *gin.Context) {
+	checksums := d.computeChecksums()
+	c.JSON(http.StatusOK, checksums)
+}
+
 // deployableCerts is the whitelist of certificate files agents may download.
 var deployableCerts = map[string]bool{
 	"ca.crt":    true,
@@ -45,6 +93,7 @@ var deployableCerts = map[string]bool{
 
 func (d *DeployServer) SetupRoutes(router *gin.RouterGroup) {
 	router.GET("/deploy/info", d.GetDeployInfo)
+	router.GET("/deploy/checksums", d.GetChecksums)
 	router.GET("/deploy/agent.ps1", d.GetWindowsScript)
 	router.GET("/deploy/agent.sh", d.GetLinuxScript)
 	router.GET("/deploy/download/:platform", d.DownloadBinary)
@@ -58,6 +107,7 @@ type scriptData struct {
 	GRPCAddr   string // host:port agents connect to
 	TLSEnabled bool
 	Version    string
+	Checksums  Checksums
 }
 
 // buildScriptData derives the script context from the incoming request so
@@ -84,6 +134,7 @@ func (d *DeployServer) buildScriptData(c *gin.Context) scriptData {
 		GRPCAddr:   fmt.Sprintf("%s:%s", hostname, d.grpcPort),
 		TLSEnabled: d.tlsEnabled,
 		Version:    version,
+		Checksums:  d.computeChecksums(),
 	}
 }
 
@@ -101,6 +152,7 @@ func (d *DeployServer) GetDeployInfo(c *gin.Context) {
 		"tls_enabled": d.tlsEnabled,
 		"grpc_port":   d.grpcPort,
 		"version":     version,
+		"checksums":   d.computeChecksums(),
 	})
 }
 
@@ -180,6 +232,7 @@ $Server    = "{{.ServerURL}}"
 $ApiKey    = "{{.APIKey}}"
 $GrpcAddr  = "{{.GRPCAddr}}"
 $TlsOn     = {{if .TLSEnabled}}$true{{else}}$false{{end}}
+$ServerChecksums = "{{.Checksums.Binaries.Windows.SHA256}}"
 $InstallDir = "$env:ProgramFiles\SentinelEDR"
 $CertDir    = "$InstallDir\certs"
 $Headers    = @{ "X-API-Key" = $ApiKey }
@@ -204,6 +257,16 @@ Write-Host "[1/5] Install directory: $InstallDir"
 # 2. Download agent binary
 Write-Host "[2/5] Downloading agent..."
 Invoke-WebRequest -Uri "$Server/api/v1/deploy/download/windows" -Headers $Headers -OutFile "$InstallDir\sentinel-agent.exe"
+
+# 2b. Verify the downloaded binary against the SHA256 published by the server
+Write-Host "[2b/5] Verifying agent binary checksum..."
+$downloaded = Get-FileHash -Path "$InstallDir\sentinel-agent.exe" -Algorithm SHA256
+$expected  = $ServerChecksums.Binaries.Windows.SHA256
+if ($downloaded.Hash.ToLower() -ne $expected.ToLower()) {
+    Write-Error "Agent binary checksum mismatch for windows. Expected $expected, got $($downloaded.Hash). Aborting installation."
+    exit 1
+}
+Write-Host "[2b/5] Checksum OK"
 
 # 3. Download certificates (mTLS)
 if ($TlsOn) {
@@ -275,6 +338,16 @@ echo "[1/5] Install directory: $INSTALL_DIR"
 echo "[2/5] Downloading agent..."
 curl -fsSL -H "X-API-Key: $API_KEY" "$SERVER/api/v1/deploy/download/linux" -o "$INSTALL_DIR/sentinel-agent"
 chmod +x "$INSTALL_DIR/sentinel-agent"
+
+# 2b. Verify the downloaded binary against the SHA256 published by the server
+echo "[2b/5] Verifying agent binary checksum..."
+EXPECTED_SHA256="{{.Checksums.Binaries.Linux.SHA256}}"
+ACTUAL_SHA256=$(sha256sum "$INSTALL_DIR/sentinel-agent" | awk '{print $1}')
+if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
+    echo "ERROR: agent binary checksum mismatch for linux. Expected $EXPECTED_SHA256, got $ACTUAL_SHA256." >&2
+    exit 1
+fi
+echo "[2b/5] Checksum OK"
 
 # 3. Download certificates (mTLS)
 if [ "$TLS_ON" = "true" ]; then
