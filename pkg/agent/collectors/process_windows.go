@@ -4,310 +4,280 @@ package collectors
 
 import (
 	"fmt"
-	"os/exec"
-	"strconv"
-	"strings"
+	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
+// getProcessesNative takes a single snapshot of the process list and reads the
+// details of every process from the OS: image path, command line (from the
+// process environment block) and creation time.
 func (c *ProcessCollector) getProcessesNative() ([]ProcessEntry, error) {
-	var processes []ProcessEntry
-
 	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
 	if err != nil {
-		return nil, fmt.Errorf("CreateToolhelp32Snapshot failed: %w", err)
+		return nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", err)
 	}
 	defer windows.CloseHandle(snapshot)
 
-	var pe32 windows.ProcessEntry32
-	pe32.Size = uint32(unsafe.Sizeof(pe32))
-
-	err = windows.Process32First(snapshot, &pe32)
-	if err != nil {
-		return nil, fmt.Errorf("Process32First failed: %w", err)
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snapshot, &entry); err != nil {
+		return nil, fmt.Errorf("Process32First: %w", err)
 	}
 
+	var procs []ProcessEntry
 	for {
-		proc := ProcessEntry{
-			Name:            windows.UTF16ToString(pe32.ExeFile[:]),
-			ProcessID:       pe32.ProcessID,
-			ParentProcessID: pe32.ParentProcessID,
-			CreateTime:      0,
+		p := ProcessEntry{
+			Name:            windows.UTF16ToString(entry.ExeFile[:]),
+			ProcessID:       entry.ProcessID,
+			ParentProcessID: entry.ParentProcessID,
 		}
+		p.ExePath, p.CommandLine, p.CreateTime = queryProcess(entry.ProcessID)
+		procs = append(procs, p)
 
-		proc.ExePath = c.getProcessPath(pe32.ProcessID)
-
-		processes = append(processes, proc)
-
-		err = windows.Process32Next(snapshot, &pe32)
-		if err != nil {
+		if err := windows.Process32Next(snapshot, &entry); err != nil {
 			if err == windows.ERROR_NO_MORE_FILES {
 				break
 			}
-			return nil, fmt.Errorf("Process32Next failed: %w", err)
+			return nil, fmt.Errorf("Process32Next: %w", err)
 		}
 	}
 
-	return processes, nil
+	return procs, nil
 }
 
-func (c *ProcessCollector) getProcessPath(pid uint32) string {
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+// queryProcess returns the image path, command line and creation time of a
+// process. Values that cannot be read (access denied, protected process, the
+// process already exited) are returned empty rather than guessed.
+func queryProcess(pid uint32) (path, cmdline string, created int64) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_VM_READ, false, pid)
 	if err != nil {
-		return ""
-	}
-	defer windows.CloseHandle(hProcess)
-
-	var pathBuf [windows.MAX_PATH]uint16
-	size := uint32(windows.MAX_PATH)
-
-	err = windows.QueryFullProcessImageName(hProcess, 0, &pathBuf[0], &size)
-	if err != nil {
-		return ""
-	}
-
-	return windows.UTF16ToString(pathBuf[:size])
-}
-
-func (c *ProcessCollector) getParentProcessName(ppid int) string {
-	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
-	if err != nil {
-		return "unknown"
-	}
-	defer windows.CloseHandle(snapshot)
-
-	var pe32 windows.ProcessEntry32
-	pe32.Size = uint32(unsafe.Sizeof(pe32))
-
-	err = windows.Process32First(snapshot, &pe32)
-	if err != nil {
-		return "unknown"
-	}
-
-	for {
-		if pe32.ProcessID == uint32(ppid) {
-			return windows.UTF16ToString(pe32.ExeFile[:])
-		}
-
-		err = windows.Process32Next(snapshot, &pe32)
+		// Protected processes refuse PROCESS_VM_READ; the limited right is
+		// enough for the path and the creation time.
+		h, err = windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 		if err != nil {
-			break
+			return "", "", 0
 		}
 	}
+	defer windows.CloseHandle(h)
 
-	return "unknown"
+	path = queryImagePath(h)
+
+	var creation, exit, kernel, user windows.Filetime
+	if err := windows.GetProcessTimes(h, &creation, &exit, &kernel, &user); err == nil {
+		created = creation.Nanoseconds() / int64(time.Second)
+	}
+
+	cmdline = readCommandLine(h)
+	return path, cmdline, created
 }
 
-func (c *ProcessCollector) getProcessUser(pid uint32) string {
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-	if err != nil {
-		return "SYSTEM"
+// queryImagePath returns the Win32 path of a process image.
+func queryImagePath(h windows.Handle) string {
+	buf := make([]uint16, 32768)
+	size := uint32(len(buf))
+	if err := windows.QueryFullProcessImageName(h, 0, &buf[0], &size); err != nil {
+		return ""
 	}
-	defer windows.CloseHandle(hProcess)
+	return windows.UTF16ToString(buf[:size])
+}
+
+// ImagePath returns the image path of a running process, or "" when it cannot
+// be opened. The agent uses it to apply its own action safety checks.
+func ImagePath(pid uint32) string {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return ""
+	}
+	defer windows.CloseHandle(h)
+	return queryImagePath(h)
+}
+
+// describe turns a fresh snapshot row into an event, adding the owner and the
+// session of the process and the hash of its image.
+func (c *ProcessCollector) describePlatform(p ProcessEntry, byPID map[uint32]ProcessEntry, baseline bool) *ProcessData {
+	data := newProcessData(p, byPID, baseline)
+	data.Username, data.SessionID = queryOwner(p.ProcessID)
+
+	// Hashing every image of the startup snapshot would read gigabytes for
+	// little value, so only processes created afterwards are hashed.
+	if !baseline {
+		data.Hash = hashFile(p.ExePath, c.maxHashBytes)
+	}
+	return data
+}
+
+// --- owner and session -------------------------------------------------------
+
+func queryOwner(pid uint32) (username string, sessionID int) {
+	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
+	if err != nil {
+		return unknownUser, 0
+	}
+	defer windows.CloseHandle(h)
+
+	var sid uint32
+	if err := windows.ProcessIdToSessionId(pid, &sid); err == nil {
+		sessionID = int(sid)
+	}
 
 	var token windows.Token
-	err = windows.OpenProcessToken(hProcess, windows.TOKEN_QUERY, &token)
-	if err != nil {
-		return "SYSTEM"
+	if err := windows.OpenProcessToken(h, windows.TOKEN_QUERY, &token); err != nil {
+		return unknownUser, sessionID
 	}
 	defer token.Close()
 
 	user, err := token.GetTokenUser()
 	if err != nil {
-		return "SYSTEM"
+		return unknownUser, sessionID
 	}
-
-	name, _, _, err := user.User.Sid.LookupAccount("")
-	if err != nil {
-		return "SYSTEM"
-	}
-
-	return name
+	return accountForSID(user.User.Sid), sessionID
 }
 
-func (c *ProcessCollector) getProcessResources(pid uint32) (cpuTime int64, memoryUsage int64, threadCount uint32) {
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, pid)
-	if err != nil {
-		return 0, 0, 0
+const unknownUser = "unknown"
+
+type accountLookup struct {
+	done    chan struct{}
+	account string
+}
+
+var (
+	// accountCache maps a SID string to its resolved account.
+	accountCache sync.Map
+	// wellKnownAccounts are resolved without asking the LSA.
+	wellKnownAccounts = map[string]string{
+		"S-1-5-18": `NT AUTHORITY\SYSTEM`,
+		"S-1-5-19": `NT AUTHORITY\LOCAL SERVICE`,
+		"S-1-5-20": `NT AUTHORITY\NETWORK SERVICE`,
 	}
-	defer windows.CloseHandle(hProcess)
+	accountLookupTimeout = 3 * time.Second
+)
 
-	var creationTime, exitTime, kernelTime, userTime windows.Filetime
-	err = windows.GetProcessTimes(hProcess, &creationTime, &exitTime, &kernelTime, &userTime)
-	if err == nil {
-		cpuTime = int64(kernelTime.Nanoseconds()/10000 + userTime.Nanoseconds()/10000)
+// accountForSID resolves a SID to "DOMAIN\user". LookupAccount can block for
+// a long time when a domain controller is unreachable, so every SID is
+// resolved once in the background and callers wait at most
+// accountLookupTimeout; the process collector never stalls on it.
+func accountForSID(sid *windows.SID) string {
+	key := sid.String()
+	if account, ok := wellKnownAccounts[key]; ok {
+		return account
 	}
 
-	snapshot, _ := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, pid)
-	if snapshot != 0 {
-		defer windows.CloseHandle(snapshot)
-
-		var te32 windows.ThreadEntry32
-		te32.Size = uint32(unsafe.Sizeof(te32))
-
-		err = windows.Thread32First(snapshot, &te32)
-		for err == nil {
-			if te32.OwnerProcessID == pid {
-				threadCount++
+	stored, loaded := accountCache.LoadOrStore(key, &accountLookup{done: make(chan struct{})})
+	lookup := stored.(*accountLookup)
+	if !loaded {
+		go func() {
+			name, domain, _, err := sid.LookupAccount("")
+			switch {
+			case err != nil:
+				lookup.account = unknownUser
+			case domain != "":
+				lookup.account = domain + "\\" + name
+			default:
+				lookup.account = name
 			}
-			err = windows.Thread32Next(snapshot, &te32)
-		}
+			close(lookup.done)
+		}()
 	}
 
-	memoryUsage = 0
-
-	return cpuTime, memoryUsage, threadCount
-}
-
-func (c *ProcessCollector) getProcessPriority(pid uint32) int {
-	hProcess, err := windows.OpenProcess(windows.PROCESS_QUERY_INFORMATION, false, pid)
-	if err != nil {
-		return 8
-	}
-	defer windows.CloseHandle(hProcess)
-
-	priorityClass, err := windows.GetPriorityClass(hProcess)
-	if err != nil {
-		return 8
-	}
-
-	switch priorityClass {
-	case windows.IDLE_PRIORITY_CLASS:
-		return 4
-	case windows.BELOW_NORMAL_PRIORITY_CLASS:
-		return 6
-	case windows.NORMAL_PRIORITY_CLASS:
-		return 8
-	case windows.ABOVE_NORMAL_PRIORITY_CLASS:
-		return 10
-	case windows.HIGH_PRIORITY_CLASS:
-		return 13
-	case windows.REALTIME_PRIORITY_CLASS:
-		return 24
-	default:
-		return 8
+	select {
+	case <-lookup.done:
+		return lookup.account
+	case <-time.After(accountLookupTimeout):
+		return unknownUser
 	}
 }
 
-func (c *ProcessCollector) GetProcesses() []*ProcessData {
-	processes, err := c.getProcessesNative()
-	if err != nil {
-		// Fallback simple si falla
-		return c.getProcessesSimple()
-	}
+// --- command line ------------------------------------------------------------
+//
+// The command line of another process is only available through its PEB. The
+// layout below is the documented-on-usage layout shared by every 64-bit
+// Windows release since 7 (and the 32-bit one for WOW64 processes); if it
+// cannot be read the command line is simply left empty.
 
-	result := make([]*ProcessData, 0, len(processes))
+const (
+	processWow64InformationClass          = 26
+	peb64ProcessParametersOffset          = 0x20
+	rtlUserProcessParameters64Commandline = 0x70
+	peb32ProcessParametersOffset          = 0x10
+	rtlUserProcessParameters32Commandline = 0x40
+)
 
-	for _, proc := range processes {
-		result = append(result, &ProcessData{
-			ID:              int(proc.ProcessID),
-			PPID:            int(proc.ParentProcessID),
-			Name:            proc.Name,
-			Path:            proc.ExePath,
-			Cmdline:         proc.ExePath,
-			Username:        "SYSTEM",
-			CommandLine:     proc.ExePath,
-			ParentName:      "",
-			ParentID:        int(proc.ParentProcessID),
-			SessionID:       1,
-			CreateTime:      0,
-			CPUTime:         0,
-			MemoryUsage:     0,
-			ThreadCount:     0,
-			HandleCount:     0,
-			WorkingSet:      0,
-			Priority:        8,
-			IsSystemProcess: c.IsSystemProcess(int(proc.ProcessID)),
-			IntegrityLevel:  "Medium",
-			Description:     "",
-			Company:         "",
-			Version:         "",
-			MD5Hash:         "",
-			Signature:       "Unknown",
-		})
-	}
-
-	return result
+type processBasicInformation struct {
+	ExitStatus                   uintptr
+	PebBaseAddress               uintptr
+	AffinityMask                 uintptr
+	BasePriority                 uintptr
+	UniqueProcessId              uintptr
+	InheritedFromUniqueProcessId uintptr
 }
 
-func (c *ProcessCollector) getProcessesSimple() []*ProcessData {
-	cmd := exec.Command("tasklist", "/NH", "/FO", "csv")
-	output, err := cmd.Output()
-	if err != nil {
-		return []*ProcessData{}
-	}
-
-	result := make([]*ProcessData, 0, 50)
-	lines := strings.Split(string(output), "\n")
-
-	for _, line := range lines {
-		line = strings.TrimSpace(line)
-		if line == "" || strings.HasPrefix(line, "\"Image Name\"") {
-			continue
-		}
-
-		fields := strings.Split(line, "\",\"")
-		if len(fields) < 2 {
-			continue
-		}
-
-		name := strings.Trim(fields[0], "\"")
-		pidStr := strings.Trim(fields[1], "\"")
-
-		pid, _ := strconv.Atoi(pidStr)
-		if pid <= 0 {
-			continue
-		}
-
-		result = append(result, &ProcessData{
-			ID:              pid,
-			Name:            name,
-			Path:            name,
-			Cmdline:         name,
-			Username:        "",
-			CommandLine:     name,
-			ParentName:      "",
-			ParentID:        0,
-			SessionID:       1,
-			IsSystemProcess: c.IsSystemProcess(pid),
-			Signature:       "Unknown",
-		})
-
-		if len(result) >= 50 {
-			break
-		}
-	}
-
-	return result
+type unicodeString64 struct {
+	Length, MaximumLength uint16
+	_                     uint32
+	Buffer                uintptr
 }
 
-func (c *ProcessCollector) IsSystemProcess(pid int) bool {
-	systemNames := map[string]bool{
-		"system":       true,
-		"svchost.exe":  true,
-		"csrss.exe":    true,
-		"wininit.exe":  true,
-		"winlogon.exe": true,
-		"smss.exe":     true,
-		"lsass.exe":    true,
-		"services.exe": true,
-		"explorer.exe": false,
-		"conhost.exe":  true,
-		"dwm.exe":      true,
-	}
-
-	procName := c.getProcessNameByPID(pid)
-	return systemNames[strings.ToLower(procName)]
+type unicodeString32 struct {
+	Length        uint16
+	MaximumLength uint16
+	Buffer        uint32
 }
 
-func (c *ProcessCollector) getProcessNameByPID(pid int) string {
-	processes, _ := c.getProcessesNative()
-	for _, proc := range processes {
-		if int(proc.ProcessID) == pid {
-			return proc.Name
-		}
+func readCommandLine(h windows.Handle) string {
+	wow64 := false
+	if err := windows.IsWow64Process(h, &wow64); err != nil {
+		return ""
 	}
-	return ""
+
+	if wow64 {
+		var peb32 uintptr
+		if err := windows.NtQueryInformationProcess(h, processWow64InformationClass,
+			unsafe.Pointer(&peb32), uint32(unsafe.Sizeof(peb32)), nil); err != nil || peb32 == 0 {
+			return ""
+		}
+		var params uint32
+		if !readMemory(h, peb32+peb32ProcessParametersOffset, unsafe.Pointer(&params), unsafe.Sizeof(params)) {
+			return ""
+		}
+		var us unicodeString32
+		if !readMemory(h, uintptr(params)+rtlUserProcessParameters32Commandline, unsafe.Pointer(&us), unsafe.Sizeof(us)) {
+			return ""
+		}
+		return readUnicodeString(h, uintptr(us.Buffer), int(us.Length))
+	}
+
+	var pbi processBasicInformation
+	if err := windows.NtQueryInformationProcess(h, windows.ProcessBasicInformation,
+		unsafe.Pointer(&pbi), uint32(unsafe.Sizeof(pbi)), nil); err != nil {
+		return ""
+	}
+	var params uintptr
+	if !readMemory(h, pbi.PebBaseAddress+peb64ProcessParametersOffset, unsafe.Pointer(&params), unsafe.Sizeof(params)) {
+		return ""
+	}
+	var us unicodeString64
+	if !readMemory(h, params+rtlUserProcessParameters64Commandline, unsafe.Pointer(&us), unsafe.Sizeof(us)) {
+		return ""
+	}
+	return readUnicodeString(h, us.Buffer, int(us.Length))
+}
+
+func readMemory(h windows.Handle, address uintptr, dst unsafe.Pointer, size uintptr) bool {
+	var read uintptr
+	return windows.ReadProcessMemory(h, address, (*byte)(dst), size, &read) == nil && read == size
+}
+
+func readUnicodeString(h windows.Handle, address uintptr, length int) string {
+	// 1 MiB is far above any real command line (the OS limit is 32K chars).
+	if address == 0 || length <= 0 || length > 1<<20 {
+		return ""
+	}
+	buf := make([]uint16, length/2)
+	if !readMemory(h, address, unsafe.Pointer(&buf[0]), uintptr(length)) {
+		return ""
+	}
+	return windows.UTF16ToString(buf)
 }

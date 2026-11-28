@@ -6,56 +6,107 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
-// getProcessesNative enumerates processes by reading /proc.
+// clockTicks is USER_HZ, the unit of the process start time in /proc/<pid>/stat.
+const clockTicks = 100
+
+// getProcessesNative enumerates processes by reading /proc. One stat read per
+// process gives the parent, the session and the start time; the executable and
+// the command line are read from the per-process symlinks/files.
 func (c *ProcessCollector) getProcessesNative() ([]ProcessEntry, error) {
 	entries, err := os.ReadDir("/proc")
 	if err != nil {
 		return nil, fmt.Errorf("failed to read /proc: %w", err)
 	}
 
-	var processes []ProcessEntry
+	bootTime := readBootTime()
+	var procs []ProcessEntry
+
 	for _, entry := range entries {
 		if !entry.IsDir() {
 			continue
 		}
-		pid, err := strconv.ParseUint(entry.Name(), 10, 32)
-		if err != nil {
+		pid64, err := strconv.ParseInt(entry.Name(), 10, 32)
+		if err != nil || pid64 <= 0 {
 			continue // not a PID directory
 		}
+		pid := int(pid64)
 
-		proc := ProcessEntry{ProcessID: uint32(pid)}
-		proc.Name = readProcComm(int(pid))
-		proc.ParentProcessID = readProcPPID(int(pid))
-		proc.ExePath = readProcExePath(int(pid))
-		proc.CommandLine = readProcCmdline(int(pid))
+		comm, ppid, session, startTime := readProcStat(pid)
+		if comm == "" {
+			continue // the process exited while we were scanning
+		}
 
-		processes = append(processes, proc)
+		cmdline := readProcCmdline(pid)
+		exe := readProcExePath(pid)
+		if exe == "" && cmdline == "" {
+			continue // kernel thread: nothing to detect there
+		}
+		if exe != "" {
+			// comm is truncated to 15 characters; the executable is exact.
+			comm = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
+		}
+
+		procs = append(procs, ProcessEntry{
+			Name:            comm,
+			ProcessID:       uint32(pid),
+			ParentProcessID: uint32(ppid),
+			ExePath:         exe,
+			CommandLine:     cmdline,
+			CreateTime:      bootTime + startTime/clockTicks,
+			SessionID:       int(session),
+		})
 	}
 
-	return processes, nil
+	return procs, nil
 }
 
-func readProcComm(pid int) string {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+// readProcStat returns the command name, the parent PID, the session ID and
+// the start time (in clock ticks since boot) of a process.
+func readProcStat(pid int) (comm string, ppid, session, startTime int64) {
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
 	if err != nil {
-		return "unknown"
+		return "", 0, 0, 0
 	}
-	return strings.TrimSpace(string(data))
+	return parseProcStat(string(data))
 }
 
-func readProcPPID(pid int) uint32 {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+// parseProcStat parses the content of /proc/<pid>/stat. The command name is
+// wrapped in parentheses and may itself contain spaces or parentheses.
+func parseProcStat(data string) (comm string, ppid, session, startTime int64) {
+	end := strings.LastIndex(data, ")")
+	start := strings.Index(data, "(")
+	if start < 0 || end < start {
+		return "", 0, 0, 0
+	}
+	comm = data[start+1 : end]
+
+	fields := strings.Fields(data[end+1:])
+	// fields[0] is the state; ppid, session and starttime are fields 4, 6
+	// and 22 of stat.
+	if len(fields) <= 19 {
+		return comm, 0, 0, 0
+	}
+	ppid, _ = strconv.ParseInt(fields[1], 10, 64)
+	session, _ = strconv.ParseInt(fields[3], 10, 64)
+	startTime, _ = strconv.ParseInt(fields[19], 10, 64)
+	return comm, ppid, session, startTime
+}
+
+// readBootTime returns the boot time in Unix seconds.
+func readBootTime() int64 {
+	data, err := os.ReadFile("/proc/stat")
 	if err != nil {
 		return 0
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "PPid:") {
-			ppid, _ := strconv.ParseUint(strings.TrimSpace(strings.TrimPrefix(line, "PPid:")), 10, 32)
-			return uint32(ppid)
+		if strings.HasPrefix(line, "btime ") {
+			boot, _ := strconv.ParseInt(strings.TrimSpace(strings.TrimPrefix(line, "btime ")), 10, 64)
+			return boot
 		}
 	}
 	return 0
@@ -78,141 +129,48 @@ func readProcCmdline(pid int) string {
 	return strings.TrimSpace(strings.ReplaceAll(string(data), "\x00", " "))
 }
 
-func (c *ProcessCollector) getParentProcessName(ppid int) string {
-	name := readProcComm(ppid)
-	if name == "" {
-		return "unknown"
+// describe turns a fresh snapshot row into an event, adding the owner and the
+// hash of the image.
+func (c *ProcessCollector) describePlatform(p ProcessEntry, byPID map[uint32]ProcessEntry, baseline bool) *ProcessData {
+	data := newProcessData(p, byPID, baseline)
+	data.SessionID = p.SessionID
+	data.Username = readProcUser(int(p.ProcessID))
+
+	// Hashing every image of the startup snapshot would read gigabytes for
+	// little value, so only processes created afterwards are hashed.
+	if !baseline {
+		data.Hash = hashFile(strings.TrimSuffix(p.ExePath, " (deleted)"), c.maxHashBytes)
 	}
-	return name
+	return data
 }
 
-func (c *ProcessCollector) getProcessUser(pid uint32) string {
+// readProcUser returns the owner of a process. When the UID has no entry in
+// the user database the numeric UID is returned instead of a made-up name.
+func readProcUser(pid int) string {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
 	if err != nil {
-		return "unknown"
+		return unknownUser
 	}
-	for _, line := range strings.Split(string(data), "\n") {
+	return parseProcUser(string(data))
+}
+
+func parseProcUser(status string) string {
+	uid := ""
+	for _, line := range strings.Split(status, "\n") {
 		if strings.HasPrefix(line, "Uid:") {
-			fields := strings.Fields(line)
-			if len(fields) >= 2 {
-				if u, err := user.LookupId(fields[1]); err == nil {
-					return u.Username
-				}
-				return fields[1]
+			if fields := strings.Fields(line); len(fields) >= 2 {
+				uid = fields[1] // real UID
 			}
+			break
 		}
 	}
-	return "unknown"
+	if uid == "" {
+		return unknownUser
+	}
+	if u, err := user.LookupId(uid); err == nil {
+		return u.Username
+	}
+	return uid
 }
 
-// getProcessResources returns CPU time (ms), RSS memory (bytes) and thread count.
-func (c *ProcessCollector) getProcessResources(pid uint32) (cpuTime int64, memoryUsage int64, threadCount uint32) {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 0, 0, 0
-	}
-
-	// Fields after the comm field (which may contain spaces inside parens)
-	s := string(data)
-	if idx := strings.LastIndex(s, ")"); idx >= 0 {
-		fields := strings.Fields(s[idx+1:])
-		// fields[0] is state; utime=11, stime=12, num_threads=17, priority=15 (0-based after state)
-		if len(fields) > 17 {
-			utime, _ := strconv.ParseInt(fields[11], 10, 64)
-			stime, _ := strconv.ParseInt(fields[12], 10, 64)
-			threads, _ := strconv.ParseUint(fields[17], 10, 32)
-			// Assume USER_HZ=100 → ticks to milliseconds
-			cpuTime = (utime + stime) * 10
-			threadCount = uint32(threads)
-		}
-	}
-
-	// RSS from /proc/<pid>/status (VmRSS in kB)
-	if status, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid)); err == nil {
-		for _, line := range strings.Split(string(status), "\n") {
-			if strings.HasPrefix(line, "VmRSS:") {
-				kb, _ := strconv.ParseInt(strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(line, "VmRSS:"), " kB")), 10, 64)
-				memoryUsage = kb * 1024
-				break
-			}
-		}
-	}
-
-	return cpuTime, memoryUsage, threadCount
-}
-
-func (c *ProcessCollector) getProcessPriority(pid uint32) int {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
-	if err != nil {
-		return 8
-	}
-	s := string(data)
-	if idx := strings.LastIndex(s, ")"); idx >= 0 {
-		fields := strings.Fields(s[idx+1:])
-		if len(fields) > 15 {
-			prio, err := strconv.Atoi(fields[15])
-			if err == nil {
-				return prio
-			}
-		}
-	}
-	return 8
-}
-
-func (c *ProcessCollector) GetProcesses() []*ProcessData {
-	processes, err := c.getProcessesNative()
-	if err != nil {
-		return []*ProcessData{}
-	}
-
-	result := make([]*ProcessData, 0, len(processes))
-	for _, proc := range processes {
-		username := c.getProcessUser(proc.ProcessID)
-		cpuTime, memoryUsage, threadCount := c.getProcessResources(proc.ProcessID)
-		result = append(result, &ProcessData{
-			ID:              int(proc.ProcessID),
-			PPID:            int(proc.ParentProcessID),
-			Name:            proc.Name,
-			Path:            proc.ExePath,
-			Cmdline:         proc.CommandLine,
-			Username:        username,
-			CommandLine:     proc.CommandLine,
-			ParentName:      c.getParentProcessName(int(proc.ParentProcessID)),
-			ParentID:        int(proc.ParentProcessID),
-			SessionID:       1,
-			CPUTime:         cpuTime,
-			MemoryUsage:     memoryUsage,
-			ThreadCount:     int(threadCount),
-			WorkingSet:      memoryUsage,
-			Priority:        c.getProcessPriority(proc.ProcessID),
-			IsSystemProcess: c.IsSystemProcess(int(proc.ProcessID)),
-			IntegrityLevel:  c.getIntegrityLevel(int(proc.ProcessID)),
-			Signature:       "Unknown",
-		})
-	}
-
-	return result
-}
-
-func (c *ProcessCollector) IsSystemProcess(pid int) bool {
-	// On Linux, processes owned by root with no controlling terminal or
-	// kernel threads ([brackets]) are considered system processes.
-	name := c.getProcessNameByPID(pid)
-	if strings.HasPrefix(name, "[") && strings.HasSuffix(name, "]") {
-		return true
-	}
-	systemNames := map[string]bool{
-		"systemd":     true,
-		"kthreadd":    true,
-		"sshd":        true,
-		"init":        true,
-		"dbus-daemon": true,
-		"cron":        true,
-		"rsyslogd":    true,
-	}
-	return systemNames[name]
-}
-
-func (c *ProcessCollector) getProcessNameByPID(pid int) string {
-	return readProcComm(pid)
-}
+const unknownUser = "unknown"

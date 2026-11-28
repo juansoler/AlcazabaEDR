@@ -3,177 +3,171 @@
 package collectors
 
 import (
+	"encoding/binary"
 	"fmt"
-	"log"
-	"os/exec"
-	"strconv"
-	"strings"
-	"time"
+	"net"
+	"syscall"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
 )
 
-func (c *NetworkCollector) collectNetworkConnections(eventCh chan<- interface{}) {
-	// Get real network connections using netstat
-	cmd := exec.Command("netstat", "-ano", "-p", "tcp")
-	output, err := cmd.Output()
-	if err != nil {
-		log.Printf("Failed to get network connections: %v", err)
-		c.collectSimulatedConnections(eventCh)
-		return
-	}
-
-	lines := strings.Split(string(output), "\n")
-
-	for i := 4; i < len(lines); i++ { // Skip header lines
-		line := strings.TrimSpace(lines[i])
-		if line == "" {
-			continue
-		}
-
-		fields := strings.Fields(line)
-		if len(fields) < 5 {
-			continue
-		}
-
-		protocol := fields[0]
-		localAddr := strings.Split(fields[1], ":")
-		remoteAddr := strings.Split(fields[2], ":")
-		state := fields[3]
-		pidStr := fields[4]
-
-		if len(localAddr) < 2 || len(remoteAddr) < 2 {
-			continue
-		}
-
-		localPort, err := strconv.Atoi(localAddr[len(localAddr)-1])
+// listConnections returns the current TCP connections through the IP Helper
+// API (GetExtendedTcpTable), which is what netstat itself uses. Going straight
+// to the API avoids spawning processes and gives the owning PID of every row.
+func (c *NetworkCollector) listConnections() ([]*NetworkData, error) {
+	var out []*NetworkData
+	for _, family := range []struct {
+		af uint32
+		v6 bool
+	}{{windows.AF_INET, false}, {windows.AF_INET6, true}} {
+		table, err := extendedTCPTable(family.af)
 		if err != nil {
-			continue
+			return nil, err
 		}
+		out = append(out, parseTCPTable(table, family.v6)...)
+	}
+	return filterReportable(out), nil
+}
 
-		remotePort, err := strconv.Atoi(remoteAddr[len(remoteAddr)-1])
-		if err != nil {
-			remotePort = 0
+func filterReportable(conns []*NetworkData) []*NetworkData {
+	var out []*NetworkData
+	for _, conn := range conns {
+		if isReportable(conn) {
+			out = append(out, conn)
 		}
+	}
+	return out
+}
 
-		pid, err := strconv.Atoi(pidStr)
-		if err != nil {
-			continue
+var (
+	modIphlpapi             = windows.NewLazySystemDLL("iphlpapi.dll")
+	procGetExtendedTcpTable = modIphlpapi.NewProc("GetExtendedTcpTable")
+)
+
+const (
+	tcpTableOwnerPIDAll     = 5 // TCP_TABLE_OWNER_PID_ALL
+	errorInsufficientBuffer = 122
+	tcpRowSizeV4            = 24
+	tcpRowSizeV6            = 56
+)
+
+var tcpStateNames = map[uint32]string{
+	1:  "CLOSED",
+	2:  "LISTEN",
+	3:  "SYN_SENT",
+	4:  "SYN_RCVD",
+	5:  "ESTABLISHED",
+	6:  "TIME_WAIT",
+	7:  "FIN_WAIT_1",
+	8:  "FIN_WAIT_2",
+	9:  "CLOSE_WAIT",
+	10: "LAST_ACK",
+	11: "DELETE_TCB",
+}
+
+// extendedTCPTable returns the raw MIB_TCPTABLE_OWNER_PID /
+// MIB_TCP6TABLE_OWNER_PID buffer: a DWORD with the number of rows followed by
+// the packed rows.
+func extendedTCPTable(af uint32) ([]byte, error) {
+	var size uint32
+	// A zero-length buffer makes the call fail with ERROR_INSUFFICIENT_BUFFER
+	// and report the required size.
+	r, _, _ := procGetExtendedTcpTable.Call(0, uintptr(unsafe.Pointer(&size)), 0,
+		uintptr(af), tcpTableOwnerPIDAll, 0)
+	if r != 0 && r != errorInsufficientBuffer {
+		return nil, fmt.Errorf("GetExtendedTcpTable: %w", syscall.Errno(r))
+	}
+	if size < 4 {
+		return nil, nil
+	}
+
+	// The table can grow between the size query and the real call; retry a
+	// few times with the new size.
+	for attempt := 0; attempt < 3; attempt++ {
+		buf := make([]byte, size)
+		r, _, _ = procGetExtendedTcpTable.Call(uintptr(unsafe.Pointer(&buf[0])), uintptr(unsafe.Pointer(&size)),
+			0, uintptr(af), tcpTableOwnerPIDAll, 0)
+		if r == 0 {
+			return buf, nil
 		}
-
-		// Skip loopback and empty remote addresses
-		if remoteAddr[0] == "127.0.0.1" || remoteAddr[0] == "" {
-			continue
+		if r != errorInsufficientBuffer {
+			return nil, fmt.Errorf("GetExtendedTcpTable: %w", syscall.Errno(r))
 		}
+	}
+	return nil, fmt.Errorf("GetExtendedTcpTable: the table kept growing")
+}
 
-		// Get process information
-		processName := c.getProcessNameForPID(pid)
-		processPath := c.getProcessPathForPID(pid)
+func parseTCPTable(table []byte, v6 bool) []*NetworkData {
+	if len(table) < 4 {
+		return nil
+	}
+	rows := binary.LittleEndian.Uint32(table[:4])
+	rowSize := tcpRowSizeV4
+	if v6 {
+		rowSize = tcpRowSizeV6
+	}
+	if uint64(len(table)) < 4+uint64(rows)*uint64(rowSize) {
+		rows = uint32((len(table) - 4) / rowSize)
+	}
 
-		connection := &NetworkData{
-			Protocol:      protocol,
-			LocalAddress:  strings.Join(localAddr[:len(localAddr)-1], ":"),
-			LocalPort:     localPort,
-			RemoteAddress: remoteAddr[0],
-			RemotePort:    remotePort,
-			State:         state,
-			PID:           pid,
-			ProcessName:   processName,
-			ProcessPath:   processPath,
+	var out []*NetworkData
+	for i := uint32(0); i < rows; i++ {
+		row := table[4+i*uint32(rowSize):]
+		conn := rowV4(row)
+		if v6 {
+			conn = rowV6(row)
 		}
-		c.enrichConnection(connection)
+		out = append(out, &conn)
+	}
+	return out
+}
 
-		if eventCh != nil {
-			eventCh <- connection
-		}
+// rowV4 decodes a MIB_TCPROW_OWNER_PID. Addresses are stored in network byte
+// order and ports as 16-bit values in the low half of a DWORD, also in
+// network byte order.
+func rowV4(row []byte) NetworkData {
+	state := binary.LittleEndian.Uint32(row[0:4])
+	local := binary.LittleEndian.Uint32(row[4:8])
+	localPort := binary.LittleEndian.Uint32(row[8:12])
+	remote := binary.LittleEndian.Uint32(row[12:16])
+	remotePort := binary.LittleEndian.Uint32(row[16:20])
+	pid := binary.LittleEndian.Uint32(row[20:24])
 
-		log.Printf("Network Event: %s %s:%d -> %s:%d (PID: %d, Process: %s) [Country: %s, ASN: %s, Threat: %v]",
-			protocol, connection.LocalAddress, localPort,
-			remoteAddr[0], remotePort,
-			pid, processName, connection.RemoteCountry, connection.RemoteASN, connection.IsKnownMalicious)
+	return NetworkData{
+		Protocol:      "tcp",
+		LocalAddress:  dwordToIPv4(local).String(),
+		LocalPort:     ntohs(localPort),
+		RemoteAddress: dwordToIPv4(remote).String(),
+		RemotePort:    ntohs(remotePort),
+		State:         tcpStateNames[state],
+		PID:           int(pid),
 	}
 }
 
-func (c *NetworkCollector) GetConnections() []*NetworkData {
-	return []*NetworkData{
-		{
-			Protocol:         "TCP",
-			LocalAddress:     "192.168.1.100",
-			LocalPort:        54321,
-			RemoteAddress:    "142.250.191.14",
-			RemotePort:       443,
-			State:            "ESTABLISHED",
-			PID:              5678,
-			ProcessName:      "chrome.exe",
-			ProcessPath:      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
-			RemoteHostname:   "google.com",
-			RemoteCountry:    "US",
-			RemoteASN:        "AS15169 Google LLC",
-			IsTorExit:        false,
-			IsKnownMalicious: false,
-			LastActivity:     time.Now(),
-		},
-		{
-			Protocol:         "TCP",
-			LocalAddress:     "192.168.1.100",
-			LocalPort:        49152,
-			RemoteAddress:    "151.101.1.69",
-			RemotePort:       443,
-			State:            "ESTABLISHED",
-			PID:              1234,
-			ProcessName:      "explorer.exe",
-			ProcessPath:      "C:\\Windows\\explorer.exe",
-			RemoteHostname:   "github.com",
-			RemoteCountry:    "US",
-			RemoteASN:        "AS36459 GitHub, Inc.",
-			IsTorExit:        false,
-			IsKnownMalicious: false,
-			LastActivity:     time.Now(),
-		},
+// rowV6 decodes a MIB_TCP6ROW_OWNER_PID.
+func rowV6(row []byte) NetworkData {
+	localPort := binary.LittleEndian.Uint32(row[20:24])
+	remotePort := binary.LittleEndian.Uint32(row[44:48])
+	state := binary.LittleEndian.Uint32(row[48:52])
+	pid := binary.LittleEndian.Uint32(row[52:56])
+
+	return NetworkData{
+		Protocol:      "tcp",
+		LocalAddress:  net.IP(row[0:16]).String(),
+		LocalPort:     ntohs(localPort),
+		RemoteAddress: net.IP(row[24:40]).String(),
+		RemotePort:    ntohs(remotePort),
+		State:         tcpStateNames[state],
+		PID:           int(pid),
 	}
 }
 
-// Helper functions for network collector
-func (c *NetworkCollector) getProcessNameForPID(pid int) string {
-	cmd := exec.Command("wmic", "process", "where", fmt.Sprintf("ProcessId=%d", pid), "get", "Name", "/format:list")
-	output, err := cmd.Output()
-	if err != nil {
-		return "unknown"
-	}
-
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "Name=") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "Name="))
-		}
-	}
-	return "unknown"
+func dwordToIPv4(v uint32) net.IP {
+	return net.IPv4(byte(v), byte(v>>8), byte(v>>16), byte(v>>24))
 }
 
-func (c *NetworkCollector) getProcessPathForPID(pid int) string {
-	cmd := exec.Command("wmic", "process", "where", fmt.Sprintf("ProcessId=%d", pid), "get", "ExecutablePath", "/format:list")
-	output, err := cmd.Output()
-	if err != nil {
-		return ""
-	}
-
-	lines := strings.Split(string(output), "\n")
-	for _, line := range lines {
-		if strings.Contains(line, "ExecutablePath=") {
-			return strings.TrimSpace(strings.TrimPrefix(line, "ExecutablePath="))
-		}
-	}
-	return ""
-}
-
-// collectSimulatedConnections is a fallback method
-func (c *NetworkCollector) collectSimulatedConnections(eventCh chan<- interface{}) {
-	connections := c.GetConnections()
-
-	for _, conn := range connections {
-		if eventCh != nil {
-			eventCh <- conn
-		}
-		log.Printf("Simulated Network Event: %s %s:%d -> %s:%d (PID: %d, Process: %s) [Country: %s, Threat: %v]",
-			conn.Protocol, conn.LocalAddress, conn.LocalPort,
-			conn.RemoteAddress, conn.RemotePort, conn.PID, conn.ProcessName, conn.RemoteCountry, conn.IsKnownMalicious)
-	}
+// ntohs converts a port from network to host byte order.
+func ntohs(v uint32) int {
+	return int((v&0xff)<<8 | (v>>8)&0xff)
 }

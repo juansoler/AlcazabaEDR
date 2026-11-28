@@ -2,55 +2,71 @@ package collectors
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
-// NetworkData describes a network connection event. Platform-specific
-// collectors (network_windows.go, network_linux.go) fill it from native
-// sources (netstat / ss / /proc).
+// NetworkData describes one TCP connection observed on the endpoint. Only
+// fields read from the operating system are set; there is no geolocation,
+// reverse-DNS or reputation data fabricated at this layer.
 type NetworkData struct {
-	Protocol           string    `json:"protocol"`
-	LocalAddress       string    `json:"local_address"`
-	LocalPort          int       `json:"local_port"`
-	RemoteAddress      string    `json:"remote_address"`
-	RemotePort         int       `json:"remote_port"`
-	State              string    `json:"state"`
-	PID                int       `json:"pid"`
-	ProcessName        string    `json:"process_name"`
-	ProcessPath        string    `json:"process_path"`
-	BytesSent          int64     `json:"bytes_sent"`
-	BytesReceived      int64     `json:"bytes_received"`
-	ConnectionDuration int64     `json:"connection_duration"`
-	RemoteHostname     string    `json:"remote_hostname"`
-	RemoteCountry      string    `json:"remote_country"`
-	RemoteASN          string    `json:"remote_asn"`
-	IsTorExit          bool      `json:"is_tor_exit"`
-	IsKnownMalicious   bool      `json:"is_known_malicious"`
-	TCPFlags           string    `json:"tcp_flags"`
-	LastActivity       time.Time `json:"last_activity"`
+	Protocol      string    `json:"protocol"`
+	LocalAddress  string    `json:"local_address"`
+	LocalPort     int       `json:"local_port"`
+	RemoteAddress string    `json:"remote_address"`
+	RemotePort    int       `json:"remote_port"`
+	State         string    `json:"state"`
+	PID           int       `json:"pid"`
+	ProcessName   string    `json:"process_name"`
+	ProcessPath   string    `json:"process_path"`
+	FirstSeen     time.Time `json:"first_seen"`
+}
+
+func (n *NetworkData) key() string {
+	return fmt.Sprintf("%s|%s:%d|%s:%d", n.Protocol, n.LocalAddress, n.LocalPort, n.RemoteAddress, n.RemotePort)
 }
 
 type NetworkCollector struct {
-	enabled bool
+	interval time.Duration
+
+	// list is the platform-specific part; tests replace it.
+	list func() ([]*NetworkData, error)
+
+	mu     sync.Mutex
+	lookup ProcessLookup
+	seen   map[string]string // connection key -> last reported state
 }
 
 func NewNetworkCollector() *NetworkCollector {
-	return &NetworkCollector{
-		enabled: true,
+	c := &NetworkCollector{
+		interval: envDuration("SENTINEL_NETWORK_INTERVAL", 5*time.Second),
+		seen:     make(map[string]string),
 	}
+	c.list = c.listConnections
+	return c
 }
 
+// SetProcessLookup lets the collector attach the process that owns each
+// connection, using the latest process snapshot.
+func (c *NetworkCollector) SetProcessLookup(lookup ProcessLookup) {
+	c.mu.Lock()
+	c.lookup = lookup
+	c.mu.Unlock()
+}
+
+// Start polls the TCP table until ctx is cancelled. A connection is reported
+// the first time it is seen and again whenever its state changes; unchanged
+// connections are not re-sent on every tick.
 func (c *NetworkCollector) Start(ctx context.Context, eventCh chan<- interface{}) {
-	if !c.enabled {
+	if eventCh == nil {
 		return
 	}
 
-	log.Println("Starting Network Collector")
-
-	ticker := time.NewTicker(5 * time.Second)
+	ticker := time.NewTicker(c.interval)
 	defer ticker.Stop()
 
 	for {
@@ -58,67 +74,79 @@ func (c *NetworkCollector) Start(ctx context.Context, eventCh chan<- interface{}
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			c.collectNetworkConnections(eventCh)
+			c.collect(ctx, eventCh)
 		}
 	}
 }
 
-// enrichConnection fills the enrichment fields shared by all platforms.
-func (c *NetworkCollector) enrichConnection(conn *NetworkData) {
-	conn.RemoteHostname = c.resolveHostname(conn.RemoteAddress)
-	conn.RemoteCountry, conn.RemoteASN = c.getGeoInfo(conn.RemoteAddress)
-	conn.IsTorExit = c.isTorExitNode(conn.RemoteAddress)
-	conn.IsKnownMalicious = c.isKnownMaliciousIP(conn.RemoteAddress)
-	conn.LastActivity = time.Now()
-}
-
-func (c *NetworkCollector) resolveHostname(ip string) string {
-	names, err := net.LookupAddr(ip)
-	if err != nil || len(names) == 0 {
-		return ip
-	}
-	return names[0]
-}
-
-func (c *NetworkCollector) getGeoInfo(ip string) (string, string) {
-	// Simplified geoip lookup - in real implementation would use a GeoIP database
-	if strings.HasPrefix(ip, "192.168.") || strings.HasPrefix(ip, "10.") || strings.HasPrefix(ip, "172.") {
-		return "Private", "Private Network"
+func (c *NetworkCollector) collect(ctx context.Context, eventCh chan<- interface{}) {
+	conns, err := c.list()
+	if err != nil {
+		log.Printf("network collector: %v", err)
+		return
 	}
 
-	// Some common IP ranges for demonstration
-	if strings.HasPrefix(ip, "142.250.") {
-		return "US", "AS15169 Google LLC"
-	}
-	if strings.HasPrefix(ip, "151.101.") {
-		return "US", "AS36459 GitHub, Inc."
-	}
-	if strings.HasPrefix(ip, "185.") {
-		return "RU", "AS62239 DREAMSHEET"
-	}
+	c.mu.Lock()
+	lookup := c.lookup
+	c.mu.Unlock()
 
-	return "Unknown", "Unknown"
-}
+	now := time.Now()
+	current := make(map[string]string, len(conns))
 
-func (c *NetworkCollector) isTorExitNode(ip string) bool {
-	// Simplified Tor exit node detection
-	// In real implementation, would check against Tor exit node lists
-	return false
-}
+	for _, conn := range conns {
+		key := conn.key()
+		current[key] = conn.State
+		if last, known := c.seen[key]; known && last == conn.State {
+			continue
+		}
+		conn.FirstSeen = now
+		c.attachProcess(conn, lookup)
 
-func (c *NetworkCollector) isKnownMaliciousIP(ip string) bool {
-	// Simplified malicious IP detection
-	// In real implementation, would check against threat intelligence feeds
-	maliciousIPs := []string{
-		"185.141.63.10",
-		"192.111.132.246",
-		"203.160.69.58",
-	}
-
-	for _, maliciousIP := range maliciousIPs {
-		if strings.Contains(ip, maliciousIP) {
-			return true
+		select {
+		case eventCh <- conn:
+		case <-ctx.Done():
+			return
 		}
 	}
-	return false
+
+	c.mu.Lock()
+	c.seen = current
+	c.mu.Unlock()
+}
+
+func (c *NetworkCollector) attachProcess(conn *NetworkData, lookup ProcessLookup) {
+	conn.ProcessName = "unknown"
+	if lookup == nil || conn.PID <= 0 {
+		return
+	}
+	if name, path, ok := lookup.LookupProcess(conn.PID); ok {
+		conn.ProcessName = name
+		conn.ProcessPath = path
+	}
+}
+
+// isReportable filters out rows that are not connections between the endpoint
+// and another host: listening sockets, closing sockets without an owner,
+// loopback peers and empty remotes.
+func isReportable(conn *NetworkData) bool {
+	if conn.State == "LISTEN" || conn.State == "TIME_WAIT" || conn.RemotePort <= 0 {
+		return false
+	}
+	ip := net.ParseIP(conn.RemoteAddress)
+	return ip != nil && !ip.IsLoopback() && !ip.IsUnspecified()
+}
+
+// canonicalState normalises the state names of the different tools
+// ("ESTAB", "TIME-WAIT") into one set ("ESTABLISHED", "TIME_WAIT").
+func canonicalState(state string) string {
+	state = strings.ToUpper(strings.TrimSpace(state))
+	state = strings.ReplaceAll(state, "-", "_")
+	switch state {
+	case "ESTAB":
+		return "ESTABLISHED"
+	case "SYN_RECV", "SYN_RCVD":
+		return "SYN_RCVD"
+	default:
+		return state
+	}
 }
