@@ -33,7 +33,11 @@ go.work
 ehthumbs.db
 Thumbs.db
 
-# Local environment files
+# Local environment files (.env holds real secrets; keep only *.example tracked)
+.env
+.env.*
+!.env.example
+!.env.*.example
 .env.local
 .env.development.local
 .env.test.local
@@ -61,6 +65,10 @@ certs/ca.*
 bin/
 dist/
 build/
+# Server binaries built in the repo root by mistake (Linux ELF has no extension)
+/sentinel-server
+/sentinel-agent
+/attack_simulator
 
 # Agent binaries served by the deploy API (built locally or by CI)
 deploy/
@@ -114,7 +122,7 @@ pid/
 *.pid
 
 # Docker
-.dockerignore
+# (.dockerignore is tracked on purpose: CI and fresh clones need it)
 
 # Kubernetes
 *.kubeconfig

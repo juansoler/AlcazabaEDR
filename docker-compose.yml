@@ -1,22 +1,4 @@
-version: '3.8'
-
 services:
-  postgres:
-    image: postgres:15-alpine
-    environment:
-      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
-      POSTGRES_DB: ${POSTGRES_DB:-sentinel}
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    ports:
-      - "5432:5432"
-    healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER}"]
-      interval: 5s
-      timeout: 5s
-    restart: unless-stopped
-
   clickhouse:
     image: clickhouse/clickhouse-server:23.8
     environment:
@@ -25,7 +7,6 @@ services:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?Set CLICKHOUSE_PASSWORD in .env}
     volumes:
       - clickhouse_data:/var/lib/clickhouse
-      - ./scripts/init-clickhouse.sql:/docker-entrypoint-initdb.d/init.sql:ro
     ports:
       - "8123:8123"
       - "9000:9000"
@@ -39,12 +20,6 @@ services:
       timeout: 5s
     restart: unless-stopped
 
-  nats:
-    image: nats:2.9-alpine
-    ports:
-      - "4222:4222"
-    restart: unless-stopped
-
   server:
     build:
       context: .
@@ -54,11 +29,10 @@ services:
       HTTP_PORT: ${HTTP_PORT:-8080}
       GRPC_INSECURE: ${GRPC_INSECURE:-false}
       CLICKHOUSE_DSN: ${CLICKHOUSE_DSN:-tcp://clickhouse:9000?username=sentinel&password=${CLICKHOUSE_PASSWORD}&database=sentinel}
-      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://sentinel:${POSTGRES_PASSWORD}@postgres:5432/sentinel}
       SENTINEL_API_KEY: ${SENTINEL_API_KEY:?Set SENTINEL_API_KEY in .env}
-      NATS_URL: ${NATS_URL:-nats://nats:4222}
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3002,http://localhost:3000}
       MTLS_CERT_DIR: "/certs"
+      SIGMA_RULES_PATH: "/rules/sigma"
     ports:
       - "50051:50051"
       - "8080:8080"
@@ -66,8 +40,6 @@ services:
       - ./certs:/certs:ro
       - ./rules:/rules:ro
     depends_on:
-      postgres:
-        condition: service_healthy
       clickhouse:
         condition: service_healthy
     restart: unless-stopped
@@ -86,7 +58,6 @@ services:
       NEXT_PUBLIC_API_KEY: ${SENTINEL_API_KEY}
     ports:
       - "3002:3000"
-volumes:
-  postgres_data:
-  clickhouse_data:
 
+volumes:
+  clickhouse_data:

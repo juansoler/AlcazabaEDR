@@ -1,29 +1,6 @@
-.PHONY: all build-agent build-server build-ui test clean run-docker elastic-up elastic-down elastic-logs elastic-status
-
-# Elastic Stack commands
-elastic-up:
-	docker compose -f docker-compose.elastic.yml up -d
-	@echo "Waiting for Elasticsearch..."
-	@timeout 60 bash -c 'until curl -s http://localhost:9200 > /dev/null 2>&1; do sleep 2; done' 2>/dev/null || true
-	@echo "Run 'make elastic-init' to complete setup"
-
-elastic-down:
-	docker compose -f docker-compose.elastic.yml down
-
-elastic-logs:
-	docker compose -f docker-compose.elastic.yml logs -f
-
-elastic-status:
-	@curl -s -u alcazaba_reader:ChangeMeAlcazabaReader123! http://localhost:9200/_cluster/health | jq . 2>/dev/null || echo "Elasticsearch not available"
-
-elastic-init:
-	./scripts/elastic-init.sh
-
-elastic-stop:
-	docker compose -f docker-compose.elastic.yml stop
-
-elastic-restart:
-	docker compose -f docker-compose.elastic.yml restart
+.PHONY: all build build-agent build-agent-linux build-agent-windows build-deploy \
+        build-server build-ui test test-agent test-server run-docker stop-docker \
+        run-agent run-server run-ui lint generate-proto generate-certs deps clean help
 
 # Build commands
 build-agent-linux:
@@ -50,13 +27,17 @@ build: build-agent build-server build-ui
 
 # Test commands
 test:
-	go test ./... -v -cover
+	go test ./... -cover
 
 test-agent:
 	go test ./pkg/agent/... -v
 
 test-server:
 	go test ./pkg/server/... -v
+
+# The race detector needs cgo, so it only runs where a C toolchain exists.
+test-race:
+	CGO_ENABLED=1 go test -race ./pkg/server/... ./cmd/server/...
 
 # Docker commands
 run-docker:
@@ -83,13 +64,6 @@ lint:
 generate-proto:
 	protoc --go_out=. --go-grpc_out=. pkg/common/proto/*.proto
 
-# Content rules
-sign-rules:
-	./scripts/sign-content.sh
-
-verify-rules:
-	./scripts/verify-content.sh
-
 # Certificates
 generate-certs:
 	./scripts/generate-certs.sh
@@ -107,7 +81,7 @@ deps:
 # Help
 help:
 	@echo "Sentinel EDR - Build Commands"
-	@echo "============================"
+	@echo "============================="
 	@echo "build-agent         - Build agent for current platform"
 	@echo "build-agent-linux   - Build agent for Linux"
 	@echo "build-agent-windows - Build agent for Windows"
@@ -115,6 +89,7 @@ help:
 	@echo "build-server        - Build server"
 	@echo "build-ui            - Build Next.js UI"
 	@echo "test                - Run all tests"
+	@echo "test-race           - Run server tests with the race detector"
 	@echo "run-docker          - Start all services with Docker"
 	@echo "run-agent           - Run agent locally"
 	@echo "run-server          - Run server locally"
@@ -122,13 +97,3 @@ help:
 	@echo "lint                - Run linter"
 	@echo "generate-certs      - Generate mTLS certificates"
 	@echo "clean               - Clean build artifacts"
-	@echo ""
-	@echo "Elastic Stack Commands"
-	@echo "----------------------"
-	@echo "elastic-up          - Start Elastic stack (ES, Kibana, Fleet)"
-	@echo "elastic-down        - Stop Elastic stack"
-	@echo "elastic-logs        - View Elastic stack logs"
-	@echo "elastic-status      - Check Elasticsearch health"
-	@echo "elastic-init        - Initialize Elastic stack (passwords, roles, ILM)"
-	@echo "elastic-stop        - Stop Elastic containers"
-	@echo "elastic-restart     - Restart Elastic containers"

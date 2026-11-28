@@ -1,0 +1,54 @@
+# Controls what is sent to the Docker daemon as build context.
+# This file MUST be tracked: without it a fresh clone or CI would ship
+# .git, node_modules and local certificates/private keys to the daemon.
+
+# Version control and local tooling
+.git
+.gitignore
+.github
+.claude
+.idea
+.vscode
+
+# Secrets and certificates: never part of a build context
+.env
+.env.*
+certs
+
+# Build outputs
+bin
+dist
+build
+deploy
+ui/.next
+ui/node_modules
+*.exe
+sentinel-server
+sentinel-agent
+*.out
+*.test
+
+# Not needed to build the server image
+ui
+docs
+tests
+cmd/test
+cmd/attack_simulator
+*.md
+Makefile
+buf.gen.yaml
+docker-compose*.yml
+*.bat
+*.ps1
+*.py
+*.png
+*.jpg
+*.jpeg
+*.ico
+
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*~
+*.swp
+nul
