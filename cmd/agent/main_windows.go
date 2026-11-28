@@ -6,10 +6,8 @@ package main
 import (
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"encoding/json"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"net"
 	"os"
@@ -35,9 +33,6 @@ var (
 	mu         sync.Mutex
 	agentTray  *AgentTrayUI
 )
-
-// version is injected at build time via -ldflags "-X main.version=x.y.z".
-var version = "dev"
 
 type AgentTrayUI struct {
 	ConnectedItem *systray.MenuItem
@@ -169,7 +164,7 @@ func runAgent() {
 		log.Println("mTLS certificates loaded successfully")
 	}
 
-	conn, err := grpc.Dial("127.0.0.1:50051", grpc.WithTransportCredentials(creds))
+	conn, err := grpc.Dial(serverAddress(), grpc.WithTransportCredentials(creds))
 	if err != nil {
 		log.Fatalf("Failed to connect to server: %v", err)
 	}
@@ -422,21 +417,6 @@ func updateTrayVersion(version string) {
 	agentTray.VersionItem.SetTitle("Version: " + version)
 }
 
-func getHostID() string {
-	hostname, _ := os.Hostname()
-	if hostname == "" {
-		hostname = "unknown"
-	}
-	return fmt.Sprintf("%s-%d", hostname, time.Now().Unix()%10000)
-}
-
-// ActionParameters holds the JSON parameters sent from the server
-type ActionParameters struct {
-	TargetID   string `json:"target_id"`
-	TargetType string `json:"target_type"`
-	AlertID    string `json:"alert_id"`
-}
-
 // executeAction performs the requested action on the endpoint
 func executeAction(action *pb.Action) (success bool, resultMsg string, errorMsg string) {
 	// Parse parameters from JSON
@@ -622,36 +602,6 @@ func addToAllowlist(filePath string) bool {
 
 	log.Printf("Added %s to allowlist", filePath)
 	return true
-}
-
-func loadAgentTLSCredentials() (credentials.TransportCredentials, error) {
-	certsDir := "certs"
-
-	agentCert, err := tls.LoadX509KeyPair(
-		filepath.Join(certsDir, "agent.crt"),
-		filepath.Join(certsDir, "agent.key"),
-	)
-	if err != nil {
-		return nil, fmt.Errorf("failed to load agent certificate: %w", err)
-	}
-
-	caCert, err := ioutil.ReadFile(filepath.Join(certsDir, "ca.crt"))
-	if err != nil {
-		return nil, fmt.Errorf("failed to read CA certificate: %w", err)
-	}
-
-	certPool := x509.NewCertPool()
-	if !certPool.AppendCertsFromPEM(caCert) {
-		return nil, fmt.Errorf("failed to parse CA certificate")
-	}
-
-	return credentials.NewTLS(&tls.Config{
-		Certificates: []tls.Certificate{agentCert},
-		RootCAs:      certPool,
-		ServerName:   "sentinel-server",
-		MinVersion:   tls.VersionTLS12,
-		NextProtos:   []string{"h2", "grpc-exp"},
-	}), nil
 }
 
 // findIconPath finds the icon file path

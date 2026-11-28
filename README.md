@@ -30,13 +30,44 @@ curl http://localhost:8080/health
 
 # Access dashboard
 http://localhost:3002
-
-# Run agent (Windows)
-.\agent.exe
-
-# Run agent (Linux)
-./agent
 ```
+
+## Deploy Agents (one-liner)
+
+Open the **Desplegar** tab in the dashboard and copy the generated command.
+The agent downloads, installs (service/scheduled task), and **enrolls
+automatically** on first connect.
+
+**Windows** (elevated PowerShell):
+```powershell
+irm "http://<server>:8080/api/v1/deploy/agent.ps1?api_key=<KEY>" | iex
+```
+
+**Linux** (root/sudo, systemd):
+```bash
+curl -fsSL "http://<server>:8080/api/v1/deploy/agent.sh?api_key=<KEY>" | sudo bash
+```
+
+What the installers do:
+
+1. Download the agent binary from `/api/v1/deploy/download/<platform>`
+2. Download the mTLS certificates (`ca.crt`, `agent.crt`, `agent.key`)
+3. Persist config (`SENTINEL_SERVER`, `SENTINEL_CERT_DIR`)
+4. Register and start a service (Scheduled Task on Windows, systemd on Linux)
+
+The Docker image already bundles both agent binaries. For local development,
+build them into `deploy/` with:
+
+```bash
+make build-deploy
+```
+
+Agent runtime configuration (set automatically by the installers):
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| SENTINEL_SERVER | 127.0.0.1:50051 | Server gRPC address |
+| SENTINEL_CERT_DIR | certs | Directory with agent mTLS certs |
 
 ## Services
 

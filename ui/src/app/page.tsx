@@ -3,7 +3,7 @@
 import React, { useState, useEffect } from 'react';
 import {
   Shield, Activity, AlertTriangle, Server, History, Settings,
-  RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock
+  RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket
 } from 'lucide-react';
 import type {
   ActionResult, Agent, Alert, AllowlistEntry, DashboardStats,
@@ -16,6 +16,7 @@ import { AlertsView } from '@/components/AlertsView';
 import { AgentsView } from '@/components/AgentsView';
 import { EventsView } from '@/components/EventsView';
 import { QuarantineView } from '@/components/QuarantineView';
+import { DeployView } from '@/components/DeployView';
 import { SettingsView } from '@/components/SettingsView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
@@ -23,7 +24,7 @@ import { ConsoleModal } from '@/components/modals/ConsoleModal';
 
 export default function SentinelDashboard() {
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'events' | 'quarantine' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // Estado de datos
@@ -405,6 +406,7 @@ export default function SentinelDashboard() {
               { id: 'agents', icon: Server, label: 'Agentes' },
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
+              { id: 'deploy', icon: Rocket, label: 'Desplegar' },
               { id: 'settings', icon: Settings, label: 'Configuración' },
             ].map(item => (
               <button
@@ -509,6 +511,11 @@ export default function SentinelDashboard() {
               onAddToAllowlist={addToAllowlist}
               actionInProgress={actionInProgress}
             />
+          )}
+
+          {/* DEPLOY */}
+          {activeTab === 'deploy' && (
+            <DeployView agents={agents} />
           )}
 
           {/* SETTINGS */}

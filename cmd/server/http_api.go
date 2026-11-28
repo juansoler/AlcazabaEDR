@@ -16,7 +16,7 @@ import (
 // The /api/v1 group is protected by the API key middleware; /health is open.
 func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickHouseClient,
 	streamManager *AgentStreamManager, wsHub *WebSocketHub, responseServer *ResponseServer,
-	apiKey string, allowedOrigins []string, tlsEnabled bool) {
+	deployServer *DeployServer, apiKey string, allowedOrigins []string, tlsEnabled bool) {
 
 	router.GET("/health", func(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
@@ -465,6 +465,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 
 		// Threat response endpoints (quarantine, allowlist, actions)
 		responseServer.SetupRoutes(api)
+
+		// Agent deployment endpoints (install scripts, binaries, certs)
+		deployServer.SetupRoutes(api)
 	}
 
 	// WebSocket alerts stream. Browsers cannot set headers on WebSocket

@@ -36,13 +36,23 @@ jobs:
           fi
 
       - name: Vet
-        run: go vet ./pkg/server/... ./pkg/common/... ./cmd/server ./cmd/attack_simulator
+        run: go vet ./...
 
-      - name: Build
-        run: go build ./pkg/server/... ./pkg/common/... ./cmd/server ./cmd/attack_simulator
+      - name: Build all (agent is cross-platform)
+        run: go build ./...
 
       - name: Test
-        run: go test ./pkg/server/... -cover
+        run: go test ./... -cover
+
+      - name: Build Linux agent binary
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/sentinel-agent-linux-amd64 ./cmd/agent
+
+      - name: Upload Linux agent artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-agent-linux-amd64
+          path: bin/sentinel-agent-linux-amd64
+          retention-days: 7
 
   # The agent and its collectors use Windows APIs: build and test on Windows.
   agent:

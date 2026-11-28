@@ -7,8 +7,10 @@ This file provides guidelines for AI coding agents working on this codebase.
 ### Core Commands
 ```bash
 make build              # Build all components (agent, server, UI)
-make build-agent        # Build agent (Windows only - uses Windows APIs)
-make build-agent-windows # Build Windows agent
+make build-agent        # Build agent for current platform
+make build-agent-linux  # Build Linux agent (headless)
+make build-agent-windows # Build Windows agent (systray)
+make build-deploy       # Build agent binaries for the deploy API
 make build-server       # Build server
 make build-ui           # Build Next.js UI
 make test               # Run all tests with coverage
@@ -200,13 +202,17 @@ func TestProcessCollector_DetectChanges(t *testing.T) {
 ```
 sentinel/
 ├── cmd/
-│   ├── agent/            # Agent entrypoint (main_windows.go)
+│   ├── agent/            # Agent entrypoint (cross-platform)
+│   │   ├── agent_common.go  # Shared: version, env config, TLS loader
+│   │   ├── main_windows.go  # Windows agent (systray UI)
+│   │   └── main_linux.go    # Linux agent (headless, systemd)
 │   ├── server/           # Server entrypoint, split by concern:
 │   │   ├── main.go          # Startup/wiring only
 │   │   ├── grpc_service.go  # AgentService gRPC (Stream, Register, Heartbeat)
 │   │   ├── http_api.go      # REST routes (gin)
 │   │   ├── ws_hub.go        # WebSocket hub + origin-checked upgrader
 │   │   ├── auth.go          # X-API-Key middleware
+│   │   ├── deploy_api.go    # Agent deployment (scripts, binaries, certs)
 │   │   └── response_api.go  # Threat response endpoints
 │   ├── attack_simulator/ # Test event generator (uses SENTINEL_API_KEY)
 │   └── test/             # Manual test scripts (//go:build ignore)
@@ -266,6 +272,17 @@ sentinel/
 - `GET /api/v1/quarantine` - List quarantined files
 - `GET /api/v1/allowlist` - List allowlist entries
 - `DELETE /api/v1/data/clear` - Clear all data (requires `?confirm=CLEAR_ALL_DATA`)
+
+### Agent Deployment (one-liner installs)
+- `GET /api/v1/deploy/agent.ps1` - Templated PowerShell installer (Windows)
+- `GET /api/v1/deploy/agent.sh` - Templated bash installer (Linux, systemd)
+- `GET /api/v1/deploy/download/:platform` - Agent binary (windows|linux)
+- `GET /api/v1/deploy/certs/:name` - Agent mTLS certs (ca.crt, agent.crt, agent.key)
+- `GET /api/v1/deploy/info` - Available binaries, TLS status, version
+- Scripts are rendered server-side with ServerURL/APIKey/GRPCAddr baked in;
+  one-liners pass the key as `?api_key=` (accepted by the auth middleware)
+- Binaries come from `DEPLOY_DIR` (default `deploy/`, `/deploy` in Docker);
+  build locally with `make build-deploy`
 
 ### gRPC (Agent-Server)
 - `Stream` - Bidirectional: agent sends events, server pushes actions

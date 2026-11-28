@@ -24,10 +24,10 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Vet and test server packages
+      - name: Vet and test everything
         run: |
-          go vet ./pkg/server/... ./pkg/common/... ./cmd/server
-          go test ./pkg/server/... -cover
+          go vet ./...
+          go test ./... -cover
 
       - name: Cross-compile agent (Windows) as smoke check
         run: CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/agent
@@ -58,6 +58,10 @@ jobs:
           echo "Building agent (Windows amd64)..."
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$LDFLAGS" \
             -o dist/sentinel-agent-windows-amd64.exe ./cmd/agent
+
+          echo "Building agent (Linux amd64)..."
+          CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$LDFLAGS" \
+            -o dist/sentinel-agent-linux-amd64 ./cmd/agent
 
           echo "Building server (Linux amd64)..."
           CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "$LDFLAGS" \

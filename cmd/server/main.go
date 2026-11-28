@@ -180,7 +180,12 @@ func main() {
 	// Threat response endpoints (quarantine, allowlist, actions)
 	responseServer := NewResponseServer(chClient, "data", streamManager)
 
-	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, apiKey, allowedOrigins, tlsEnabled)
+	// Agent deployment endpoints (install scripts, binaries, certs)
+	deployDir := getEnv("DEPLOY_DIR", "deploy")
+	certsDir := getEnv("MTLS_CERT_DIR", "certs")
+	deployServer := NewDeployServer(deployDir, certsDir, grpcPort, tlsEnabled)
+
+	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, apiKey, allowedOrigins, tlsEnabled)
 
 	go func() {
 		log.Println("HTTP server starting on port " + httpPort)
