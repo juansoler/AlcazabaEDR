@@ -214,22 +214,18 @@ sentinel/
 │   │   ├── auth.go          # X-API-Key middleware
 │   │   ├── deploy_api.go    # Agent deployment (scripts, binaries, certs)
 │   │   └── response_api.go  # Threat response endpoints
-│   ├── attack_simulator/ # Test event generator (uses SENTINEL_API_KEY)
+│   ├── attack_simulator/ # Test event generator (HTTP API)
 │   └── test/             # Manual test scripts (//go:build ignore)
 ├── pkg/
 │   ├── agent/
-│   │   ├── collectors/    # Process, network, hash, resource
+│   │   ├── collectors/    # Process, network (native APIs + /proc)
 │   │   └── platform/      # Platform helpers
 │   ├── server/
-│   │   ├── actions/       # Action execution + audit
-│   │   ├── alerts/        # Alert generation
-│   │   ├── detection/     # Sigma, YARA, heuristics
-│   │   ├── enrichment/    # Threat intel (AbuseIPDB, GreyNoise)
-│   │   ├── pipeline/      # Layered filtering: dedup, baseline, scoring, correlation
+│   │   ├── actions/       # Action execution + safety (dry-run, approval, audit)
+│   │   ├── detection/     # Sigma engine
+│   │   ├── pipeline/      # Dedup, baseline, scoring, correlation
 │   │   ├── response/      # Response orchestration (quarantine, allowlist)
-│   │   ├── storage/       # ClickHouse, PostgreSQL
-│   │   ├── telemetry/     # Elastic providers
-│   │   └── threatintel/   # IOC manager
+│   │   └── storage/       # ClickHouse client + event writer
 │   └── common/            # Shared types, proto
 ├── ui/                    # Next.js application
 │   └── src/
@@ -237,8 +233,8 @@ sentinel/
 │       ├── components/    # Views, modals, cards
 │       └── lib/           # api.ts (apiFetch + X-API-Key), types.ts, utils.ts
 ├── rules/
-│   ├── sigma/            # Detection rules
-│   └── yara/             # YARA rules
+│   ├── sigma/            # Sigma detection rules
+│   └── yara/             # YARA file-content rules (not evaluated yet)
 ├── scripts/              # Build/utility scripts
 ├── tests/                # Integration tests
 └── docs/                 # Documentation
@@ -247,15 +243,10 @@ sentinel/
 ## Database Schemas
 
 ### ClickHouse (Events)
-- Events table: Process, network, resource samples
+- Events table: process, network samples
+- Alerts table: alert records
 - Partitioned by month
 - Ordered by event_type, host_id, timestamp
-
-### PostgreSQL (Metadata)
-- Hosts: Registration and status
-- Alerts: Alert tracking and audit
-- Audit logs: Action history
-- Policies: Response policies
 
 ## API Conventions
 
@@ -276,6 +267,7 @@ sentinel/
 ### Agent Deployment (one-liner installs)
 - `GET /api/v1/deploy/agent.ps1` - Templated PowerShell installer (Windows)
 - `GET /api/v1/deploy/agent.sh` - Templated bash installer (Linux, systemd)
+- `GET /api/v1/deploy/checksums` - SHA256 of the downloadable agent binaries
 - `GET /api/v1/deploy/download/:platform` - Agent binary (windows|linux)
 - `GET /api/v1/deploy/certs/:name` - Agent mTLS certs (ca.crt, agent.crt, agent.key)
 - `GET /api/v1/deploy/info` - Available binaries, TLS status, version
@@ -305,26 +297,43 @@ Raw Event → Normalize → Queue → Send (gRPC) → Validate → Store → Det
 
 ### Detection Pipeline
 ```
-Event → Sigma Rules → YARA Rules → Heuristics → Correlation → Alert
+Event → Sigma Rules → Pipeline Scoring → Correlation → Alert
 ```
 
 ### Response Flow
 ```
-Action Request → Validation → Audit → (Dry-run) → Execute → Notify
+Action Request → Validation → Dry-run → Execute → Audit → Notify
 ```
+
+### Response Actions (server)
+- Destructive actions (terminate/kill, quarantine, block) run in dry-run first
+  and require operator approval before execution.
+- Only action types the agent implements are accepted (`kill`, `terminate`,
+  `quarantine`, `block`, `allow`); anything else is rejected.
+- Approved actions are forwarded to the agent through the gRPC bidirectional
+  stream (`AgentStreamManager`).
+
+### Threat Intelligence (server)
+- Off by default: enabled only when `ABUSEIPDB_API_KEY`, `GREYNOISE_API_KEY` or
+  `ALIENVAULT_OTX_ENABLED=true` is set, because lookups send addresses to
+  third parties.
+- Only the public remote address of a network event that already raised an
+  alert is looked up (`cmd/server/threat_intel.go`), by an async worker
+  (`pkg/server/enrichment`), never from the detection path.
+- A source failure is an error, never a "not flagged" reputation.
+- A malicious address (confidence >= 60) raises `threat-intel/ip-reputation`,
+  once per host and address per hour.
 
 ## Important Notes
 
 ### Safety Features
-- All destructive actions disabled by default
+- All destructive actions disabled by default (dry-run mode)
 - `require_approval` flag for sensitive operations
-- `dry_run` mode for testing
 - Complete audit trail
 
 ### Content Signing
-- All rules signed before deployment
-- Agent verifies signatures on update
-- Compromised content rejected
+- Not implemented: detection rules are not signed or verified
+- The agent keeps its own identity on disk (stable across restarts)
 
 ### Performance Targets
 - Agent CPU: <2% average
@@ -334,7 +343,7 @@ Action Request → Validation → Audit → (Dry-run) → Execute → Notify
 
 ## Getting Help
 
-- Architecture: `docs/architecture.md`
-- Deployment: `docs/deployment.md`
+- Architecture: `docs/EDR_ARCHITECTURE.md`
+- Deployment: `docs/deployment.md` (see the repository root for older docs)
 - Rules Guide: `docs/rules-guide.md`
 - Threat Model: `docs/threat-model.md`

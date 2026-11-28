@@ -1,5 +1,39 @@
 # Sentinel EDR - Sistema de Detección y Respuesta Mejorado
 
+## Ronda 2026-11-28 (Respuesta, Despliegue, Higiene)
+
+### Respuesta (fase 3, primer frente)
+- `POST /api/v1/alerts/:id/action` ahora pasa por la política de acciones:
+  dry-run por defecto, aprobación para acciones destructivas (terminate/kill,
+  quarantine, block) antes de ejecutarse, y reenvío al agente vía gRPC stream.
+- Acciones no soportadas por el agente (p.ej. `isolate`) se rechazan con 400.
+- `GET /api/v1/evaluate/file` ya no fabrica un veredicto: devuelve
+  `pending_analysis` salvo que el hash esté en allowlist (estado `allowed`).
+- El manager registra cada respuesta (persistida en `data/response_actions.json`).
+
+### Threat intel (fase 3, worker async)
+- Nuevo `ThreatIntelWorker`: consume encolados de forma async, fuera del path de
+  detección. Solo consulta la dirección remota publica de eventos que ya
+  generaron alerta, y solo si es una IP publica.
+- Cliente reescrito contra las APIs reales: GreyNoise Community
+  (`/v3/community/{ip}`), OTX seccion `general` (con validacion de falsos
+  positivos) y AbuseIPDB (`/api/v2/check`).
+- Corregido: un fallo de red ya no se cachea como "limpio" (era un falso
+  negativo); el resultado lista que fuentes respondieron y cuales fallaron.
+- Desactivado por defecto; se activa con `ABUSEIPDB_API_KEY`, `GREYNOISE_API_KEY`
+  o `ALIENVAULT_OTX_ENABLED=true`.
+- Un hallazgo malicioso genera la alerta `threat-intel/ip-reputation` (una por
+  host y direccion, max. una vez por hora).
+
+### Despliegue
+- `GET /api/v1/deploy/checksums` publica el SHA256 de los binarios del agente.
+- Los instaladores (PowerShell + bash) verifican el hash descargado y abortan si
+  no coincide.
+
+### Higiene
+- Eliminado el matcher YARA simulado y el paquete `elastic_signals`.
+- CI: `go test -race` para server + job de golangci-lint.
+
 ## Ronda de Mejoras 2026-11 (Build, Seguridad, Tests, Refactor)
 
 ### Build

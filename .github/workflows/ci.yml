@@ -44,6 +44,11 @@ jobs:
       - name: Test
         run: go test ./... -cover
 
+      # The race detector needs cgo, which the Windows agent builds do not
+      # use; on Linux it is available and it is where the server runs.
+      - name: Test with the race detector
+        run: go test -race ./pkg/server/... ./cmd/server/...
+
       - name: Build Linux agent binary
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/sentinel-agent-linux-amd64 ./cmd/agent
 
@@ -86,6 +91,24 @@ jobs:
           name: sentinel-agent-windows-amd64
           path: bin/sentinel-agent-windows-amd64.exe
           retention-days: 7
+
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
 
   ui:
     name: UI (Next.js)

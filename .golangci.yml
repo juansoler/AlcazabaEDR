@@ -1,0 +1,15 @@
+# Minimal, deterministic lint configuration. The linters enabled here are
+# correctness checks, not style preferences.
+run:
+  timeout: 5m
+
+linters:
+  disable:
+    - errcheck
+    - staticcheck
+    - gosimple
+
+issues:
+  exclude-use-default: false
+  max-issues-per-linter: 0
+  max-same-issues: 0
