@@ -3,12 +3,9 @@ package detection
 import (
 	"context"
 	"fmt"
-	"io/ioutil"
 	"log"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -41,39 +38,101 @@ func getSigmaRulesPath() string {
 	return "rules/sigma"
 }
 
+// sigmaText decodes a YAML scalar or list into a single string: some rules
+// write "author: [a, b]" where others write a plain string.
+type sigmaText string
+
+func (t *sigmaText) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		*t = sigmaText(value.Value)
+	case yaml.SequenceNode:
+		parts := make([]string, 0, len(value.Content))
+		for _, item := range value.Content {
+			parts = append(parts, item.Value)
+		}
+		*t = sigmaText(strings.Join(parts, ", "))
+	}
+	return nil
+}
+
+// sigmaStringList accepts a scalar or a list of scalars.
+type sigmaStringList []string
+
+func (l *sigmaStringList) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.ScalarNode:
+		*l = []string{value.Value}
+	case yaml.SequenceNode:
+		items := make([]string, 0, len(value.Content))
+		for _, item := range value.Content {
+			items = append(items, item.Value)
+		}
+		*l = items
+	}
+	return nil
+}
+
 type SigmaRule struct {
-	ID             string                 `json:"id"`
-	Title          string                 `json:"title"`
-	Description    string                 `json:"description"`
-	Level          string                 `json:"level"`
-	Status         string                 `json:"status"`
-	Author         string                 `json:"author"`
-	Date           string                 `json:"date"`
-	Modified       string                 `json:"modified"`
-	Log            SigmaLog               `json:"logsource"`
-	Detection      SigmaDetection         `json:"detection"`
-	Falsepositives []string               `json:"falsepositives"`
-	Tags           []string               `json:"tags"`
-	Raw            map[string]interface{} `json:"-"`
+	ID             string          `yaml:"id" json:"id"`
+	Title          string          `yaml:"title" json:"title"`
+	Description    string          `yaml:"description" json:"description"`
+	Level          string          `yaml:"level" json:"level"`
+	Status         string          `yaml:"status" json:"status"`
+	Author         sigmaText       `yaml:"author" json:"author"`
+	Date           sigmaText       `yaml:"date" json:"date"`
+	Modified       sigmaText       `yaml:"modified" json:"modified"`
+	Log            SigmaLog        `yaml:"logsource" json:"logsource"`
+	Detection      SigmaDetection  `yaml:"detection" json:"detection"`
+	Falsepositives sigmaStringList `yaml:"falsepositives" json:"falsepositives"`
+	Tags           []string        `yaml:"tags" json:"tags"`
+
+	// condition and compileErr are filled in by LoadSigmaRules. Rules that
+	// cannot be evaluated are kept in the slice (so the stats can report
+	// them) but skipped by EvaluateEvent.
+	condition  sigmaNode
+	compileErr error
 }
 
 type SigmaLog struct {
-	Category   string `json:"category,omitempty"`
-	Product    string `json:"product,omitempty"`
-	Service    string `json:"service,omitempty"`
-	Definition string `json:"definition,omitempty"`
+	Category   string `yaml:"category" json:"category,omitempty"`
+	Product    string `yaml:"product" json:"product,omitempty"`
+	Service    string `yaml:"service" json:"service,omitempty"`
+	Definition string `yaml:"definition" json:"definition,omitempty"`
 }
 
 type SigmaDetection struct {
-	Condition string                 `json:"condition,omitempty"`
-	Selectors map[string]interface{} `json:"selectors,omitempty"`
-	Timeframe string                 `json:"timeframe,omitempty"`
+	Condition string                 `yaml:"condition" json:"condition,omitempty"`
+	Timeframe string                 `yaml:"timeframe" json:"timeframe,omitempty"`
+	Selectors map[string]interface{} `yaml:"-" json:"selectors,omitempty"`
+}
+
+// UnmarshalYAML keeps the selectors and lifts "condition" and "timeframe" out
+// of the same mapping, which is how Sigma writes the detection section.
+func (d *SigmaDetection) UnmarshalYAML(value *yaml.Node) error {
+	var raw map[string]interface{}
+	if err := value.Decode(&raw); err != nil {
+		return err
+	}
+	d.Selectors = make(map[string]interface{}, len(raw))
+	for key, item := range raw {
+		switch key {
+		case "condition":
+			d.Condition = fmt.Sprintf("%v", item)
+		case "timeframe":
+			d.Timeframe = fmt.Sprintf("%v", item)
+		default:
+			d.Selectors[key] = item
+		}
+	}
+	return nil
 }
 
 type DetectionEngine struct {
-	sigmaRules  []SigmaRule
-	enabled     bool
-	lastCompile time.Time
+	sigmaRules   []SigmaRule
+	enabled      bool
+	lastCompile  time.Time
+	skippedRules int
 }
 
 type Alert struct {
@@ -118,842 +177,381 @@ func NewDetectionEngine() *DetectionEngine {
 	}
 }
 
+// LoadSigmaRules loads the built-in rules and every rule file under
+// rules/sigma, then compiles the conditions once. Compiling at load time
+// keeps the per-event path to matching only.
 func (d *DetectionEngine) LoadSigmaRules() error {
-	log.Println("Loading built-in Sigma rules for EDR...")
-
-	rules := []SigmaRule{
-		// EDR-001 to EDR-005 (existing rules)
-		{
-			ID:          "edr-001",
-			Title:       "Suspicious Process Creation",
-			Description: "Detects creation of suspicious processes with common attack patterns",
-			Level:       "high",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/01",
-			Modified:    "2024/01/01",
-			Log: SigmaLog{
-				Category: "process_creation",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"suspicious_image": []string{
-						"*\\powershell.exe*",
-						"*\\cmd.exe*",
-						"*\\wscript.exe*",
-						"*\\cscript.exe*",
-						"*\\rundll32.exe*",
-					},
-					"suspicious_args": []string{
-						"-enc *",
-						"-nop *",
-						"*bypass*",
-						"*downloadstring*",
-					},
-				},
-				Condition: "suspicious_image and suspicious_args",
-			},
-			Tags: []string{"attack.execution", "attack.t1059.001"},
-		},
-		// New detection rules
-		{
-			ID:          "edr-006",
-			Title:       "Ransomware File Activity",
-			Description: "Detects mass file encryption typical of ransomware attacks",
-			Level:       "critical",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "file_activity",
-				Product:  "windows",
-				Service:  "filesystem",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"ransomware_extensions": []string{
-						"*.locked",
-						"*.encrypted",
-						"*.crypt",
-						"*.ransom",
-						"*.wnry",
-						"*.crypted",
-						"*.locky",
-					},
-				},
-				Condition: "ransomware_extensions",
-			},
-			Tags: []string{"attack.impact", "attack.t1486"},
-		},
-		{
-			ID:          "edr-007",
-			Title:       "Credential Dumping Activity",
-			Description: "Detects tools and techniques commonly used for credential dumping",
-			Level:       "critical",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "process_creation",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"credential_tools": []string{
-						"*mimikatz*",
-						"*procdump*",
-						"*lsass*",
-						"*pypykatz*",
-						"*credential*",
-						"*sekurlsa*",
-						"*dumping*",
-					},
-				},
-				Condition: "credential_tools",
-			},
-			Tags: []string{"attack.credential_access", "attack.t1003"},
-		},
-		{
-			ID:          "edr-008",
-			Title:       "Lateral Movement - WMIExec",
-			Description: "Detects WMI-based lateral movement techniques",
-			Level:       "high",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "process_creation",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"wmi_process": []string{
-						"*wmic*",
-						"*wmiexec*",
-						"*impacket*",
-					},
-					"lateral_movement_args": []string{
-						"*process*call*",
-						"*shadow*copy*",
-						"*create*",
-					},
-				},
-				Condition: "wmi_process",
-			},
-			Tags: []string{"attack.lateral_movement", "attack.t1021.003"},
-		},
-		{
-			ID:          "edr-009",
-			Title:       "Suspicious Scheduled Task Creation",
-			Description: "Detects creation of scheduled tasks for persistence",
-			Level:       "medium",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "scheduled_task",
-				Product:  "windows",
-				Service:  "task_scheduler",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"suspicious_task_names": []string{
-						"*update*",
-						"*backup*",
-						"*sync*",
-						"*cleaner*",
-						"*maintenance*",
-						"*adobe*",
-						"*google*",
-						"*office*",
-					},
-				},
-				Condition: "suspicious_task_names",
-			},
-			Tags: []string{"attack.persistence", "attack.t1053"},
-		},
-		{
-			ID:          "edr-010",
-			Title:       "DNS Tunneling Detection",
-			Description: "Detects potential DNS tunneling activity",
-			Level:       "high",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "network_connection",
-				Product:  "windows",
-				Service:  "dns",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"suspicious_dns": []string{
-						"*.dns*.com",
-						"*.dns*.net",
-						"*.dns*.org",
-						"*dns*tunnel*",
-						"*exfil*",
-						"*long-domain*",
-					},
-				},
-				Condition: "suspicious_dns",
-			},
-			Tags: []string{"attack.command_and_control", "attack.t1071.004"},
-		},
-		{
-			ID:          "edr-011",
-			Title:       "DLL Search Order Hijacking",
-			Description: "Detects DLL search order hijacking techniques",
-			Level:       "medium",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "dll_loading",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"suspicious_dll": []string{
-						"*verclsid*",
-						"*setupapi*",
-						"*cryptsp*",
-						"*samlib*",
-						"*winhttp*",
-					},
-				},
-				Condition: "suspicious_dll",
-			},
-			Tags: []string{"attack.defense_evasion", "attack.t1578"},
-		},
-		{
-			ID:          "edr-012",
-			Title:       "PowerShell AMSI Bypass",
-			Description: "Detects attempts to bypass AMSI scanning",
-			Level:       "high",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "process_creation",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"amsi_bypass": []string{
-						"*amsiInitFailed*",
-						"*[Ref].Assembly.GetType*",
-						"*SecurityException*",
-						"*s%AmsiScanBuffer*",
-					},
-				},
-				Condition: "amsi_bypass",
-			},
-			Tags: []string{"attack.defense_evasion", "attack.t1562"},
-		},
-		{
-			ID:          "edr-013",
-			Title:       "Browser Credential Theft",
-			Description: "Detects processes accessing browser credential storage",
-			Level:       "high",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "file_access",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"browser_paths": []string{
-						"*Chrome*",
-						"*Firefox*",
-						"*Edge*",
-						"*Opera*",
-						"*Browser*",
-					},
-					"credential_files": []string{
-						"*Login*",
-						"*Key4*",
-						"*Key3*",
-						"*WebData*",
-						"*cookies*",
-					},
-				},
-				Condition: "browser_paths and credential_files",
-			},
-			Tags: []string{"attack.credential_access", "attack.t1555"},
-		},
-		{
-			ID:          "edr-014",
-			Title:       "Suspicious Explorer Child Process",
-			Description: "Detects unusual child processes spawned by explorer.exe",
-			Level:       "medium",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "process_creation",
-				Product:  "windows",
-				Service:  "security",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"explorer_parent": []string{
-						"explorer.exe",
-					},
-					"suspicious_children": []string{
-						"cmd.exe",
-						"powershell.exe",
-						"wscript.exe",
-						"cscript.exe",
-						"rundll32.exe",
-						"mshta.exe",
-						"regsvr32.exe",
-					},
-				},
-				Condition: "explorer_parent and suspicious_children",
-			},
-			Tags: []string{"attack.execution", "attack.t1059"},
-		},
-		{
-			ID:          "edr-015",
-			Title:       "High Frequency File Deletion",
-			Description: "Detects mass file deletion indicating potential data destruction",
-			Level:       "critical",
-			Status:      "stable",
-			Author:      "Sentinel EDR Team",
-			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
-			Log: SigmaLog{
-				Category: "file_activity",
-				Product:  "windows",
-				Service:  "filesystem",
-			},
-			Detection: SigmaDetection{
-				Selectors: map[string]interface{}{
-					"destructive_tools": []string{
-						"*del*",
-						"*rm*",
-						"*format*",
-						"*cipher*",
-						"*vssadmin*",
-						"*wbadmin*",
-					},
-				},
-				Condition: "destructive_tools",
-			},
-			Tags: []string{"attack.impact", "attack.t1485"},
-		},
-	}
+	rules := builtinSigmaRules()
 
 	fileRules, err := d.loadSigmaRulesFromFiles()
 	if err != nil {
-		log.Printf("Warning: Could not load Sigma rules from files: %v", err)
+		log.Printf("sigma: could not load rules from files: %v", err)
 	} else {
 		rules = append(rules, fileRules...)
-		log.Printf("Loaded %d Sigma rules from files", len(fileRules))
 	}
 
 	d.sigmaRules = rules
+	d.compile()
 	d.lastCompile = time.Now()
 
-	log.Printf("Loaded %d total Sigma rules", len(d.sigmaRules))
+	loaded := len(rules) - d.skippedRules
+	log.Printf("sigma: %d rules loaded from %s (%d skipped as unsupported)",
+		loaded, getSigmaRulesPath(), d.skippedRules)
+	return nil
+}
+
+// compile parses every condition and rejects the rules that use constructs
+// this engine does not implement.
+func (d *DetectionEngine) compile() {
+	d.skippedRules = 0
+	for i := range d.sigmaRules {
+		rule := &d.sigmaRules[i]
+		rule.compileErr = nil
+
+		if rule.Detection.Condition == "" {
+			rule.compileErr = fmt.Errorf("rule has no condition")
+			d.skippedRules++
+			continue
+		}
+		node, err := parseSigmaCondition(rule.Detection.Condition)
+		if err != nil {
+			rule.compileErr = err
+			d.skippedRules++
+			continue
+		}
+		rule.condition = node
+
+		if err := validateSigmaSelectors(rule.Detection.Selectors); err != nil {
+			rule.compileErr = err
+			d.skippedRules++
+			continue
+		}
+		if err := validateConditionSelectors(node, rule.Detection.Selectors); err != nil {
+			rule.compileErr = err
+			d.skippedRules++
+		}
+	}
+}
+
+// validateConditionSelectors rejects a rule whose condition references a
+// selector that does not exist: it could never match, and silently returning
+// false would hide the mistake.
+func validateConditionSelectors(node sigmaNode, selectors map[string]interface{}) error {
+	switch n := node.(type) {
+	case sigmaTerm:
+		if _, ok := selectors[n.name]; !ok {
+			return fmt.Errorf("condition references unknown selector %q", n.name)
+		}
+	case sigmaQuantifier:
+		if n.them {
+			if len(selectors) == 0 {
+				return fmt.Errorf("condition uses \"them\" without selectors")
+			}
+			return nil
+		}
+		for _, pattern := range n.patterns {
+			found := false
+			for name := range selectors {
+				if sigmaGlobMatch(pattern, name) {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("condition references unknown selector %q", pattern)
+			}
+		}
+	case sigmaAnd:
+		if err := validateConditionSelectors(n.left, selectors); err != nil {
+			return err
+		}
+		return validateConditionSelectors(n.right, selectors)
+	case sigmaOr:
+		if err := validateConditionSelectors(n.left, selectors); err != nil {
+			return err
+		}
+		return validateConditionSelectors(n.right, selectors)
+	case sigmaNot:
+		return validateConditionSelectors(n.child, selectors)
+	}
 	return nil
 }
 
 func (d *DetectionEngine) loadSigmaRulesFromFiles() ([]SigmaRule, error) {
-	var rules []SigmaRule
-
 	rulesPath := getSigmaRulesPath()
-	log.Printf("Loading Sigma rules from: %s", rulesPath)
 
 	entries, err := os.ReadDir(rulesPath)
 	if err != nil {
 		if os.IsNotExist(err) {
-			log.Printf("Sigma rules directory not found: %s", rulesPath)
-			return rules, nil
+			return nil, fmt.Errorf("directory %s not found", rulesPath)
 		}
-		return nil, fmt.Errorf("failed to read sigma rules directory: %w", err)
+		return nil, fmt.Errorf("reading %s: %w", rulesPath, err)
 	}
 
-	log.Printf("Found %d entries in sigma rules directory", len(entries))
-
+	var rules []SigmaRule
 	for _, entry := range entries {
+		path := filepath.Join(rulesPath, entry.Name())
 		if entry.IsDir() {
-			subRules, err := d.loadSigmaRulesFromDir(filepath.Join(rulesPath, entry.Name()))
+			subRules, err := d.loadSigmaRulesFromDir(path)
 			if err != nil {
-				log.Printf("Error loading rules from %s: %v", entry.Name(), err)
+				log.Printf("sigma: %v", err)
 				continue
 			}
 			rules = append(rules, subRules...)
-		} else if filepath.Ext(entry.Name()) == ".yml" || filepath.Ext(entry.Name()) == ".yaml" {
-			rule, err := d.loadSigmaRuleFromFile(filepath.Join(rulesPath, entry.Name()))
-			if err != nil {
-				log.Printf("Error loading rule %s: %v", entry.Name(), err)
-				continue
-			}
-			if rule != nil {
-				rules = append(rules, *rule)
-			}
+			continue
 		}
+		if ext := filepath.Ext(entry.Name()); ext != ".yml" && ext != ".yaml" {
+			continue
+		}
+		rule, err := d.loadSigmaRuleFromFile(path)
+		if err != nil {
+			log.Printf("sigma: %v", err)
+			continue
+		}
+		rules = append(rules, *rule)
 	}
-
 	return rules, nil
 }
 
 func (d *DetectionEngine) loadSigmaRulesFromDir(dirPath string) ([]SigmaRule, error) {
-	var rules []SigmaRule
-
 	entries, err := os.ReadDir(dirPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read directory %s: %w", dirPath, err)
+		return nil, fmt.Errorf("reading %s: %w", dirPath, err)
 	}
 
+	var rules []SigmaRule
 	for _, entry := range entries {
+		path := filepath.Join(dirPath, entry.Name())
 		if entry.IsDir() {
-			subRules, err := d.loadSigmaRulesFromDir(filepath.Join(dirPath, entry.Name()))
+			subRules, err := d.loadSigmaRulesFromDir(path)
 			if err != nil {
-				log.Printf("Error loading rules from %s: %v", entry.Name(), err)
+				log.Printf("sigma: %v", err)
 				continue
 			}
 			rules = append(rules, subRules...)
-		} else if filepath.Ext(entry.Name()) == ".yml" || filepath.Ext(entry.Name()) == ".yaml" {
-			rule, err := d.loadSigmaRuleFromFile(filepath.Join(dirPath, entry.Name()))
-			if err != nil {
-				log.Printf("Error loading rule %s: %v", entry.Name(), err)
-				continue
-			}
-			if rule != nil {
-				rules = append(rules, *rule)
-			}
+			continue
 		}
+		if ext := filepath.Ext(entry.Name()); ext != ".yml" && ext != ".yaml" {
+			continue
+		}
+		rule, err := d.loadSigmaRuleFromFile(path)
+		if err != nil {
+			log.Printf("sigma: %v", err)
+			continue
+		}
+		rules = append(rules, *rule)
 	}
-
 	return rules, nil
 }
 
 func (d *DetectionEngine) loadSigmaRuleFromFile(filePath string) (*SigmaRule, error) {
-	data, err := ioutil.ReadFile(filePath)
+	data, err := os.ReadFile(filePath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to read file %s: %w", filePath, err)
+		return nil, fmt.Errorf("reading %s: %w", filePath, err)
 	}
 
 	var rule SigmaRule
 	if err := yaml.Unmarshal(data, &rule); err != nil {
-		return nil, fmt.Errorf("failed to parse YAML from %s: %w", filePath, err)
+		return nil, fmt.Errorf("parsing %s: %w", filePath, err)
 	}
-
 	if rule.ID == "" {
 		rule.ID = filepath.Base(filePath)
 	}
-
-	log.Printf("Loaded Sigma rule: %s (%s)", rule.Title, rule.ID)
+	if rule.Title == "" {
+		rule.Title = rule.ID
+	}
 	return &rule, nil
 }
 
-func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event) ([]Alert, error) {
-	if !d.enabled {
+// EvaluateEvent runs every compiled rule that applies to the event's log
+// source. A rule that fails to evaluate is skipped silently: it was already
+// reported at load time.
+func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]Alert, error) {
+	if !d.enabled || event == nil {
 		return nil, nil
 	}
 
-	var alerts []Alert
 	eventData := d.eventToMap(event)
+	var alerts []Alert
 
-	for _, rule := range d.sigmaRules {
-		alert, err := d.evaluateRule(rule, event, eventData)
-		if err != nil {
-			log.Printf("Error evaluating rule %s: %v", rule.ID, err)
+	for i := range d.sigmaRules {
+		rule := &d.sigmaRules[i]
+		if rule.compileErr != nil || !d.matchesLogSource(rule, event, agentOS) {
 			continue
 		}
-		if alert != nil {
-			alerts = append(alerts, *alert)
+
+		matcher := newSigmaMatcher(rule.Detection.Selectors, eventData)
+		matched, err := rule.condition.eval(matcher)
+		if err != nil || !matched {
+			continue
 		}
+		alerts = append(alerts, *rule.buildAlert(event, eventData))
 	}
 
 	return alerts, nil
 }
 
-func (d *DetectionEngine) evaluateRule(rule SigmaRule, event *pb.Event, eventData map[string]interface{}) (*Alert, error) {
-	if !d.matchesLogSource(rule, event) {
-		return nil, nil
+func (r *SigmaRule) buildAlert(event *pb.Event, eventData map[string]interface{}) *Alert {
+	level := strings.ToLower(r.Level)
+	if level == "" {
+		level = "medium"
 	}
-
-	matched := d.evaluateCondition(rule.Detection, eventData)
-	if !matched {
-		return nil, nil
+	return &Alert{
+		ID:              fmt.Sprintf("sigma_%s_%s_%d", r.ID, event.HostId, time.Now().UnixNano()),
+		RuleID:          r.ID,
+		RuleTitle:       r.Title,
+		Severity:        level,
+		Description:     r.Description,
+		HostID:          event.HostId,
+		EventID:         event.EventId,
+		Timestamp:       time.Now(),
+		EventData:       eventData,
+		Category:        r.Log.Category,
+		Tags:            r.Tags,
+		FalsePositives:  r.Falsepositives,
+		Status:          "new",
+		Score:           severityScore(level),
+		DetectionMethod: "sigma",
+		DetectionType:   "signature",
 	}
-
-	alert := &Alert{
-		ID:             fmt.Sprintf("alert_%s_%s_%d", rule.ID, event.HostId, time.Now().UnixNano()),
-		RuleID:         rule.ID,
-		RuleTitle:      rule.Title,
-		Severity:       rule.Level,
-		Description:    rule.Description,
-		HostID:         event.HostId,
-		EventID:        event.EventId,
-		Timestamp:      time.Now(),
-		EventData:      eventData,
-		Category:       rule.Log.Category,
-		Tags:           rule.Tags,
-		FalsePositives: rule.Falsepositives,
-		Status:         "new",
-	}
-
-	return alert, nil
 }
 
-func (d *DetectionEngine) matchesLogSource(rule SigmaRule, event *pb.Event) bool {
-	// Simple log source matching based on event type
-	switch event.EventType {
-	case pb.EventType_EVENT_TYPE_PROCESS:
-		return rule.Log.Category == "process_creation"
-	case pb.EventType_EVENT_TYPE_NETWORK:
-		return rule.Log.Category == "network_connection"
-	case pb.EventType_EVENT_TYPE_RESOURCE:
-		return rule.Log.Category == "resource_usage"
-	case pb.EventType_EVENT_TYPE_HASH:
-		return rule.Log.Category == "file_hash"
+// severityScore turns the Sigma level into the 0-100 score used by the UI.
+func severityScore(level string) float64 {
+	switch strings.ToLower(level) {
+	case "critical":
+		return 95
+	case "high":
+		return 80
+	case "medium":
+		return 55
+	case "low":
+		return 30
+	case "informational":
+		return 10
+	default:
+		return 50
+	}
+}
+
+// matchesLogSource decides whether a rule can see the event. Only the log
+// sources the agent actually produces are evaluated; a registry rule, for
+// example, can never match a process event.
+func (d *DetectionEngine) matchesLogSource(rule *SigmaRule, event *pb.Event, agentOS string) bool {
+	if product := strings.ToLower(rule.Log.Product); product != "" && agentOS != "" {
+		if !sigmaProductMatches(product, strings.ToLower(agentOS)) {
+			return false
+		}
+	}
+
+	switch strings.ToLower(rule.Log.Category) {
+	case "process_creation":
+		return event.EventType == pb.EventType_EVENT_TYPE_PROCESS
+	case "network_connection":
+		return event.EventType == pb.EventType_EVENT_TYPE_NETWORK
+	case "":
+		// Rules without a category (cloud, identity, ...) are only useful if
+		// they reference a field the agent collects.
+		return ruleTargetsEndpoint(rule) && event.EventType != pb.EventType_EVENT_TYPE_UNSPECIFIED
 	default:
 		return false
 	}
 }
 
-func (d *DetectionEngine) evaluateCondition(detection SigmaDetection, eventData map[string]interface{}) bool {
-	if detection.Condition == "" {
-		return false
+func sigmaProductMatches(product, agentOS string) bool {
+	if agentOS == "darwin" {
+		agentOS = "macos"
 	}
+	return product == agentOS
+}
 
-	parsedCondition := d.parseSigmaCondition(detection.Condition)
+// endpointFields are the event fields the agent produces. A rule that does not
+// reference any of them cannot match.
+var endpointFields = map[string]bool{
+	"path": true, "name": true, "processname": true, "commandline": true,
+	"parentname": true, "parentprocessid": true, "processid": true, "pid": true,
+	"user": true, "username": true, "remoteaddress": true, "remoteport": true,
+	"localaddress": true, "localport": true, "protocol": true, "hashes": true,
+	"md5": true, "sha1": true, "sha256": true, "filepath": true,
+}
 
-	for _, term := range parsedCondition.Terms {
-		if term.Negated {
-			if d.evaluateDetectionTerm(term, detection, eventData) {
-				return false
+func ruleTargetsEndpoint(rule *SigmaRule) bool {
+	found := false
+	var walk func(selector interface{})
+	walk = func(selector interface{}) {
+		if found {
+			return
+		}
+		switch s := selector.(type) {
+		case map[string]interface{}:
+			for field, condition := range s {
+				if endpointFields[normalizeSigmaField(strings.Split(field, "|")[0])] {
+					found = true
+					return
+				}
+				walk(condition)
 			}
-		} else {
-			if !d.evaluateDetectionTerm(term, detection, eventData) {
-				if parsedCondition.Operator == "and" {
-					return false
+		case []interface{}:
+			for _, item := range s {
+				walk(item)
+			}
+		}
+	}
+	for _, selector := range rule.Detection.Selectors {
+		walk(selector)
+	}
+	return found
+}
+
+// validateSigmaSelectors rejects rules whose modifiers this engine does not
+// implement, so they are reported instead of silently producing nothing.
+func validateSigmaSelectors(selectors map[string]interface{}) error {
+	var walk func(selector interface{}) error
+	walk = func(selector interface{}) error {
+		switch s := selector.(type) {
+		case map[string]interface{}:
+			for field, condition := range s {
+				parts := strings.Split(field, "|")
+				for _, modifier := range parts[1:] {
+					switch strings.ToLower(modifier) {
+					case "contains", "startswith", "endswith", "all", "re", "cidr",
+						"gt", "gte", "lt", "lte", "case_sensitive", "casesensitive", "exists",
+						"windash", "base64", "base64offset", "fieldref", "":
+					default:
+						return fmt.Errorf("unsupported modifier %q", modifier)
+					}
+				}
+				if err := walk(condition); err != nil {
+					return err
+				}
+			}
+		case []interface{}:
+			for _, item := range s {
+				if err := walk(item); err != nil {
+					return err
 				}
 			}
 		}
+		return nil
 	}
-
-	if parsedCondition.Operator == "or" {
-		for _, term := range parsedCondition.Terms {
-			if d.evaluateDetectionTerm(term, detection, eventData) {
-				return true
-			}
+	for _, selector := range selectors {
+		if err := walk(selector); err != nil {
+			return err
 		}
-		return false
 	}
-
-	return true
+	return nil
 }
 
-type SigmaCondition struct {
-	Operator string
-	Terms    []SigmaConditionTerm
-}
-
-type SigmaConditionTerm struct {
-	Name     string
-	Negated  bool
-	Wildcard bool
-}
-
-func (d *DetectionEngine) parseSigmaCondition(condition string) SigmaCondition {
-	cond := SigmaCondition{Operator: "and"}
-
-	condition = strings.TrimSpace(condition)
-
-	if strings.Contains(condition, " and ") {
-		cond.Operator = "and"
-	} else if strings.Contains(condition, " or ") {
-		cond.Operator = "or"
-	}
-
-	if condition == "all of *" || condition == "1 of *" {
-		cond.Operator = "and"
-		cond.Terms = append(cond.Terms, SigmaConditionTerm{Wildcard: true})
-		return cond
-	}
-
-	terms := strings.Fields(condition)
-	for _, term := range terms {
-		term = strings.TrimSpace(term)
-		if term == "" || term == "and" || term == "or" || term == "all" || term == "of" {
-			continue
-		}
-
-		negated := false
-		if strings.HasPrefix(term, "not ") {
-			negated = true
-			term = strings.TrimPrefix(term, "not ")
-		}
-
-		if strings.HasSuffix(term, "*") {
-			wildcardName := strings.TrimSuffix(term, "*")
-			cond.Terms = append(cond.Terms, SigmaConditionTerm{Name: wildcardName, Negated: negated, Wildcard: true})
-		} else {
-			cond.Terms = append(cond.Terms, SigmaConditionTerm{Name: term, Negated: negated, Wildcard: false})
-		}
-	}
-
-	return cond
-}
-
-func (d *DetectionEngine) evaluateDetectionTerm(term SigmaConditionTerm, detection SigmaDetection, eventData map[string]interface{}) bool {
-	var matchingSelectors []string
-
-	if term.Wildcard {
-		for selectorName := range detection.Selectors {
-			if strings.HasPrefix(selectorName, term.Name) {
-				matchingSelectors = append(matchingSelectors, selectorName)
-			}
-		}
-	} else {
-		if _, exists := detection.Selectors[term.Name]; exists {
-			matchingSelectors = append(matchingSelectors, term.Name)
-		}
-	}
-
-	for _, selectorName := range matchingSelectors {
-		if selector, exists := detection.Selectors[selectorName]; exists {
-			if d.evaluateSelector(selector, eventData) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-func (d *DetectionEngine) evaluateSelector(selector interface{}, eventData map[string]interface{}) bool {
-	switch s := selector.(type) {
-	case []interface{}:
-		for _, item := range s {
-			if d.evaluateSelectorItem(item, eventData) {
-				return true
-			}
-		}
-	case map[string]interface{}:
-		for field, condition := range s {
-			if d.evaluateFieldCondition(field, condition, eventData) {
-				return true
-			}
-		}
-	case interface{}:
-		if sMap, ok := s.(map[string]interface{}); ok {
-			for field, condition := range sMap {
-				if d.evaluateFieldCondition(field, condition, eventData) {
-					return true
-				}
-			}
-		}
-	}
-	return false
-}
-
-func (d *DetectionEngine) evaluateSelectorItem(item interface{}, eventData map[string]interface{}) bool {
-	switch i := item.(type) {
-	case string:
-		return d.matchesPattern(i, eventData)
-	case map[string]interface{}:
-		for field, condition := range i {
-			if d.evaluateFieldCondition(field, condition, eventData) {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func (d *DetectionEngine) matchesPatternWithModifier(pattern string, value string) bool {
-	parts := strings.SplitN(pattern, "|", 2)
-	basePattern := parts[0]
-	modifier := ""
-	if len(parts) > 1 {
-		modifier = parts[1]
-	}
-
-	regexPattern := strings.ReplaceAll(basePattern, "*", ".*")
-	regexPattern = strings.ReplaceAll(regexPattern, "?", ".")
-
-	regex, err := regexp.Compile("(?i)" + regexPattern)
-	if err != nil {
-		log.Printf("Invalid regex pattern: %s", pattern)
-		return false
-	}
-
-	switch modifier {
-	case "contains":
-		return strings.Contains(strings.ToLower(value), strings.ToLower(basePattern))
-	case "endswith":
-		return strings.HasSuffix(value, basePattern)
-	case "startswith":
-		return strings.HasPrefix(value, basePattern)
-	default:
-		return regex.MatchString(value)
-	}
-}
-
-func (d *DetectionEngine) evaluateFieldCondition(field string, condition interface{}, eventData map[string]interface{}) bool {
-	value, exists := eventData[field]
-	if !exists {
-		return false
-	}
-
-	valueStr, isString := value.(string)
-	if !isString {
-		valueFloat, isFloat := value.(float64)
-		if isFloat {
-			valueStr = fmt.Sprintf("%f", valueFloat)
-		} else {
-			valueStr = fmt.Sprintf("%v", value)
-		}
-	}
-
-	switch c := condition.(type) {
-	case string:
-		return d.matchesPatternWithModifier(c, valueStr)
-	case []interface{}:
-		for _, item := range c {
-			if d.evaluateFieldCondition(field, item, eventData) {
-				return true
-			}
-		}
-	case map[string]interface{}:
-		for modifier, modValue := range c {
-			if d.evaluateModifier(field, modifier, modValue, valueStr, eventData) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-func (d *DetectionEngine) evaluateModifier(field, modifier string, modValue interface{}, fieldValue string, eventData map[string]interface{}) bool {
-	switch modifier {
-	case "contains":
-		if val, ok := modValue.(string); ok {
-			return strings.Contains(strings.ToLower(fieldValue), strings.ToLower(val))
-		}
-	case "endswith":
-		if val, ok := modValue.(string); ok {
-			return strings.HasSuffix(fieldValue, val)
-		}
-	case "startswith":
-		if val, ok := modValue.(string); ok {
-			return strings.HasPrefix(fieldValue, val)
-		}
-	case "|contains":
-		if val, ok := modValue.(string); ok {
-			return strings.Contains(strings.ToLower(fieldValue), strings.ToLower(val))
-		}
-	case "|endswith":
-		if val, ok := modValue.(string); ok {
-			return strings.HasSuffix(fieldValue, val)
-		}
-	case "|startswith":
-		if val, ok := modValue.(string); ok {
-			return strings.HasPrefix(fieldValue, val)
-		}
-	case "gt":
-		if val, err := strconv.ParseFloat(fmt.Sprintf("%v", modValue), 64); err == nil {
-			if fieldFloat, err := strconv.ParseFloat(fieldValue, 64); err == nil {
-				return fieldFloat > val
-			}
-		}
-	case "lt":
-		if val, err := strconv.ParseFloat(fmt.Sprintf("%v", modValue), 64); err == nil {
-			if fieldFloat, err := strconv.ParseFloat(fieldValue, 64); err == nil {
-				return fieldFloat < val
-			}
-		}
-	case "gte":
-		if val, err := strconv.ParseFloat(fmt.Sprintf("%v", modValue), 64); err == nil {
-			if fieldFloat, err := strconv.ParseFloat(fieldValue, 64); err == nil {
-				return fieldFloat >= val
-			}
-		}
-	case "lte":
-		if val, err := strconv.ParseFloat(fmt.Sprintf("%v", modValue), 64); err == nil {
-			if fieldFloat, err := strconv.ParseFloat(fieldValue, 64); err == nil {
-				return fieldFloat <= val
-			}
-		}
-	case "equals":
-		if val, ok := modValue.(string); ok {
-			return strings.EqualFold(fieldValue, val)
-		}
-	case "not_equals":
-		if val, ok := modValue.(string); ok {
-			return !strings.EqualFold(fieldValue, val)
-		}
-	case "re":
-		if val, ok := modValue.(string); ok {
-			regex, err := regexp.Compile("(?i)" + val)
-			if err == nil {
-				return regex.MatchString(fieldValue)
-			}
-		}
-	}
-	return false
-}
-
-func (d *DetectionEngine) matchesPattern(pattern string, eventData map[string]interface{}) bool {
-	// Remove wildcards and create regex
-	regexPattern := strings.ReplaceAll(pattern, "*", ".*")
-	regexPattern = strings.ReplaceAll(regexPattern, "?", ".")
-
-	regex, err := regexp.Compile("(?i)" + regexPattern)
-	if err != nil {
-		log.Printf("Invalid regex pattern: %s", pattern)
-		return false
-	}
-
-	// Check against relevant fields
-	fields := []string{"name", "path", "command_line", "process_name", "local_address", "remote_address"}
-
-	for _, field := range fields {
-		if value, exists := eventData[field]; exists {
-			if str, ok := value.(string); ok {
-				if regex.MatchString(str) {
-					return true
-				}
-			}
-		}
-	}
-
-	return false
-}
-
+// eventToMap flattens the event into the keys the Sigma rules address. Every
+// key is lower case and uses underscores; sigmaFieldAliases maps the Sigma
+// field names onto them.
 func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
-	data := make(map[string]interface{})
-
-	data["event_id"] = event.EventId
-	data["host_id"] = event.HostId
-	data["event_type"] = event.EventType.String()
-	data["timestamp"] = event.Timestamp
+	data := map[string]interface{}{
+		"event_id":   event.EventId,
+		"host_id":    event.HostId,
+		"event_type": event.EventType.String(),
+		"timestamp":  event.Timestamp,
+	}
 
 	switch e := event.EventData.(type) {
 	case *pb.Event_Process:
@@ -967,6 +565,10 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["user"] = p.User
 		data["hash"] = p.Hash
 		data["session_id"] = p.SessionId
+		if p.Hash != "" {
+			data["sha256"] = p.Hash
+			data["hashes"] = "SHA256=" + p.Hash
+		}
 
 	case *pb.Event_Network:
 		n := e.Network
@@ -978,6 +580,8 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["state"] = n.State
 		data["pid"] = n.Pid
 		data["process_name"] = n.ProcessName
+		data["path"] = n.ProcessName
+		data["name"] = filepath.Base(n.ProcessName)
 		data["remote"] = fmt.Sprintf("%s:%d", n.RemoteAddress, n.RemotePort)
 
 	case *pb.Event_Resource:
@@ -995,6 +599,9 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["md5"] = h.Md5
 		data["sha1"] = h.Sha1
 		data["sha256"] = h.Sha256
+		data["hashes"] = strings.Join([]string{
+			"MD5=" + h.Md5, "SHA1=" + h.Sha1, "SHA256=" + h.Sha256,
+		}, ",")
 		data["file_size"] = h.FileSize
 		data["process_name"] = h.ProcessName
 		data["pid"] = h.Pid
@@ -1004,30 +611,27 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 }
 
 func (d *DetectionEngine) GetRuleStats() map[string]int {
-	stats := make(map[string]int)
-	stats["total_rules"] = len(d.sigmaRules)
-
-	severityCount := make(map[string]int)
-	for _, rule := range d.sigmaRules {
-		severityCount[rule.Level]++
+	stats := map[string]int{
+		"total_rules": len(d.sigmaRules),
+		"skipped":     d.skippedRules,
 	}
 
+	severityCount := map[string]int{}
+	for _, rule := range d.sigmaRules {
+		if rule.compileErr != nil {
+			continue
+		}
+		severityCount[strings.ToLower(rule.Level)]++
+	}
 	stats["critical"] = severityCount["critical"]
 	stats["high"] = severityCount["high"]
 	stats["medium"] = severityCount["medium"]
 	stats["low"] = severityCount["low"]
-
 	return stats
 }
 
-func (d *DetectionEngine) Enable() {
-	d.enabled = true
-}
-
-func (d *DetectionEngine) Disable() {
-	d.enabled = false
-}
-
+func (d *DetectionEngine) Enable()  { d.enabled = true }
+func (d *DetectionEngine) Disable() { d.enabled = false }
 func (d *DetectionEngine) IsEnabled() bool {
 	return d.enabled
 }

@@ -19,12 +19,23 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 	deployServer *DeployServer, apiKey string, allowedOrigins []string, tlsEnabled bool) {
 
 	router.GET("/health", func(c *gin.Context) {
-		c.JSON(http.StatusOK, gin.H{
-			"status":     "ok",
-			"grpc":       "running",
-			"clickhouse": "connected",
-			"detection":  "enabled",
-			"tls":        tlsEnabled,
+		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+		defer cancel()
+
+		clickhouseStatus := "connected"
+		httpStatus := http.StatusOK
+		if err := chClient.Ping(ctx); err != nil {
+			clickhouseStatus = "unavailable"
+			httpStatus = http.StatusServiceUnavailable
+		}
+
+		c.JSON(httpStatus, gin.H{
+			"status":      "ok",
+			"grpc":        "running",
+			"clickhouse":  clickhouseStatus,
+			"detection":   server.detectionEngine.IsEnabled(),
+			"sigma_rules": server.detectionEngine.SigmaRuleCount(),
+			"tls":         tlsEnabled,
 		})
 	})
 
@@ -46,19 +57,37 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			mediumAlerts := alertStats["medium"]
 			lowAlerts := alertStats["low"]
 
+			pipelineStats := server.eventPipeline.GetStats()
+			writerStats := map[string]int64{}
+			if server.eventWriter != nil {
+				writerStats = server.eventWriter.Stats()
+			}
+
+			threatIntelStats := gin.H{"enabled": false}
+			if server.threatIntel != nil {
+				stats := server.threatIntel.Stats()
+				threatIntelStats = gin.H{
+					"enabled":  true,
+					"lookups":  stats.Lookups,
+					"findings": stats.Findings,
+					"errors":   stats.Errors,
+					"dropped":  stats.Dropped,
+				}
+			}
+
 			c.JSON(http.StatusOK, gin.H{
-				"agents_connected": agentCount,
-				"events_processed": eventCount,
-				"alerts_generated": criticalAlerts + highAlerts + mediumAlerts + lowAlerts,
-				"critical_alerts":  criticalAlerts,
-				"high_alerts":      highAlerts,
-				"medium_alerts":    mediumAlerts,
-				"low_alerts":       lowAlerts,
-				"detection_engines": map[string]interface{}{
-					"enabled": true,
-					"engines": 3,
-				},
-				"tls_enabled": tlsEnabled,
+				"agents_connected":  agentCount,
+				"events_processed":  eventCount,
+				"alerts_generated":  criticalAlerts + highAlerts + mediumAlerts + lowAlerts,
+				"critical_alerts":   criticalAlerts,
+				"high_alerts":       highAlerts,
+				"medium_alerts":     mediumAlerts,
+				"low_alerts":        lowAlerts,
+				"detection_engines": server.detectionEngine.GetEngineStats(),
+				"pipeline":          pipelineStats,
+				"event_writer":      writerStats,
+				"threat_intel":      threatIntelStats,
+				"tls_enabled":       tlsEnabled,
 			})
 		})
 
@@ -80,89 +109,27 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		// Event ingestion for the attack simulator. Real agents use gRPC.
+		// The event goes through the same pipeline and detection engines as an
+		// agent event: the server computes the score, and any field the client
+		// sends that claims a score or a threat verdict is ignored.
 		api.POST("/events", func(c *gin.Context) {
-			var eventData map[string]interface{}
-			if err := c.ShouldBindJSON(&eventData); err != nil {
+			var payload simulatedEvent
+			if err := c.ShouldBindJSON(&payload); err != nil {
 				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 				return
 			}
 
-			eventType := "unknown"
-			if t, ok := eventData["event_type"].(string); ok {
-				eventType = t
+			event, err := payload.toProto()
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
 			}
 
-			hostID := "TEST-HOST"
-			if h, ok := eventData["host_id"].(string); ok {
-				hostID = h
-			}
-
-			severity := "medium"
-			score := 50
-			title := fmt.Sprintf("Simulated Event: %s", eventType)
-
-			if ti, ok := eventData["threat_intel"].(map[string]interface{}); ok {
-				if isMal, ok := ti["is_malicious"].(bool); ok && isMal {
-					severity = "high"
-					score = 75
-					title = "Malicious Activity Detected"
-				}
-				if malScore, ok := ti["malicious_score"].(float64); ok {
-					score = int(malScore)
-					if score >= 80 {
-						severity = "critical"
-					} else if score >= 60 {
-						severity = "high"
-					} else if score >= 40 {
-						severity = "medium"
-					} else {
-						severity = "low"
-					}
-				}
-			}
-
-			if proc, ok := eventData["process"].(map[string]interface{}); ok {
-				if signed, ok := proc["signed"].(bool); ok && !signed {
-					score += 15
-					title = "Unsigned Process Execution"
-				}
-				if masquerading, ok := proc["masquerading"].(bool); ok && masquerading {
-					score += 20
-					title = "Process Masquerading Detected"
-				}
-			}
-
-			if net, ok := eventData["network"].(map[string]interface{}); ok {
-				if remotePort, ok := net["remote_port"].(float64); ok {
-					if remotePort != 80 && remotePort != 443 && remotePort != 53 && remotePort != 22 {
-						score += 10
-						title = "Unusual Network Connection"
-					}
-				}
-			}
-
-			newAlert := storage.AlertRecord{
-				AlertID:       fmt.Sprintf("sim-event-%d", time.Now().UnixNano()),
-				HostID:        hostID,
-				Severity:      severity,
-				Title:         title,
-				Description:   fmt.Sprintf("Alert from simulator. Event type: %s", eventType),
-				DetectionType: eventType,
-				RuleID:        "simulator-001",
-				Score:         int32(score),
-				Timestamp:     time.Now(),
-				Status:        "new",
-			}
-
-			if err := chClient.StoreAlert(context.Background(), &newAlert); err != nil {
-				log.Printf("Failed to store alert: %v", err)
-			} else {
-				log.Printf("ALERT STORED: %s (Score: %d, Severity: %s)", newAlert.Title, newAlert.Score, newAlert.Severity)
-			}
-
-			c.JSON(http.StatusOK, gin.H{
-				"message": "Event received and alert created",
-				"alert":   newAlert,
+			server.processEvent(event)
+			c.JSON(http.StatusAccepted, gin.H{
+				"message":  "event accepted and evaluated",
+				"event_id": event.EventId,
+				"host_id":  event.HostId,
 			})
 		})
 
@@ -196,18 +163,18 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		api.GET("/pipeline/stats", func(c *gin.Context) {
+			config := server.eventPipeline.Config()
 			c.JSON(http.StatusOK, gin.H{
 				"pipeline": map[string]interface{}{
 					"enabled":            true,
-					"layers":             []string{"normalization", "baseline", "enrichment", "scoring", "correlation"},
-					"dedup_window":       "30s",
+					"layers":             []string{"normalization", "deduplication", "baseline", "scoring", "correlation"},
+					"dedup_window":       config.DedupWindow.String(),
+					"alert_threshold":    config.AlertScore,
+					"high_threshold":     config.HighScore,
 					"correlation_window": "5m",
-					"threat_intel": map[string]interface{}{
-						"abuseipdb":  true,
-						"alienvault": true,
-						"greynoise":  true,
-					},
+					"stats":              server.eventPipeline.GetStats(),
 				},
+				"detection": server.detectionEngine.GetEngineStats(),
 			})
 		})
 

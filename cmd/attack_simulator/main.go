@@ -114,11 +114,9 @@ func simulateSuspiciousProcess() {
 			"parent_name":  "cmd.exe",
 			"parent_pid":   1234,
 			"user":         "TEST\\Admin",
-			"signed":       false,
-			"signer":       "",
 		},
 	})
-	fmt.Println("  Evento enviado (Score esperado: 35-50)")
+	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
 }
 
 func simulateMaliciousIP() {
@@ -141,13 +139,8 @@ func simulateMaliciousIP() {
 			"pid":            1234,
 			"process_name":   "powershell.exe",
 		},
-		"threat_intel": map[string]interface{}{
-			"is_malicious":      true,
-			"malicious_score":   85,
-			"threat_categories": []string{"malware", "c2"},
-		},
 	})
-	fmt.Println("  Evento enviado (Score esperado: 60-80)")
+	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
 }
 
 func simulateNonStandardPort() {
@@ -170,13 +163,8 @@ func simulateNonStandardPort() {
 			"pid":            5678,
 			"process_name":   "upload.exe",
 		},
-		"threat_intel": map[string]interface{}{
-			"is_malicious":      false,
-			"malicious_score":   25,
-			"threat_categories": []string{},
-		},
 	})
-	fmt.Println("  Evento enviado (Score esperado: 50-70)")
+	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
 }
 
 func simulateMasquerading() {
@@ -197,12 +185,9 @@ func simulateMasquerading() {
 			"parent_name":  "cmd.exe",
 			"parent_pid":   1234,
 			"user":         "TEST\\Admin",
-			"signed":       false,
-			"signer":       "",
-			"masquerading": true,
 		},
 	})
-	fmt.Println("  Evento enviado (Score esperado: 40-60)")
+	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
 }
 
 func simulateAllAttacks() {

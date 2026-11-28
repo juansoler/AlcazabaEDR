@@ -3,10 +3,10 @@ package pipeline
 import (
 	"context"
 	"fmt"
-	"log"
-	"net"
-	"sync"
+	"sync/atomic"
 	"time"
+
+	pb "sentinel/pkg/common"
 )
 
 type EventType string
@@ -14,321 +14,253 @@ type EventType string
 const (
 	EventTypeProcess EventType = "process"
 	EventTypeNetwork EventType = "network"
-	EventTypeFile    EventType = "file"
-	EventTypeDNS     EventType = "dns"
 )
 
+// RawEvent carries the fields of one agent event in the server's own types.
 type RawEvent struct {
-	Type        EventType   `json:"type"`
-	Timestamp   time.Time   `json:"timestamp"`
-	HostID      string      `json:"host_id"`
-	RawData     interface{} `json:"raw_data"`
-	ProcessID   int         `json:"process_id,omitempty"`
-	ProcessName string      `json:"process_name,omitempty"`
-	ProcessPath string      `json:"process_path,omitempty"`
-	SrcIP       string      `json:"src_ip,omitempty"`
-	DstIP       string      `json:"dst_ip,omitempty"`
-	SrcPort     int         `json:"src_port,omitempty"`
-	DstPort     int         `json:"dst_port,omitempty"`
-	Protocol    string      `json:"protocol,omitempty"`
-	CommandLine string      `json:"command_line,omitempty"`
-	User        string      `json:"user,omitempty"`
+	Type        EventType
+	Timestamp   time.Time
+	HostID      string
+	ProcessID   int
+	ProcessName string
+	ProcessPath string
+	CommandLine string
+	User        string
+	ParentName  string
+	ParentPID   int
+	Hash        string
+	SessionID   int
+	SrcIP       string
+	DstIP       string
+	SrcPort     int
+	DstPort     int
+	Protocol    string
+	State       string
 }
 
+// NormalizedEvent is an event after normalization and scoring.
 type NormalizedEvent struct {
-	ID            string                 `json:"id"`
-	Type          EventType              `json:"type"`
-	Timestamp     time.Time              `json:"timestamp"`
-	HostID        string                 `json:"host_id"`
-	Process       *ProcessInfo           `json:"process,omitempty"`
-	Network       *NetworkInfo           `json:"network,omitempty"`
-	File          *FileInfo              `json:"file,omitempty"`
-	DNS           *DNSInfo               `json:"dns,omitempty"`
-	EnrichedData  map[string]interface{} `json:"enriched_data,omitempty"`
-	Score         int                    `json:"score"`
-	RareScore     float64                `json:"rare_score"`
-	Whitelisted   bool                   `json:"whitelisted"`
-	CorrelationID string                 `json:"correlation_id,omitempty"`
+	ID            string
+	Type          EventType
+	Timestamp     time.Time
+	HostID        string
+	Process       *ProcessInfo
+	Network       *NetworkInfo
+	EnrichedData  map[string]interface{}
+	Score         int
+	Factors       []ScoreFactor // one entry per fact that added or removed points
+	CorrelationID string
 }
 
 type ProcessInfo struct {
-	PID         int    `json:"pid"`
-	PPID        int    `json:"ppid"`
-	Name        string `json:"name"`
-	Path        string `json:"path"`
-	CommandLine string `json:"command_line"`
-	User        string `json:"user"`
-	Integrity   string `json:"integrity"`
-	Signed      bool   `json:"signed"`
-	MD5         string `json:"md5"`
-	SHA256      string `json:"sha256"`
-	ParentName  string `json:"parent_name"`
-	CreateTime  int64  `json:"create_time"`
+	PID         int
+	PPID        int
+	Name        string
+	Path        string
+	CommandLine string
+	User        string
+	ParentName  string
+	Hash        string
+	SessionID   int
 }
 
 type NetworkInfo struct {
-	Protocol   string `json:"protocol"`
-	SrcIP      string `json:"src_ip"`
-	SrcPort    int    `json:"src_port"`
-	DstIP      string `json:"dst_ip"`
-	DstPort    int    `json:"dst_port"`
-	State      string `json:"state"`
-	Hostname   string `json:"hostname"`
-	Country    string `json:"country"`
-	ASN        string `json:"asn"`
-	ASNName    string `json:"asn_name"`
-	Reputation int    `json:"reputation"`
+	Protocol    string
+	SrcIP       string
+	SrcPort     int
+	DstIP       string
+	DstPort     int
+	State       string
+	ProcessName string
+	PID         int
 }
 
-type FileInfo struct {
-	Path      string `json:"path"`
-	Name      string `json:"name"`
-	Size      int64  `json:"size"`
-	MD5       string `json:"md5"`
-	SHA256    string `json:"sha256"`
-	Signed    bool   `json:"signed"`
-	Publisher string `json:"publisher"`
+// Config holds the pipeline tunables.
+type Config struct {
+	// DedupWindow is how long an identical event is treated as a duplicate.
+	DedupWindow time.Duration
+	// AlertScore is the heuristic score from which an event becomes an alert,
+	// and HighScore the score from which the alert is "high".
+	AlertScore int
+	HighScore  int
 }
 
-type DNSInfo struct {
-	Query      string `json:"query"`
-	Answer     string `json:"answer"`
-	RecordType string `json:"record_type"`
+func DefaultConfig() *Config {
+	return &Config{
+		DedupWindow: 30 * time.Second,
+		AlertScore:  50,
+		HighScore:   80,
+	}
 }
 
-type EnrichmentSource string
-
-const (
-	EnrichmentIPReputation EnrichmentSource = "ip_reputation"
-	EnrichmentGeoIP        EnrichmentSource = "geoip"
-	EnrichmentASN          EnrichmentSource = "asn"
-	EnrichmentProcessInfo  EnrichmentSource = "process_info"
-	EnrichmentFileInfo     EnrichmentSource = "file_info"
-)
-
-type EnrichmentConfig struct {
-	EnableIPReputation bool   `json:"enable_ip_reputation"`
-	EnableGeoIP        bool   `json:"enable_geoip"`
-	EnableASN          bool   `json:"enable_asn"`
-	EnableProcessInfo  bool   `json:"enable_process_info"`
-	EnableFileInfo     bool   `json:"enable_file_info"`
-	CloudProviderASNs  []int  `json:"cloud_provider_asns"`
-	WhitelistedASNs    []int  `json:"whitelisted_asns"`
-	CommonPorts        []int  `json:"common_ports"`
-	AbuseIPDBAPIKey    string `json:"abuse_ipdb_api_key"`
-	AbuseIPDBEnabled   bool   `json:"abuse_ipdb_enabled"`
-	AlienVaultEnabled  bool   `json:"alien_vault_enabled"`
-	GreyNoiseEnabled   bool   `json:"greynoise_enabled"`
+// Stats are the pipeline counters exposed by the API.
+type Stats struct {
+	Processed   int64 `json:"processed"`
+	Duplicates  int64 `json:"duplicates"`
+	ScoredAlert int64 `json:"scored_above_threshold"`
 }
 
+// Pipeline normalizes agent events, removes duplicates, tracks behavior
+// baselines and computes a heuristic score from the facts in the event. It
+// performs no network I/O: every value it produces is derived from the event.
 type Pipeline struct {
-	config           *EnrichmentConfig
-	enrichers        []Enricher
-	scorer           *DefaultScorer
-	baselineChecker  *BaselineCheckerImpl
-	correlator       *CorrelatorImpl
-	dedup            *DeduplicatorImpl
-	frequencyTracker *FrequencyTracker
-	mu               sync.RWMutex
+	config     *Config
+	dedup      *DeduplicatorImpl
+	baseline   *BaselineCheckerImpl
+	correlator *CorrelatorImpl
+	scorer     *DefaultScorer
+
+	processed   atomic.Int64
+	duplicates  atomic.Int64
+	scoredAlert atomic.Int64
 }
 
-type Enricher interface {
-	Enrich(ctx context.Context, event *NormalizedEvent) error
-	Name() string
-}
-
-type FrequencyTracker struct {
-	mu             sync.RWMutex
-	eventCounts    map[string]int64
-	lastEventTime  map[string]time.Time
-	windowDuration time.Duration
-}
-
-func NewFrequencyTracker(window time.Duration) *FrequencyTracker {
-	return &FrequencyTracker{
-		eventCounts:    make(map[string]int64),
-		lastEventTime:  make(map[string]time.Time),
-		windowDuration: window,
+func NewPipeline(config *Config) *Pipeline {
+	if config == nil {
+		config = DefaultConfig()
+	}
+	return &Pipeline{
+		config:     config,
+		dedup:      NewDeduplicator(config.DedupWindow),
+		baseline:   NewBaselineChecker(),
+		correlator: NewCorrelator(),
+		scorer:     &DefaultScorer{},
 	}
 }
 
-func (ft *FrequencyTracker) GetFrequency(key string) int64 {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
-
-	if lastTime, ok := ft.lastEventTime[key]; ok {
-		if time.Since(lastTime) > ft.windowDuration {
-			ft.eventCounts[key] = 0
-		}
+// EventFromProto converts a wire event into a RawEvent without losing the
+// fields the pipeline scores on.
+func EventFromProto(event *pb.Event) *RawEvent {
+	raw := &RawEvent{
+		Timestamp: time.Unix(event.Timestamp, 0),
+		HostID:    event.HostId,
+	}
+	if raw.Timestamp.IsZero() {
+		raw.Timestamp = time.Now()
 	}
 
-	return ft.eventCounts[key]
-}
-
-func (ft *FrequencyTracker) Increment(key string) {
-	ft.mu.Lock()
-	defer ft.mu.Unlock()
-
-	ft.eventCounts[key]++
-	ft.lastEventTime[key] = time.Now()
-}
-
-func NewPipeline(config *EnrichmentConfig) *Pipeline {
-	p := &Pipeline{
-		config:           config,
-		enrichers:        make([]Enricher, 0),
-		frequencyTracker: NewFrequencyTracker(24 * time.Hour),
+	switch data := event.EventData.(type) {
+	case *pb.Event_Process:
+		p := data.Process
+		raw.Type = EventTypeProcess
+		raw.ProcessID, raw.ProcessName, raw.ProcessPath = int(p.Pid), p.Name, p.Path
+		raw.CommandLine, raw.User, raw.ParentName = p.CommandLine, p.User, p.ParentName
+		raw.ParentPID, raw.Hash, raw.SessionID = int(p.ParentPid), p.Hash, int(p.SessionId)
+	case *pb.Event_Network:
+		n := data.Network
+		raw.Type = EventTypeNetwork
+		raw.SrcIP, raw.DstIP = n.LocalAddress, n.RemoteAddress
+		raw.SrcPort, raw.DstPort = int(n.LocalPort), int(n.RemotePort)
+		raw.Protocol, raw.State = n.Protocol, n.State
+		raw.ProcessID, raw.ProcessName = int(n.Pid), n.ProcessName
+	default:
+		// Resource and hash events have no scoring model yet; they keep
+		// their wire name so they remain distinguishable downstream.
+		raw.Type = EventType(event.EventType.String())
 	}
-
-	p.setupDefaultComponents()
-	p.setupDefaultEnrichers()
-
-	return p
+	return raw
 }
 
-func (p *Pipeline) setupDefaultComponents() {
-	p.baselineChecker = NewBaselineChecker()
-	p.scorer = NewDefaultScorer(p.config)
-	p.correlator = NewCorrelator()
-	p.dedup = NewDeduplicator(30 * time.Second)
-}
-
-func (p *Pipeline) setupDefaultEnrichers() {
-	p.enrichers = append(p.enrichers, NewIPReputationEnricher(p.config))
-	p.enrichers = append(p.enrichers, NewGeoIPEnricher(p.config))
-	p.enrichers = append(p.enrichers, NewASNEnricher(p.config))
-	p.enrichers = append(p.enrichers, NewProcessEnricher(p.config))
-}
-
+// ProcessEvent runs one event through the pipeline. The second return value
+// reports whether the event is a duplicate of one seen within the window.
 func (p *Pipeline) ProcessEvent(ctx context.Context, raw *RawEvent) (*NormalizedEvent, bool, error) {
+	p.processed.Add(1)
+
 	normalized, err := p.normalize(raw)
 	if err != nil {
-		return nil, false, fmt.Errorf("normalization failed: %w", err)
+		return nil, false, err
 	}
 
-	if p.dedup != nil {
-		deduped, isDuplicate := p.dedup.Deduplicate(normalized)
-		if isDuplicate {
-			return deduped, true, nil
-		}
-		normalized = deduped
+	if _, duplicate := p.dedup.Deduplicate(normalized); duplicate {
+		p.duplicates.Add(1)
+		return normalized, true, nil
 	}
 
-	if p.baselineChecker != nil {
-		isBaseline, baselineScore, err := p.baselineChecker.CheckBaseline(ctx, normalized)
-		if err != nil {
-			log.Printf("Baseline check failed: %v", err)
-		}
-		if !isBaseline {
-			normalized.EnrichedData["baseline_deviation"] = baselineScore
-		}
+	if isBaseline, deviation, err := p.baseline.CheckBaseline(ctx, normalized); err == nil && !isBaseline {
+		normalized.EnrichedData["baseline_deviation"] = deviation
 	}
 
-	for _, enricher := range p.enrichers {
-		if err := enricher.Enrich(ctx, normalized); err != nil {
-			log.Printf("Enricher %s failed: %v", enricher.Name(), err)
-		}
+	normalized.Score, normalized.Factors = p.scorer.CalculateScore(normalized)
+	if p.ShouldAlert(normalized) {
+		p.scoredAlert.Add(1)
 	}
 
-	if !normalized.Whitelisted && p.scorer != nil {
-		normalized.Score = p.scorer.CalculateScore(normalized)
+	correlationID, err := p.correlator.Correlate(ctx, normalized)
+	if err != nil {
+		return normalized, false, fmt.Errorf("correlation failed: %w", err)
 	}
-
-	if p.correlator != nil {
-		correlationID, err := p.correlator.Correlate(ctx, normalized)
-		if err != nil {
-			log.Printf("Correlation failed: %v", err)
-		}
-		normalized.CorrelationID = correlationID
-	}
+	normalized.CorrelationID = correlationID
 
 	return normalized, false, nil
 }
 
+// normalize copies every field of the raw event into the normalized shape.
 func (p *Pipeline) normalize(raw *RawEvent) (*NormalizedEvent, error) {
-	return &NormalizedEvent{
+	if raw == nil {
+		return nil, fmt.Errorf("nil event")
+	}
+	event := &NormalizedEvent{
 		ID:           fmt.Sprintf("%d-%d", raw.Timestamp.UnixNano(), raw.ProcessID),
 		Type:         raw.Type,
 		Timestamp:    raw.Timestamp,
 		HostID:       raw.HostID,
-		EnrichedData: make(map[string]interface{}),
-	}, nil
-}
-
-func (p *Pipeline) ShouldAlert(event *NormalizedEvent) bool {
-	return event.Score >= 80 && !event.Whitelisted
-}
-
-func (p *Pipeline) GetAlertLevel(score int) string {
-	switch {
-	case score < 30:
-		return "ignore"
-	case score < 60:
-		return "info"
-	case score < 80:
-		return "warning"
-	default:
-		return "alert"
-	}
-}
-
-func NewDefaultEnrichmentConfig() *EnrichmentConfig {
-	return &EnrichmentConfig{
-		EnableIPReputation: true,
-		EnableGeoIP:        true,
-		EnableASN:          true,
-		EnableProcessInfo:  true,
-		EnableFileInfo:     true,
-		CloudProviderASNs: []int{
-			15169,
-			8075,
-			13335,
-			16509,
-			14061,
-		},
-		WhitelistedASNs: []int{
-			15169,
-			8075,
-			13335,
-			16509,
-		},
-		CommonPorts: []int{80, 443, 8080, 53},
-	}
-}
-
-func IsCloudProviderASN(asn int) bool {
-	cloudASNs := map[int]bool{
-		15169: true,
-		8075:  true,
-		13335: true,
-		16509: true,
-		14061: true,
-		174:   true,
-		3356:  true,
-		6939:  true,
-	}
-	return cloudASNs[asn]
-}
-
-func IsPrivateIP(ip string) bool {
-	privateRanges := []string{
-		"10.0.0.0/8",
-		"172.16.0.0/12",
-		"192.168.0.0/16",
-		"127.0.0.0/8",
+		EnrichedData: map[string]interface{}{},
 	}
 
-	parsedIP := net.ParseIP(ip)
-	if parsedIP == nil {
-		return false
-	}
-
-	for _, cidr := range privateRanges {
-		_, network, _ := net.ParseCIDR(cidr)
-		if network.Contains(parsedIP) {
-			return true
+	switch raw.Type {
+	case EventTypeProcess:
+		event.Process = &ProcessInfo{
+			PID:         raw.ProcessID,
+			PPID:        raw.ParentPID,
+			Name:        raw.ProcessName,
+			Path:        raw.ProcessPath,
+			CommandLine: raw.CommandLine,
+			User:        raw.User,
+			ParentName:  raw.ParentName,
+			Hash:        raw.Hash,
+			SessionID:   raw.SessionID,
+		}
+	case EventTypeNetwork:
+		event.Network = &NetworkInfo{
+			Protocol:    raw.Protocol,
+			SrcIP:       raw.SrcIP,
+			SrcPort:     raw.SrcPort,
+			DstIP:       raw.DstIP,
+			DstPort:     raw.DstPort,
+			State:       raw.State,
+			ProcessName: raw.ProcessName,
+			PID:         raw.ProcessID,
 		}
 	}
 
-	return false
+	return event, nil
+}
+
+// ShouldAlert reports whether the heuristic score alone justifies an alert.
+func (p *Pipeline) ShouldAlert(event *NormalizedEvent) bool {
+	return event.Score >= p.config.AlertScore
+}
+
+// SeverityFor maps a score to the alert severities used across the server.
+func (p *Pipeline) SeverityFor(score int) string {
+	switch {
+	case score >= 95:
+		return "critical"
+	case score >= p.config.HighScore:
+		return "high"
+	case score >= p.config.AlertScore:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+func (p *Pipeline) Config() Config { return *p.config }
+
+func (p *Pipeline) GetStats() Stats {
+	return Stats{
+		Processed:   p.processed.Load(),
+		Duplicates:  p.duplicates.Load(),
+		ScoredAlert: p.scoredAlert.Load(),
+	}
 }

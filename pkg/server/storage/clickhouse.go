@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"strings"
 	"time"
 
 	_ "github.com/ClickHouse/clickhouse-go/v2"
@@ -241,6 +242,50 @@ type EventValues struct {
 }
 
 func (c *ClickHouseClient) StoreEvent(ctx context.Context, event *pb.Event) error {
+	return c.StoreEvents(ctx, []*pb.Event{event})
+}
+
+// StoreEvents writes a whole batch in a single INSERT. One statement per
+// event was the bottleneck: each event cost a round trip to ClickHouse.
+func (c *ClickHouseClient) StoreEvents(ctx context.Context, events []*pb.Event) error {
+	if len(events) == 0 {
+		return nil
+	}
+
+	const columns = 29
+	var query strings.Builder
+	query.WriteString(`INSERT INTO events (
+			event_id, host_id, event_type, timestamp,
+			pid, name, path, command_line, parent_name, parent_pid, user, hash, session_id,
+			protocol, local_address, local_port, remote_address, remote_port, state, process_name,
+			cpu_percent, memory_bytes, thread_count, handle_count,
+			file_path, md5, sha1, sha256, file_size
+		) VALUES `)
+
+	args := make([]interface{}, 0, columns*len(events))
+	for i, event := range events {
+		if i > 0 {
+			query.WriteString(", ")
+		}
+		query.WriteString("(")
+		for column := 0; column < columns; column++ {
+			if column > 0 {
+				query.WriteString(", ")
+			}
+			query.WriteString("?")
+		}
+		query.WriteString(")")
+		args = append(args, eventValues(event)...)
+	}
+
+	if _, err := c.db.ExecContext(ctx, query.String(), args...); err != nil {
+		return fmt.Errorf("failed to store %d events: %w", len(events), err)
+	}
+	return nil
+}
+
+// eventValues flattens an event into the column order of the events table.
+func eventValues(event *pb.Event) []interface{} {
 	v := EventValues{}
 
 	v.EventID = event.EventId
@@ -292,30 +337,13 @@ func (c *ClickHouseClient) StoreEvent(ctx context.Context, event *pb.Event) erro
 		v.FileSize = hashData.FileSize
 	}
 
-	query := `
-		INSERT INTO events (
-			event_id, host_id, event_type, timestamp,
-			pid, name, path, command_line, parent_name, parent_pid, user, hash, session_id,
-			protocol, local_address, local_port, remote_address, remote_port, state, process_name,
-			cpu_percent, memory_bytes, thread_count, handle_count,
-			file_path, md5, sha1, sha256, file_size
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-	`
-
-	args := []interface{}{
+	return []interface{}{
 		v.EventID, v.HostID, v.EventType, v.Timestamp,
 		v.PID, v.Name, v.Path, v.CommandLine, v.ParentName, v.ParentPID, v.User, v.Hash, v.SessionID,
 		v.Protocol, v.LocalAddress, v.LocalPort, v.RemoteAddress, v.RemotePort, v.State, v.ProcessName,
 		v.CPUPercent, v.MemoryBytes, v.ThreadCount, v.HandleCount,
 		v.FilePath, v.MD5, v.SHA1, v.SHA256, v.FileSize,
 	}
-
-	_, err := c.db.ExecContext(ctx, query, args...)
-	if err != nil {
-		return fmt.Errorf("failed to store event: %w", err)
-	}
-
-	return nil
 }
 
 func (c *ClickHouseClient) GetRecentEvents(ctx context.Context, hostID string, limit int) ([]EventRecord, error) {
@@ -327,11 +355,12 @@ func (c *ClickHouseClient) GetRecentEvents(ctx context.Context, hostID string, l
 			cpu_percent, memory_bytes, thread_count, handle_count,
 			file_path, md5, sha1, sha256, file_size
 		FROM events 
+		WHERE (? = '' OR host_id = ?)
 		ORDER BY timestamp DESC
 		LIMIT ?
 	`
 
-	rows, err := c.db.QueryContext(ctx, query, limit)
+	rows, err := c.db.QueryContext(ctx, query, hostID, hostID, limit)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query events: %w", err)
 	}
@@ -671,4 +700,10 @@ func (c *ClickHouseClient) ClearAlertsByHost(ctx context.Context, hostID string)
 
 func (c *ClickHouseClient) Close() error {
 	return c.db.Close()
+}
+
+// Ping reports whether ClickHouse answers. The health endpoint uses it so it
+// cannot claim the database is up when it is not.
+func (c *ClickHouseClient) Ping(ctx context.Context) error {
+	return c.db.PingContext(ctx)
 }

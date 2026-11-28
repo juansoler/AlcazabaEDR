@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -239,6 +240,56 @@ func (rm *ResponseManager) SaveAllowlist(entries []AllowlistEntry) error {
 	return os.WriteFile(rm.allowlistPath, data, 0644)
 }
 
+// SaveResponseAction guarda un registro de acción de respuesta.
+func (rm *ResponseManager) SaveResponseAction(action ResponseAction) error {
+	actions, err := rm.LoadResponseActions()
+	if err != nil {
+		return err
+	}
+	actions = append(actions, action)
+	return rm.SaveResponseActions(actions)
+}
+
+// LoadResponseActions carga todos los registros de acciones de respuesta.
+func (rm *ResponseManager) LoadResponseActions() ([]ResponseAction, error) {
+	data, err := os.ReadFile(rm.actionsPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ResponseAction{}, nil
+		}
+		return nil, err
+	}
+
+	var actions []ResponseAction
+	if err := json.Unmarshal(data, &actions); err != nil {
+		return nil, err
+	}
+	return actions, nil
+}
+
+// SaveResponseActions persiste la lista completa de acciones de respuesta.
+func (rm *ResponseManager) SaveResponseActions(actions []ResponseAction) error {
+	data, err := json.MarshalIndent(actions, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(rm.actionsPath, data, 0644)
+}
+
+// GetResponseAction devuelve un registro de acción por su ID.
+func (rm *ResponseManager) GetResponseAction(actionID string) (*ResponseAction, error) {
+	actions, err := rm.LoadResponseActions()
+	if err != nil {
+		return nil, err
+	}
+	for i := range actions {
+		if actions[i].ActionID == actionID {
+			return &actions[i], nil
+		}
+	}
+	return nil, fmt.Errorf("response action not found")
+}
+
 // QuarantineFile mueve un archivo a cuarentena
 func (rm *ResponseManager) QuarantineFile(ctx context.Context, record QuarantineRecord) error {
 	// Generar ID de cuarentena
@@ -347,6 +398,31 @@ func (rm *ResponseManager) DeleteQuarantineRecord(quarantineID string) error {
 		}
 	}
 	return fmt.Errorf("record not found")
+}
+
+// ActionRequiresApproval reports whether an operator approval is required
+// before the action is executed on the endpoint. Destructive actions
+// (terminate/kill, quarantine, block) require approval; advisory ones (allow,
+// investigate) do not.
+func ActionRequiresApproval(actionType string) bool {
+	switch strings.ToLower(strings.TrimSpace(actionType)) {
+	case "kill", "terminate", "quarantine", "block":
+		return true
+	default:
+		return false
+	}
+}
+
+// AgentActionSupported reports whether the agent implements the action type.
+// Anything else (for example "isolate", not implemented yet) is refused before
+// an action is ever sent to an endpoint.
+func AgentActionSupported(actionType string) bool {
+	switch strings.ToLower(strings.TrimSpace(actionType)) {
+	case "kill", "terminate", "quarantine", "block", "allow":
+		return true
+	default:
+		return false
+	}
 }
 
 // CalculateRecommendedAction determina la acción recomendada basada en el score

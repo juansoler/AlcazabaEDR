@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -14,6 +15,7 @@ import (
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/pipeline"
 	"sentinel/pkg/server/storage"
 )
@@ -98,6 +100,7 @@ func (m *AgentStreamManager) Count() int {
 type Server struct {
 	pb.UnimplementedAgentServiceServer
 	chClient        *storage.ClickHouseClient
+	eventWriter     *storage.EventWriter
 	detectionEngine *detection.MasterEngine
 	actionManager   *actions.ActionManager
 	wsHub           *WebSocketHub
@@ -106,6 +109,21 @@ type Server struct {
 	agents          map[string]*AgentInfo
 	eventPipeline   *pipeline.Pipeline
 	eventCount      atomic.Int64
+	threatIntel     *enrichment.ThreatIntelWorker
+	findingsMu      sync.Mutex
+	findings        map[string]time.Time // host|address -> when it was last reported
+}
+
+// queueEvent hands the event to the batch writer. Without a writer (tests)
+// the event is stored directly.
+func (s *Server) queueEvent(event *pb.Event) {
+	if s.eventWriter != nil {
+		s.eventWriter.Submit(event)
+		return
+	}
+	if err := s.chClient.StoreEvent(context.Background(), event); err != nil {
+		log.Printf("Failed to store event: %v", err)
+	}
 }
 
 func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
@@ -150,68 +168,111 @@ func (s *Server) processEvent(event *pb.Event) {
 		log.Printf("Events processed: %d", n)
 	}
 
-	normalizedEvent := s.processEventThroughPipeline(event)
+	normalized, duplicate, err := s.eventPipeline.ProcessEvent(context.Background(), pipeline.EventFromProto(event))
+	if err != nil {
+		log.Printf("pipeline: %v", err)
+	}
 
-	if normalizedEvent != nil && s.eventPipeline.ShouldAlert(normalizedEvent) {
-		incident := pipeline.NewIncidentFromEvent(normalizedEvent, nil)
+	// Signature detection runs on every event, duplicates included: two
+	// identical events are still two detections.
+	agentOS := s.agentOS(event.HostId)
+	signatureAlerts, err := s.detectionEngine.EvaluateEvent(context.Background(), event, agentOS)
+	if err != nil {
+		log.Printf("detection: %v", err)
+	}
+	for i := range signatureAlerts {
+		s.publishAlert(&signatureAlerts[i])
+	}
 
-		log.Printf("ALERT: %s (Score: %d, Severity: %s)", incident.Title, incident.Score, incident.Severity)
+	// The heuristic score only produces an alert when no signature rule
+	// fired, so one event never generates two alerts for the same fact.
+	alerted := len(signatureAlerts) > 0
+	if normalized != nil && !duplicate && !alerted && s.eventPipeline.ShouldAlert(normalized) {
+		s.publishAlert(heuristicAlert(normalized, event.EventId, s.eventPipeline.SeverityFor(normalized.Score)))
+		alerted = true
+	}
 
-		s.wsHub.BroadcastAlert(incident)
+	// Reputation lookups cost a quota and send the address to third parties,
+	// so they only concern the addresses behind alerts.
+	if alerted && normalized != nil && normalized.Network != nil {
+		s.queueThreatIntel(event.HostId, event.EventId, normalized.Network.DstIP)
+	}
 
-		storageAlert := &storage.AlertRecord{
-			AlertID:       incident.ID,
-			HostID:        incident.HostID,
-			Severity:      incident.Severity,
-			Title:         incident.Title,
-			Description:   incident.Description,
-			DetectionType: string(normalizedEvent.Type),
-			RuleID:        incident.ID,
-			Score:         int32(incident.Score),
-			Timestamp:     normalizedEvent.Timestamp,
-			Status:        "new",
-		}
-		if err := s.chClient.StoreAlert(context.Background(), storageAlert); err != nil {
+	s.queueEvent(event)
+}
+
+// publishAlert sends an alert to the UI and stores it.
+func (s *Server) publishAlert(alert *detection.Alert) {
+	log.Printf("ALERT [%s] %s on %s (rule %s)", alert.Severity, alert.RuleTitle, alert.HostID, alert.RuleID)
+	if s.wsHub != nil {
+		s.wsHub.BroadcastAlert(alert)
+	}
+
+	record := &storage.AlertRecord{
+		AlertID:       alert.ID,
+		HostID:        alert.HostID,
+		Severity:      alert.Severity,
+		Title:         alert.RuleTitle,
+		Description:   alert.Description,
+		DetectionType: alert.DetectionType,
+		RuleID:        alert.RuleID,
+		Score:         int32(alert.Score),
+		Timestamp:     alert.Timestamp,
+		Status:        alert.Status,
+	}
+	if record.Status == "" {
+		record.Status = "new"
+	}
+	if s.chClient != nil {
+		if err := s.chClient.StoreAlert(context.Background(), record); err != nil {
 			log.Printf("Failed to store alert: %v", err)
 		}
 	}
+}
 
-	if err := s.chClient.StoreEvent(context.Background(), event); err != nil {
-		log.Printf("Failed to store event: %v", err)
+// heuristicAlert turns a pipeline score into the same alert shape the
+// signature engine produces, so the UI and the storage layer handle one type.
+func heuristicAlert(event *pipeline.NormalizedEvent, eventID, severity string) *detection.Alert {
+	factors := make([]string, 0, len(event.Factors))
+	details := make(map[string]interface{}, len(event.Factors))
+	for _, factor := range event.Factors {
+		factors = append(factors, factor.Name)
+		details[factor.Name] = factor.Detail
+	}
+
+	description := "Heuristic score based on: " + strings.Join(factors, ", ")
+	if event.Process != nil {
+		description = fmt.Sprintf("%s (%s)", event.Process.Name, description)
+	}
+
+	return &detection.Alert{
+		ID:              fmt.Sprintf("heuristic_%s_%s", event.HostID, event.ID),
+		RuleID:          "heuristic-score",
+		RuleTitle:       "Suspicious activity: " + strings.Join(factors, ", "),
+		Severity:        severity,
+		Description:     description,
+		HostID:          event.HostID,
+		EventID:         eventID,
+		Timestamp:       event.Timestamp,
+		EventData:       map[string]interface{}{"factors": details, "correlation_id": event.CorrelationID},
+		Category:        string(event.Type),
+		Tags:            factors,
+		Status:          "new",
+		Score:           float64(event.Score),
+		DetectionMethod: "heuristic",
+		DetectionType:   "behavior",
 	}
 }
 
-func (s *Server) processEventThroughPipeline(pbEvent *pb.Event) *pipeline.NormalizedEvent {
-	rawEvent := &pipeline.RawEvent{
-		Type:      pipeline.EventType(pbEvent.EventType.String()),
-		Timestamp: time.Unix(pbEvent.Timestamp, 0),
-		HostID:    pbEvent.HostId,
+// agentOS returns the operating system the agent reported at registration.
+// An empty value means "unknown", and rules are then not filtered by product.
+func (s *Server) agentOS(hostID string) string {
+	s.agentsMu.RLock()
+	defer s.agentsMu.RUnlock()
+	if agent, ok := s.agents[hostID]; ok {
+		return agent.OS
 	}
-
-	switch ed := pbEvent.EventData.(type) {
-	case *pb.Event_Process:
-		proc := ed.Process
-		rawEvent.ProcessName = proc.Name
-		rawEvent.ProcessPath = proc.Path
-		rawEvent.ProcessID = int(proc.Pid)
-		rawEvent.CommandLine = proc.CommandLine
-		rawEvent.User = proc.User
-	case *pb.Event_Network:
-		net := ed.Network
-		rawEvent.SrcIP = net.LocalAddress
-		rawEvent.DstIP = net.RemoteAddress
-		rawEvent.SrcPort = int(net.LocalPort)
-		rawEvent.DstPort = int(net.RemotePort)
-		rawEvent.Protocol = net.Protocol
-	}
-
-	normalized, _, err := s.eventPipeline.ProcessEvent(context.Background(), rawEvent)
-	if err != nil {
-		log.Printf("Pipeline processing error: %v", err)
-		return nil
-	}
-
-	return normalized
+	return ""
 }
 
 func (s *Server) SendEvents(stream pb.AgentService_SendEventsServer) error {
@@ -224,9 +285,8 @@ func (s *Server) SendEvents(stream pb.AgentService_SendEventsServer) error {
 		}
 
 		eventCount++
-		if err := s.chClient.StoreEvent(context.Background(), event); err != nil {
-			log.Printf("Failed to store event: %v", err)
-		}
+		// Same path as Stream: storage, detection and alerting.
+		s.processEvent(event)
 	}
 
 	return stream.SendAndClose(&pb.SendEventsResponse{
@@ -272,7 +332,14 @@ func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.Hear
 		agent.LastHeartbeat = time.Now().Unix()
 		agent.Status = "online"
 		if req.Status != nil {
-			agent.Metadata["heartbeat_status"] = req.Status["status"]
+			// Metadata is nil when the agent registered without metadata;
+			// writing into it used to panic and kill the server.
+			if agent.Metadata == nil {
+				agent.Metadata = make(map[string]string, len(req.Status))
+			}
+			for key, value := range req.Status {
+				agent.Metadata[key] = value
+			}
 		}
 	}
 	s.agentsMu.Unlock()

@@ -5,53 +5,90 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sync"
 	"time"
 )
 
+const (
+	correlationWindow  = 5 * time.Minute
+	correlationMaxHits = 512 // events remembered per host
+)
+
+// CorrelatorImpl groups the events of a host that share a destination or a
+// process within a time window under a common correlation ID. It is safe for
+// concurrent use and keeps bounded state.
 type CorrelatorImpl struct {
+	mu           sync.Mutex
 	eventsByHost map[string][]*NormalizedEvent
-	window       time.Duration
+	lastSeen     map[string]time.Time // server clock
 }
 
 func NewCorrelator() *CorrelatorImpl {
 	return &CorrelatorImpl{
 		eventsByHost: make(map[string][]*NormalizedEvent),
-		window:       5 * time.Minute,
+		lastSeen:     make(map[string]time.Time),
 	}
 }
 
+// Correlate returns the correlation ID of the event: the hash of the group of
+// related events when it matches an earlier one, or its own hash otherwise.
 func (c *CorrelatorImpl) Correlate(ctx context.Context, event *NormalizedEvent) (string, error) {
+	if event == nil {
+		return "", fmt.Errorf("nil event")
+	}
 	hostID := event.HostID
-	now := event.Timestamp
 
-	events := c.eventsByHost[hostID]
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	events := c.prune(hostID, event.Timestamp)
 
 	var recentEvents []*NormalizedEvent
 	for _, e := range events {
-		if now.Sub(e.Timestamp) < c.window {
+		if event.Timestamp.Sub(e.Timestamp) < correlationWindow {
 			recentEvents = append(recentEvents, e)
 		}
 	}
-
 	c.eventsByHost[hostID] = recentEvents
+	c.lastSeen[hostID] = time.Now()
 
 	if len(recentEvents) == 0 {
-		hash := c.hashEvent(event)
-		recentEvents = append(recentEvents, event)
-		c.eventsByHost[hostID] = recentEvents
-		return hash, nil
+		c.remember(hostID, event)
+		return hashEvent(event), nil
 	}
 
 	correlationKey := c.buildCorrelationKey(event, recentEvents)
-
 	if c.hasCorrelation(event, recentEvents) {
 		return correlationKey, nil
 	}
 
-	recentEvents = append(recentEvents, event)
-	c.eventsByHost[hostID] = recentEvents
+	c.remember(hostID, event)
+	return hashEvent(event), nil
+}
 
-	return c.hashEvent(event), nil
+// remember keeps an event for future correlations, bounded per host.
+func (c *CorrelatorImpl) remember(hostID string, event *NormalizedEvent) {
+	events := append(c.eventsByHost[hostID], event)
+	if len(events) > correlationMaxHits {
+		events = events[len(events)-correlationMaxHits:]
+	}
+	c.eventsByHost[hostID] = events
+}
+
+// prune drops the groups of hosts that have been silent for longer than the
+// window; without it a host that goes away would be kept forever.
+func (c *CorrelatorImpl) prune(hostID string, now time.Time) []*NormalizedEvent {
+	if len(c.eventsByHost) <= 64 {
+		return c.eventsByHost[hostID]
+	}
+	current := time.Now()
+	for host, seen := range c.lastSeen {
+		if current.Sub(seen) > 2*correlationWindow {
+			delete(c.eventsByHost, host)
+			delete(c.lastSeen, host)
+		}
+	}
+	return c.eventsByHost[hostID]
 }
 
 func (c *CorrelatorImpl) buildCorrelationKey(event *NormalizedEvent, events []*NormalizedEvent) string {
@@ -60,11 +97,9 @@ func (c *CorrelatorImpl) buildCorrelationKey(event *NormalizedEvent, events []*N
 	if event.Network != nil {
 		elements = append(elements, event.Network.DstIP)
 	}
-
 	if event.Process != nil {
 		elements = append(elements, event.Process.Name)
 	}
-
 	for _, e := range events {
 		if e.Network != nil {
 			elements = append(elements, e.Network.DstIP)
@@ -93,22 +128,23 @@ func (c *CorrelatorImpl) eventsMatch(a, b *NormalizedEvent) bool {
 			return true
 		}
 	}
-
 	if a.Process != nil && b.Process != nil {
 		if a.Process.Name == b.Process.Name {
 			return true
 		}
 	}
-
 	return false
 }
 
-func (c *CorrelatorImpl) hashEvent(event *NormalizedEvent) string {
+func hashEvent(event *NormalizedEvent) string {
 	data := fmt.Sprintf("%s-%s-%d", event.HostID, event.Type, event.Timestamp.UnixNano())
 	hash := sha256.Sum256([]byte(data))
 	return hex.EncodeToString(hash[:])[:16]
 }
 
-func (c *CorrelatorImpl) Name() string {
-	return "correlator"
+// stored returns the number of events remembered for a host (used by tests).
+func (c *CorrelatorImpl) stored(hostID string) int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.eventsByHost[hostID])
 }

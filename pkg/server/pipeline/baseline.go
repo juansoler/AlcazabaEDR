@@ -2,85 +2,126 @@ package pipeline
 
 import (
 	"context"
+	"log"
 	"math"
+	"sync"
 	"time"
 )
 
+const (
+	baselineMinSamples = 5
+	baselineThreshold  = 0.3
+	// baselineMaxSamples bounds the history kept per key: the deviation is
+	// computed over the most recent intervals, which is what matters.
+	baselineMaxSamples = 128
+	baselineMaxKeys    = 10_000
+	baselineIdleAfter  = time.Hour
+)
+
+// BaselineCheckerImpl measures how regular the arrivals of an event are for
+// a key (a process name or a destination) and reports whether the latest
+// arrival fits that rhythm. It is safe for concurrent use and keeps bounded
+// state.
 type BaselineCheckerImpl struct {
-	baselineData map[string][]time.Time
+	mu       sync.Mutex
+	history  map[string][]time.Time
+	lastSeen map[string]time.Time // server clock
 }
 
 func NewBaselineChecker() *BaselineCheckerImpl {
 	return &BaselineCheckerImpl{
-		baselineData: make(map[string][]time.Time),
+		history:  make(map[string][]time.Time),
+		lastSeen: make(map[string]time.Time),
 	}
 }
 
+// CheckBaseline returns whether the event fits the learned rhythm, together
+// with the coefficient of variation of the recent intervals (0 = perfectly
+// regular). With fewer than baselineMinSamples nothing has been learned yet
+// and the event is considered baseline.
 func (b *BaselineCheckerImpl) CheckBaseline(ctx context.Context, event *NormalizedEvent) (bool, float64, error) {
-	key := b.getBaselineKey(event)
-	b.baselineData[key] = append(b.baselineData[key], event.Timestamp)
+	if event == nil {
+		return true, 0, nil
+	}
+	key := b.key(event)
 
-	if len(b.baselineData[key]) < 5 {
-		return true, 0.0, nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	b.history[key] = append(b.history[key], event.Timestamp)
+	if len(b.history[key]) > baselineMaxSamples {
+		b.history[key] = b.history[key][len(b.history[key])-baselineMaxSamples:]
 	}
 
-	deviation := b.calculateDeviation(key)
+	now := time.Now()
+	b.lastSeen[key] = now
+	b.prune(now)
 
-	if deviation < 0.3 {
-		return true, deviation, nil
+	if len(b.history[key]) < baselineMinSamples {
+		return true, 0, nil
 	}
 
-	return false, deviation, nil
+	deviation := b.deviation(key)
+	return deviation < baselineThreshold, deviation, nil
 }
 
-func (b *BaselineCheckerImpl) getBaselineKey(event *NormalizedEvent) string {
-	if event.Network != nil {
+func (b *BaselineCheckerImpl) key(event *NormalizedEvent) string {
+	switch {
+	case event.Network != nil:
 		return event.Network.DstIP + ":" + event.Network.Protocol
-	}
-	if event.Process != nil {
+	case event.Process != nil:
 		return event.Process.Name
+	default:
+		return string(event.Type)
 	}
-	return string(event.Type)
 }
 
-func (b *BaselineCheckerImpl) calculateDeviation(key string) float64 {
-	events := b.baselineData[key]
+// deviation returns the standard deviation of the intervals between arrivals
+// divided by their mean.
+func (b *BaselineCheckerImpl) deviation(key string) float64 {
+	events := b.history[key]
 	if len(events) < 2 {
-		return 0.0
+		return 0
 	}
 
-	var intervals []time.Duration
+	var total time.Duration
+	intervals := make([]time.Duration, 0, len(events)-1)
 	for i := 1; i < len(events); i++ {
-		intervals = append(intervals, events[i].Sub(events[i-1]))
+		interval := events[i].Sub(events[i-1])
+		intervals = append(intervals, interval)
+		total += interval
+	}
+	mean := total / time.Duration(len(intervals))
+	if mean <= 0 {
+		return 0
 	}
 
-	if len(intervals) == 0 {
-		return 0.0
-	}
-
-	var mean time.Duration
-	for _, d := range intervals {
-		mean += d
-	}
-	mean = mean / time.Duration(len(intervals))
-
-	var variance float64
-	for _, d := range intervals {
-		diff := float64(d - mean)
+	variance := 0.0
+	for _, interval := range intervals {
+		diff := float64(interval - mean)
 		variance += diff * diff
 	}
-	variance = variance / float64(len(intervals))
+	variance /= float64(len(intervals))
 
-	stdDev := math.Sqrt(variance)
-	meanFloat := float64(mean)
+	return math.Sqrt(variance) / float64(mean)
+}
 
-	if meanFloat == 0 {
-		return 0.0
+// prune forgets keys that have been idle for a while once there are too many.
+func (b *BaselineCheckerImpl) prune(now time.Time) {
+	if len(b.history) <= baselineMaxKeys {
+		return
 	}
-
-	return stdDev / meanFloat
+	for key, seen := range b.lastSeen {
+		if now.Sub(seen) > baselineIdleAfter {
+			delete(b.history, key)
+			delete(b.lastSeen, key)
+		}
+	}
+	if len(b.history) > baselineMaxKeys {
+		log.Printf("baseline: %d keys exceeds the limit of %d; resetting", len(b.history), baselineMaxKeys)
+		b.history = make(map[string][]time.Time)
+		b.lastSeen = make(map[string]time.Time)
+	}
 }
 
-func (b *BaselineCheckerImpl) Name() string {
-	return "baseline_checker"
-}
+func (b *BaselineCheckerImpl) Name() string { return "baseline_checker" }

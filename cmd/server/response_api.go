@@ -1,15 +1,17 @@
 package main
 
 import (
-	"encoding/json"
+	"context"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
 	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/response"
 	storage "sentinel/pkg/server/storage"
 )
@@ -19,14 +21,16 @@ type ResponseServer struct {
 	responseMgr   *response.ResponseManager
 	chClient      *storage.ClickHouseClient
 	streamManager *AgentStreamManager
+	actionManager *actions.ActionManager
 }
 
 // NewResponseServer crea un nuevo servidor de respuesta
-func NewResponseServer(chClient *storage.ClickHouseClient, dataDir string, streamManager *AgentStreamManager) *ResponseServer {
+func NewResponseServer(chClient *storage.ClickHouseClient, dataDir string, streamManager *AgentStreamManager, actionManager *actions.ActionManager) *ResponseServer {
 	return &ResponseServer{
 		responseMgr:   response.NewResponseManager(dataDir),
 		chClient:      chClient,
 		streamManager: streamManager,
+		actionManager: actionManager,
 	}
 }
 
@@ -212,7 +216,10 @@ func (rs *ResponseServer) RemoveFromAllowlist(c *gin.Context) {
 	})
 }
 
-// ExecuteAction ejecuta una acción de respuesta sobre una alerta
+// ExecuteAction procesa una acción de respuesta sobre una alerta: aplica la
+// política de seguridad (dry-run por defecto, aprobación para acciones
+// sensibles), persiste el registro y, si procede, reenvía la acción al agente
+// conectado por el stream gRPC.
 func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	alertID := c.Param("alertId")
 
@@ -225,6 +232,12 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	actionType := strings.ToLower(strings.TrimSpace(req.ActionType))
+	if !response.AgentActionSupported(actionType) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unsupported action type %q", req.ActionType)})
 		return
 	}
 
@@ -241,69 +254,79 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		}
 	}
 
-	// Create gRPC action
-	actionID := fmt.Sprintf("action_%d", time.Now().UnixNano())
-	params, _ := json.Marshal(map[string]string{
-		"target_id":   req.TargetID,
-		"target_type": req.TargetType,
-		"alert_id":    alertID,
-	})
+	ctx := c.Request.Context()
+	status, message := rs.dispatchAction(ctx, hostID, actionType, req.TargetID, req.Reason)
 
-	grpcAction := &pb.Action{
-		ActionId:   actionID,
-		ActionType: req.ActionType,
-		Parameters: params,
-		DryRun:     false,
-		Reason:     req.Reason,
-	}
-
-	var sendErr error
-	var actionStatus = "sent"
-
-	log.Printf("EXECUTING ACTION: alert=%s type=%s target=%s host=%s action_id=%s",
-		alertID, req.ActionType, req.TargetID, hostID, actionID)
-
-	if hostID != "" && rs.streamManager != nil {
-		// Send action to agent via gRPC stream
-		sendErr = rs.streamManager.SendAction(hostID, grpcAction)
-		if sendErr != nil {
-			log.Printf("Failed to send action to agent %s: %v", hostID, sendErr)
-			actionStatus = "queued"
-		} else {
-			log.Printf("ACTION SENT to agent %s: %s %s (action_id: %s)", hostID, req.ActionType, req.TargetID, actionID)
-		}
-	} else {
-		actionStatus = "no_agent"
-		log.Printf("ACTION QUEUED (no agent connected): %s %s (action_id: %s)", req.ActionType, req.TargetID, actionID)
-	}
-
-	// Crear registro de acción
-	action := response.ResponseAction{
-		ActionID:   actionID,
+	// Persistir el registro de la acción para la traza.
+	responseAction := response.ResponseAction{
+		ActionID:   fmt.Sprintf("action_%d", time.Now().UnixNano()),
 		AlertID:    alertID,
-		ActionType: response.ResponseActionType(req.ActionType),
+		ActionType: response.ResponseActionType(actionType),
 		TargetID:   req.TargetID,
 		TargetType: req.TargetType,
-		Status:     actionStatus,
+		Status:     status,
+		Result:     "pending",
 		ExecutedAt: func() *time.Time { t := time.Now(); return &t }(),
 		ExecutedBy: c.ClientIP(),
-		Result:     "pending",
+	}
+	if status == "failed" || status == "no_agent" || status == "disabled" {
+		responseAction.Result = "error"
+		responseAction.ErrorMessage = message
+	}
+	if err := rs.responseMgr.SaveResponseAction(responseAction); err != nil {
+		log.Printf("Failed to save response action %s: %v", responseAction.ActionID, err)
 	}
 
-	if sendErr != nil {
-		action.Result = "error"
-		action.ErrorMessage = sendErr.Error()
-	}
+	log.Printf("RESPONSE ACTION: alert=%s type=%s target=%s host=%s status=%s action_id=%s",
+		alertID, actionType, req.TargetID, hostID, status, responseAction.ActionID)
 
 	c.JSON(http.StatusOK, gin.H{
-		"message":    "Action processed",
-		"action_id":  action.ActionID,
+		"message":    message,
+		"action_id":  responseAction.ActionID,
 		"action":     req.ActionType,
 		"target":     req.TargetID,
-		"status":     actionStatus,
+		"status":     status,
 		"host_id":    hostID,
-		"executedAt": action.ExecutedAt.Format(time.RFC3339),
+		"executedAt": responseAction.ExecutedAt.Format(time.RFC3339),
 	})
+}
+
+// dispatchAction applies the action safety policy and forwards the action to
+// the connected agent. It returns the resulting status and a human readable
+// message. Destructive actions run in dry-run first; sensitive actions beyond
+// that wait for operator approval.
+func (rs *ResponseServer) dispatchAction(ctx context.Context, hostID, actionType, targetID, reason string) (string, string) {
+	action := &pb.Action{
+		ActionId:   fmt.Sprintf("action_%d", time.Now().UnixNano()),
+		ActionType: actionType,
+		Parameters: []byte(fmt.Sprintf(`{"target_id":%q,"target_type":"process","alert_id":"response"}`, targetID)),
+		Reason:     reason,
+	}
+
+	if rs.actionManager == nil || !rs.actionManager.Enabled() {
+		return "disabled", "Action manager disabled"
+	}
+
+	if action.DryRun || rs.actionManager.DryRun() {
+		result, err := rs.actionManager.ExecuteAction(ctx, action, hostID)
+		if err != nil {
+			return "failed", err.Error()
+		}
+		return "dry_run", result.Message
+	}
+
+	if rs.actionManager.RequiresApproval() && response.ActionRequiresApproval(actionType) {
+		return "pending_approval", "Action requires operator approval"
+	}
+
+	if rs.streamManager == nil {
+		return "no_agent", "No agent stream manager available"
+	}
+
+	if err := rs.streamManager.SendAction(hostID, action); err != nil {
+		return "failed", err.Error()
+	}
+	return "sent", "Action sent to agent"
 }
 
 // GetAlertDetails devuelve detalles extendidos de una alerta
@@ -382,10 +405,13 @@ func (rs *ResponseServer) EvaluateFile(c *gin.Context) {
 		return
 	}
 
-	// Evaluación por defecto (en producción aquí se invoca el motor de detección)
+	// The detection engine has no file-content evaluation yet (that needs a
+	// real YARA scanner and file collection on the server), so this endpoint
+	// checks the allowlist and reports everything else as pending manual
+	// review. It never fabricates a threat verdict or score.
 	result := gin.H{
-		"status":    "suspicious",
-		"score":     50,
+		"status":    "pending_analysis",
+		"score":     0,
 		"detection": "Manual review required",
 		"actions": []string{
 			"Quarantine file",
@@ -412,53 +438,22 @@ func (rs *ResponseServer) TestAction(c *gin.Context) {
 		return
 	}
 
-	// Create gRPC action
-	actionID := fmt.Sprintf("test_%d", time.Now().UnixNano())
-	params, _ := json.Marshal(map[string]string{
-		"target_id":   req.TargetID,
-		"target_type": req.TargetType,
-		"alert_id":    "test-alert",
-	})
-
-	grpcAction := &pb.Action{
-		ActionId:   actionID,
-		ActionType: req.ActionType,
-		Parameters: params,
-		DryRun:     false,
-		Reason:     req.Reason,
-	}
-
-	log.Printf("TEST ACTION: host=%s type=%s target=%s action_id=%s",
-		req.HostID, req.ActionType, req.TargetID, actionID)
-
-	// Send to agent
-	if rs.streamManager != nil {
-		sendErr := rs.streamManager.SendAction(req.HostID, grpcAction)
-		if sendErr != nil {
-			log.Printf("TEST ACTION FAILED: %v", sendErr)
-			c.JSON(http.StatusServiceUnavailable, gin.H{
-				"status":    "failed",
-				"error":     sendErr.Error(),
-				"action_id": actionID,
-				"message":   "No agent connected or action send failed",
-			})
-			return
-		}
-		log.Printf("TEST ACTION SENT: %s to %s", actionID, req.HostID)
-		c.JSON(http.StatusOK, gin.H{
-			"status":    "sent",
-			"action_id": actionID,
-			"host_id":   req.HostID,
-			"action":    req.ActionType,
-			"target":    req.TargetID,
-			"message":   "Action sent to agent successfully",
-		})
+	actionType := strings.ToLower(strings.TrimSpace(req.ActionType))
+	if !response.AgentActionSupported(actionType) {
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("unsupported action type %q", req.ActionType)})
 		return
 	}
 
-	c.JSON(http.StatusServiceUnavailable, gin.H{
-		"status":  "no_stream_manager",
-		"message": "Stream manager not available",
+	actionID := fmt.Sprintf("test_%d", time.Now().UnixNano())
+	status, message := rs.dispatchAction(c.Request.Context(), req.HostID, actionType, req.TargetID, req.Reason)
+
+	c.JSON(http.StatusOK, gin.H{
+		"status":    status,
+		"action_id": actionID,
+		"host_id":   req.HostID,
+		"action":    actionType,
+		"target":    req.TargetID,
+		"message":   message,
 	})
 }
 

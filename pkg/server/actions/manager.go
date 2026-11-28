@@ -117,12 +117,23 @@ func (am *ActionManager) ExecuteAction(ctx context.Context, action *pb.Action, h
 		}
 	}
 
+	// Normalize the parameters coming from the wire: the agent and the UI
+	// address a target by "target_id", while the local execution paths use
+	// "pid". Accept both so checks run against the real target.
+	if _, hasPID := params["pid"]; !hasPID {
+		if targetID, ok := params["target_id"].(string); ok {
+			if pid, err := strconv.Atoi(strings.TrimSpace(targetID)); err == nil {
+				params["pid"] = float64(pid)
+			}
+		}
+	}
+
 	// Execute action based on type
 	var result *ActionResult
 	var err error
 
 	switch strings.ToLower(action.ActionType) {
-	case "kill":
+	case "kill", "terminate":
 		result, err = am.executeKillProcess(ctx, params, auditEntry)
 	case "quarantine":
 		result, err = am.executeQuarantineFile(ctx, params, auditEntry)
@@ -627,6 +638,22 @@ func (am *ActionManager) SetDryRun(dryRun bool) {
 func (am *ActionManager) SetRequireApproval(require bool) {
 	am.requireApproval = require
 	log.Printf("Action manager require approval: %t", require)
+}
+
+// Enabled reports whether response actions can be executed at all.
+func (am *ActionManager) Enabled() bool {
+	return am.enabled
+}
+
+// RequiresApproval reports whether sensitive actions need an operator
+// approval before they are executed.
+func (am *ActionManager) RequiresApproval() bool {
+	return am.requireApproval
+}
+
+// DryRun reports whether the manager runs in dry-run mode by default.
+func (am *ActionManager) DryRun() bool {
+	return am.dryRunMode
 }
 
 func getCurrentUser() string {
