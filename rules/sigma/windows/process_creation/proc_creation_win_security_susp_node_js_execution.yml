@@ -23,7 +23,16 @@ detection:
         - Product: 'Node.js'
     selection_cmd:
         CommandLine|contains: '.js'
-    condition: all of selection_*
+    filter_known_nodejs:
+        CommandLine|contains:
+            - '\node_modules\'
+            - '\npm\'
+            - '\npx\'
+            - 'package.json'
+            - 'node.exe -e'
+            - 'npm '
+            - 'npx '
+    condition: all of selection_* and not filter_known_nodejs
 falsepositives:
     - Legitimate use of node.exe to execute JavaScript or JSC files on your environment
 level: low

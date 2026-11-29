@@ -66,8 +66,114 @@ func TestSigma_BuiltinRulesMatch(t *testing.T) {
 	}
 }
 
-// A rule for a log source the agent does not produce is never evaluated,
-// whatever the event contains.
+// Known credential-management tools must not trigger the credential-dumping
+// rule even though their names contain "credential".
+func TestSigma_CredentialDumpingExcludesKnownCredentialTools(t *testing.T) {
+	engine := loadedBuiltinEngine(t)
+
+	notTrusted := []struct {
+		name  string
+		event *pb.Event
+	}{
+		{
+			name: "docker credential helper",
+			event: processEvent("docker-credential-wincred.exe", `C:\Program Files\Docker\docker-credential-wincred.exe`,
+				`docker-credential-wincred.exe list`, "explorer.exe"),
+		},
+		{
+			name:  "wincred helper",
+			event: processEvent("wincred.exe", `C:\Windows\System32\wincred.exe`, `wincred.exe`, "services.exe"),
+		},
+	}
+	for _, tt := range notTrusted {
+		alerts, err := engine.EvaluateEvent(context.Background(), tt.event, "windows")
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		for _, alert := range alerts {
+			if alert.RuleID == "edr-007" {
+				t.Errorf("%s: credential dumping fired on a known benign tool: %v", tt.name, alertIDs(alerts))
+			}
+		}
+	}
+
+	// Real credential dumping tools must still be detected.
+	event := processEvent("mimikatz.exe", `C:\Users\bob\AppData\Local\Temp\mimikatz.exe`,
+		`mimikatz.exe sekurlsa::logonpasswords`, "explorer.exe")
+	alerts, err := engine.EvaluateEvent(context.Background(), event, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, alert := range alerts {
+		if alert.RuleID == "edr-007" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("mimikatz.exe did not trigger edr-007: %v", alertIDs(alerts))
+	}
+}
+
+// Common Node.js usage must not trigger the NodeJS JavaScript-execution rule.
+func TestSigma_NodeJSExcludesKnownUsage(t *testing.T) {
+	rule := parseRule(t, `
+title: NodeJS Execution of JavaScript File
+id: test-nodejs-filter
+level: low
+logsource:
+    category: process_creation
+    product: windows
+detection:
+    selection_img:
+        - Image|endswith: '\node.exe'
+        - OriginalFileName: 'node.exe'
+        - Product: 'Node.js'
+    selection_cmd:
+        CommandLine|contains: '.js'
+    filter_known_nodejs:
+        CommandLine|contains:
+            - '\node_modules\'
+            - '\npm\'
+            - '\npx\'
+            - 'package.json'
+            - 'node.exe -e'
+            - 'npm '
+            - 'npx '
+    condition: all of selection_* and not filter_known_nodejs
+`)
+	engine := engineWith(t, rule)
+
+	benign := []struct {
+		name  string
+		event *pb.Event
+	}{
+		{
+			name: "node_modules script",
+			event: processEvent("node.exe", `C:\Program Files\nodejs\node.exe`,
+				`node C:\app\node_modules\webpack\bin\webpack.js`, "explorer.exe"),
+		},
+		{
+			name: "npm install",
+			event: processEvent("node.exe", `C:\Program Files\nodejs\node.exe`,
+				`C:\Program Files\nodejs\node.exe npm install`, "explorer.exe"),
+		},
+	}
+	for _, tt := range benign {
+		alerts, _ := engine.EvaluateEvent(context.Background(), tt.event, "windows")
+		if len(alerts) != 0 {
+			t.Errorf("%s: rule fired on benign node.js usage: %v", tt.name, alertIDs(alerts))
+		}
+	}
+
+	// Suspicious node.js invocation outside known paths must still alert.
+	alerts, _ := engine.EvaluateEvent(context.Background(), processEvent("node.exe", `C:\Temp\malicious\node.exe`,
+		`node C:\Temp\payload.js`, "explorer.exe"), "windows")
+	if len(alerts) == 0 {
+		t.Errorf("suspicious node.js usage did not trigger the rule")
+	}
+}
+
 func TestSigma_BuiltinRulesIgnoreOtherLogSources(t *testing.T) {
 	engine := loadedBuiltinEngine(t)
 
