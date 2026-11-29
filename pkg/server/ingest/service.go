@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -90,6 +91,9 @@ type ServiceStats struct {
 	InvalidSHA256   int64 `json:"invalid_sha256"`
 	InvalidIP       int64 `json:"invalid_ip"`
 	AlertsPublished int64 `json:"alerts_published"`
+	// Suppressed counts alerts dropped because a repeated benign alert for
+	// the same host, rule and process was published within the dedup window.
+	Suppressed int64 `json:"suppressed"`
 }
 
 // Result describes what one event produced.
@@ -122,9 +126,16 @@ type Service struct {
 	options  Options
 
 	stats struct {
-		processed, invalid, engineErrors, storeFailed atomic.Int64
-		invalidHashes, invalidIPs, published          atomic.Int64
+		processed, invalid, engineErrors, storeFailed, suppressed atomic.Int64
+		invalidHashes, invalidIPs, published                      atomic.Int64
 	}
+
+	// suppressed tracks recently-published alerts keyed by "hostID:ruleID:processName".
+	// It suppresses repeated benign alerts within the dedup window defined by
+	// config.DedupWindow, preventing false positives from the same process firing
+	// multiple times (e.g. node.exe running .js files).
+	suppressed map[string]time.Time
+	mu         sync.RWMutex
 }
 
 // New wires the service. Every dependency is required: a missing one is a
@@ -153,7 +164,14 @@ func New(eventPipeline *pipeline.Pipeline, engine Engine, alerts AlertPublisher,
 	if options.Logf == nil {
 		options.Logf = log.Printf
 	}
-	return &Service{pipeline: eventPipeline, engine: engine, alerts: alerts, events: events, options: options}, nil
+	return &Service{
+		pipeline:   eventPipeline,
+		engine:     engine,
+		alerts:     alerts,
+		events:     events,
+		options:    options,
+		suppressed: make(map[string]time.Time),
+	}, nil
 }
 
 // Process runs one event through every stage and returns what it produced.
@@ -204,6 +222,14 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 			alerts = append(alerts, HeuristicAlert(result.Normalized, s.options.SeverityFor(result.Normalized.Score)))
 		}
 
+		// Drop repeated benign alerts from the same process inside the
+		// deduplication window. The event deduplicator keys on PID, so a benign
+		// process that is relaunched with a new PID would otherwise alert on
+		// every run (e.g. node.exe running .js files).
+		if !result.Duplicate {
+			alerts = s.suppressRepeatedAlerts(result.Normalized, alerts)
+		}
+
 		result.Alerts = s.alerts.PublishAll(ctx, alerts)
 		s.stats.published.Add(int64(len(result.Alerts)))
 	}
@@ -227,6 +253,40 @@ func (s *Service) countWarnings(event *pipeline.NormalizedEvent) {
 	}
 }
 
+// suppressRepeatedAlerts drops alerts that repeat a (host, rule, process)
+// alert published inside the deduplication window. It is a false-positive
+// control: the deduplicator keys events on PID, but many benign processes
+// (e.g. node.exe) are relaunched with a new PID and would otherwise alert
+// on every run.
+func (s *Service) suppressRepeatedAlerts(event *pipeline.NormalizedEvent, alerts []detection.Alert) []detection.Alert {
+	if event == nil || len(alerts) == 0 {
+		return alerts
+	}
+	// Use the same key as the deduplicator for consistency: host + process name + alert type.
+	procName := ""
+	if event.Process != nil {
+		procName = event.Process.Name
+	}
+	window := s.pipeline.DedupWindow()
+	now := time.Now()
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	kept := make([]detection.Alert, 0, len(alerts))
+	for _, alert := range alerts {
+		key := fmt.Sprintf("%s:%s:%s", alert.HostID, alert.RuleID, procName)
+		if last, ok := s.suppressed[key]; ok && now.Sub(last) < window {
+			s.suppressed[key] = now
+			s.stats.suppressed.Add(1)
+			continue
+		}
+		s.suppressed[key] = now
+		kept = append(kept, alert)
+	}
+	return kept
+}
+
 // logEvery logs the first occurrence and then every hundredth, so that a
 // flood of malformed events cannot flood the log while the first one is
 // still reported with its cause.
@@ -248,6 +308,7 @@ func (s *Service) Stats() ServiceStats {
 		InvalidSHA256:   s.stats.invalidHashes.Load(),
 		InvalidIP:       s.stats.invalidIPs.Load(),
 		AlertsPublished: s.stats.published.Load(),
+		Suppressed:      s.stats.suppressed.Load(),
 	}
 }
 

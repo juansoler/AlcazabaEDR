@@ -176,11 +176,6 @@ func (p *Pipeline) ProcessEvent(ctx context.Context, event *NormalizedEvent) (bo
 	return false, nil
 }
 
-// ShouldAlert reports whether the heuristic score alone justifies an alert.
-func (p *Pipeline) ShouldAlert(event *NormalizedEvent) bool {
-	return event.Score >= p.config.AlertScore
-}
-
 // SeverityFor maps a score to the alert severities used across the server.
 func (p *Pipeline) SeverityFor(score int) string {
 	switch {
@@ -195,7 +190,16 @@ func (p *Pipeline) SeverityFor(score int) string {
 	}
 }
 
+// ShouldAlert reports whether the heuristic score alone justifies an alert.
+func (p *Pipeline) ShouldAlert(event *NormalizedEvent) bool {
+	return event.Score >= p.config.AlertScore
+}
+
 func (p *Pipeline) Config() Config { return *p.config }
+
+// DedupWindow is how long a repeated event is treated as a duplicate. It is
+// also the window used to suppress repeated benign alerts.
+func (p *Pipeline) DedupWindow() time.Duration { return p.config.DedupWindow }
 
 func (p *Pipeline) GetStats() Stats {
 	return Stats{

@@ -367,6 +367,40 @@ detection:
 	}
 }
 
+// Repeated benign alerts from the same process (different event IDs and PIDs,
+// e.g. node.exe relaunched) are suppressed within the dedup window.
+func TestService_RepeatedProcessAlertIsSuppressed(t *testing.T) {
+	engine := &fakeEngine{alerts: []detection.Alert{sigmaAlert("ba3874b9")}}
+	publisher := &fakePublisher{}
+	service := newTestService(t, engine, publisher, &fakeSink{}, testOptions())
+
+	// Two different events (different event IDs and PIDs) from the same
+	// process name trigger the same rule.
+	first := processWireEvent()
+	first.EventId = "evt-a"
+	first.GetProcess().Pid = 100
+	first.GetProcess().Name = "node.exe"
+	first.GetProcess().Path = `C:\Program Files\nodejs\node.exe`
+	first.GetProcess().CommandLine = `node C:\app\script.js`
+
+	second := processWireEvent()
+	second.EventId = "evt-b"
+	second.GetProcess().Pid = 200
+	second.GetProcess().Name = "node.exe"
+	second.GetProcess().Path = `C:\Program Files\nodejs\node.exe`
+	second.GetProcess().CommandLine = `node C:\app\other.js`
+
+	service.Process(context.Background(), first)
+	service.Process(context.Background(), second)
+
+	if got := publisher.ruleIDs(); len(got) != 1 || got[0] != "ba3874b9" {
+		t.Fatalf("published = %v, want one suppressed alert", got)
+	}
+	if stats := service.Stats(); stats.Suppressed != 1 {
+		t.Fatalf("Suppressed = %d, want 1", stats.Suppressed)
+	}
+}
+
 type fakeAlertStore struct {
 	mu     sync.Mutex
 	alerts []*detection.Alert
