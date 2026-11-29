@@ -4,7 +4,9 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"testing"
 	"time"
@@ -127,38 +129,111 @@ func TestNewProcessData_PrefersParentPath(t *testing.T) {
 	child := ProcessEntry{ProcessID: 3, ParentProcessID: 2, CreateTime: 5, CommandLine: `child.exe -x`}
 
 	data := newProcessData(child, byPID, false)
-	if data.ParentName != `C:\Dir\parent.exe` {
-		t.Fatalf("ParentName = %q, want the parent image path", data.ParentName)
+	if data.ParentName != `C:\Dir\parent.exe` || data.ParentPath != `C:\Dir\parent.exe` {
+		t.Fatalf("parent = %q / %q, want the parent image path", data.ParentName, data.ParentPath)
 	}
 	if data.CommandLine != `child.exe -x` || data.PPID != 2 {
 		t.Fatalf("fields not copied: %+v", data)
 	}
 
-	// Without a path the bare parent name is used.
+	// Without a path the bare parent name is used and the path stays empty:
+	// a name must never be presented as a path.
 	parent := byPID[2]
 	parent.ExePath = ""
 	byPID[2] = parent
-	if data = newProcessData(child, byPID, false); data.ParentName != "PARENT.EXE" {
-		t.Fatalf("ParentName = %q, want the parent name", data.ParentName)
+	if data = newProcessData(child, byPID, false); data.ParentName != "PARENT.EXE" || data.ParentPath != "" {
+		t.Fatalf("parent = %q / %q, want the parent name and no path", data.ParentName, data.ParentPath)
 	}
 }
 
-func TestHashFile(t *testing.T) {
+// The hasher computes the real SHA-256 of a file and changes it when the
+// content changes; the cache never serves the digest of a previous content.
+func TestHasher(t *testing.T) {
 	path := t.TempDir() + "/sample.bin"
 	content := []byte("sentinel")
 	if err := os.WriteFile(path, content, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	setModTime := func(unix int64) {
+		t.Helper()
+		when := time.Unix(unix, 0)
+		if err := os.Chtimes(path, when, when); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setModTime(1_700_000_000)
+
+	h := newHasher(1<<20, 8)
 	sum := sha256.Sum256(content)
 	want := hex.EncodeToString(sum[:])
-	if got := hashFile(path, 1<<20); got != want {
-		t.Fatalf("hashFile = %q, want %q", got, want)
+	if got := h.SHA256(path); got != want {
+		t.Fatalf("SHA256 = %q, want %q", got, want)
 	}
-	if got := hashFile(path, 2); got != "" {
+
+	// Same identity: the digest comes from the cache, the file is not read
+	// again.
+	if got := h.SHA256(path); got != want {
+		t.Fatalf("cached SHA256 = %q, want %q", got, want)
+	}
+	if _, hits, _ := h.stats(); hits != 1 {
+		t.Fatalf("hits = %d, want 1 (the second call must not read the file)", hits)
+	}
+
+	// New content with a new modification time: a new digest.
+	changed := []byte("sentinel-v2")
+	if err := os.WriteFile(path, changed, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setModTime(1_700_000_100)
+	sum = sha256.Sum256(changed)
+	if want = hex.EncodeToString(sum[:]); h.SHA256(path) != want {
+		t.Fatalf("SHA256 after the change = %q, want %q", h.SHA256(path), want)
+	}
+
+	// A file that changes while keeping its size must still be re-hashed:
+	// the modification time is part of the identity.
+	other := []byte("SENTINEL-V2") // same length as "sentinel-v2"
+	if err := os.WriteFile(path, other, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setModTime(1_700_000_200)
+	sum = sha256.Sum256(other)
+	if want = hex.EncodeToString(sum[:]); h.SHA256(path) != want {
+		t.Fatalf("SHA256 after a same-size change = %q, want %q", h.SHA256(path), want)
+	}
+
+	// Files above the limit and missing files are not hashed.
+	if got := newHasher(2, 8).SHA256(path); got != "" {
 		t.Fatalf("files above the size limit must not be hashed, got %q", got)
 	}
-	if got := hashFile(path+".missing", 1<<20); got != "" {
+	if got := h.SHA256(path + ".missing"); got != "" {
 		t.Fatalf("missing file must not be hashed, got %q", got)
+	}
+	if got := h.SHA256(t.TempDir()); got != "" {
+		t.Fatalf("directories must not be hashed, got %q", got)
+	}
+	if _, _, failed := h.stats(); failed == 0 {
+		t.Fatal("failures must be counted")
+	}
+}
+
+func TestHasher_CacheIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	h := newHasher(1<<20, 4)
+	for i := 0; i < 20; i++ {
+		path := filepath.Join(dir, fmt.Sprintf("f%d.bin", i))
+		if err := os.WriteFile(path, []byte{byte(i)}, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if h.SHA256(path) == "" {
+			t.Fatalf("%s was not hashed", path)
+		}
+	}
+	h.mu.Lock()
+	size := len(h.entries)
+	h.mu.Unlock()
+	if size > 4 {
+		t.Fatalf("the cache holds %d entries, the limit is 4", size)
 	}
 }
 

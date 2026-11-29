@@ -62,7 +62,7 @@ lint:
 
 # Code generation
 generate-proto:
-	protoc --go_out=. --go-grpc_out=. pkg/common/proto/*.proto
+	buf generate
 
 # Certificates
 generate-certs:

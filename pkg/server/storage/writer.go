@@ -53,6 +53,14 @@ func (w *EventWriter) Submit(event *pb.Event) {
 	}
 }
 
+// StoreEvent hands the event to the batch writer. The INSERT itself happens
+// in Run; a full queue drops the event and counts it (see Stats) instead of
+// blocking the stream that delivered it.
+func (w *EventWriter) StoreEvent(_ context.Context, event *pb.Event) error {
+	w.Submit(event)
+	return nil
+}
+
 // Run writes the queue in batches until the context is cancelled, then
 // flushes what is left.
 func (w *EventWriter) Run(ctx context.Context) {

@@ -105,6 +105,7 @@ func TestHandleThreatIntelFinding_PublishesOneAlertPerHostAndAddress(t *testing.
 		wsHub:         NewWebSocketHub(),
 		eventPipeline: pipeline.NewPipeline(pipeline.DefaultConfig()),
 	}
+	server.alertService = detection.NewAlertService(&memoryAlertSink{}, server.wsHub, detection.DefaultAlertServiceOptions())
 	reputation := &enrichment.IPReputation{
 		IP:      "51.91.185.74",
 		Score:   88,

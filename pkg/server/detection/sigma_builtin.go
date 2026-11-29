@@ -29,11 +29,13 @@ func builtinSigmaRules() []SigmaRule {
 						"*\\cscript.exe*",
 						"*\\rundll32.exe*",
 					},
-					"suspicious_args": []string{
-						"-enc *",
-						"-nop *",
-						"*bypass*",
-						"*downloadstring*",
+					// The arguments are looked for inside the command line.
+					// As keyword patterns ("-enc *") they would have to match
+					// the whole command line and the rule could never fire.
+					"suspicious_args": map[string]interface{}{
+						"CommandLine|contains": []string{
+							" -enc ", " -encodedcommand ", " -nop", "bypass", "downloadstring",
+						},
 					},
 				},
 				Condition: "suspicious_image and suspicious_args",

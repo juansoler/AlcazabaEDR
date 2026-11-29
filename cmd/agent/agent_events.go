@@ -38,6 +38,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 				Path:        d.Path,
 				CommandLine: d.CommandLine,
 				ParentName:  d.ParentName,
+				ParentPath:  d.ParentPath,
 				ParentPid:   int32(d.ParentID),
 				User:        d.Username,
 				Timestamp:   now,

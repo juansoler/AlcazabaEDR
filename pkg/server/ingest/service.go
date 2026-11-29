@@ -1,0 +1,290 @@
+package ingest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/pipeline"
+)
+
+// HeuristicRuleID identifies the alert raised by the pipeline score alone.
+const HeuristicRuleID = "heuristic-score"
+
+// EventSink stores a raw event exactly as it arrived. Every event is handed
+// to it, including the ones that failed validation, so that malformed
+// telemetry is kept for analysis instead of being dropped silently.
+type EventSink interface {
+	StoreEvent(ctx context.Context, event *pb.Event) error
+}
+
+// Engine evaluates an event against the detection rules.
+type Engine interface {
+	EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]detection.Alert, error)
+}
+
+// AlertPublisher persists alerts and publishes the ones it stored.
+type AlertPublisher interface {
+	PublishAll(ctx context.Context, alerts []detection.Alert) []detection.Alert
+}
+
+// Options configures the service.
+type Options struct {
+	// EventTimeout bounds the processing of one event (pipeline, engines,
+	// alert persistence, storage). The deadline is derived from the
+	// caller's context, so cancelling a stream cancels its events too.
+	EventTimeout time.Duration
+	// AgentOS returns the operating system an agent registered with, or ""
+	// when it is unknown.
+	AgentOS func(hostID string) string
+	// SeverityFor maps a heuristic score to an alert severity.
+	SeverityFor func(score int) string
+	// Logf receives the diagnostics of the service; log.Printf by default.
+	Logf func(format string, args ...interface{})
+}
+
+// DefaultEventTimeout is the processing budget of one event.
+const DefaultEventTimeout = 5 * time.Second
+
+func DefaultOptions() Options {
+	return Options{
+		EventTimeout: DefaultEventTimeout,
+		AgentOS:      func(string) string { return "" },
+		SeverityFor:  defaultSeverityFor,
+		Logf:         log.Printf,
+	}
+}
+
+func defaultSeverityFor(score int) string {
+	switch {
+	case score >= 95:
+		return "critical"
+	case score >= 80:
+		return "high"
+	case score >= 50:
+		return "medium"
+	default:
+		return "low"
+	}
+}
+
+// ServiceStats are the counters of the service exposed by the API.
+type ServiceStats struct {
+	Processed  int64 `json:"processed"`
+	Invalid    int64 `json:"invalid_events"`
+	Duplicates int64 `json:"duplicates"`
+	// EngineErrors counts events whose rule evaluation failed. The event
+	// was still stored.
+	EngineErrors int64 `json:"engine_errors"`
+	// StoreFailed counts events the sink refused.
+	StoreFailed int64 `json:"store_failed"`
+	// InvalidSHA256 and InvalidIP count events that carried a hash or an
+	// address which is not one. The value is kept as sent, but it is never
+	// compared.
+	InvalidSHA256   int64 `json:"invalid_sha256"`
+	InvalidIP       int64 `json:"invalid_ip"`
+	AlertsPublished int64 `json:"alerts_published"`
+}
+
+// Result describes what one event produced.
+type Result struct {
+	// Normalized is nil when the event failed validation.
+	Normalized *pipeline.NormalizedEvent
+	Duplicate  bool
+	// Alerts holds the alerts that were published for the event.
+	Alerts []detection.Alert
+	// Err is the validation or evaluation error, when there was one. The
+	// event was stored in any case.
+	Err error
+}
+
+// Alerted reports whether at least one alert of the event was published.
+func (r Result) Alerted() bool { return len(r.Alerts) > 0 }
+
+// Service is the single processing path of an event. Both ingestion RPCs
+// (Stream and SendEvents) and the HTTP ingestion route go through it, so an
+// event has the same outcome whichever way it arrived.
+//
+// The stages are independent: a failure in the pipeline or in an engine is
+// recorded and the event is still stored; an alert produced by a rule is
+// persisted whatever the heuristic score of the event is.
+type Service struct {
+	pipeline *pipeline.Pipeline
+	engine   Engine
+	alerts   AlertPublisher
+	events   EventSink
+	options  Options
+
+	stats struct {
+		processed, invalid, engineErrors, storeFailed atomic.Int64
+		invalidHashes, invalidIPs, published          atomic.Int64
+	}
+}
+
+// New wires the service. Every dependency is required: a missing one is a
+// programming error and is reported instead of becoming a nil panic on the
+// first event.
+func New(eventPipeline *pipeline.Pipeline, engine Engine, alerts AlertPublisher, events EventSink, options Options) (*Service, error) {
+	switch {
+	case eventPipeline == nil:
+		return nil, errors.New("ingest: the pipeline is required")
+	case engine == nil:
+		return nil, errors.New("ingest: the detection engine is required")
+	case alerts == nil:
+		return nil, errors.New("ingest: the alert publisher is required")
+	case events == nil:
+		return nil, errors.New("ingest: the event sink is required")
+	}
+	if options.EventTimeout <= 0 {
+		options.EventTimeout = DefaultEventTimeout
+	}
+	if options.AgentOS == nil {
+		options.AgentOS = func(string) string { return "" }
+	}
+	if options.SeverityFor == nil {
+		options.SeverityFor = defaultSeverityFor
+	}
+	if options.Logf == nil {
+		options.Logf = log.Printf
+	}
+	return &Service{pipeline: eventPipeline, engine: engine, alerts: alerts, events: events, options: options}, nil
+}
+
+// Process runs one event through every stage and returns what it produced.
+// It never returns an error: problems are described in the Result and
+// counted, because an event that cannot be evaluated must still be stored.
+func (s *Service) Process(parent context.Context, event *pb.Event) Result {
+	// One bounded context per event, derived from the caller's: a stream
+	// that goes away takes its pending work with it, and no stage can hang
+	// on an event.
+	ctx, cancel := context.WithTimeout(parent, s.options.EventTimeout)
+	defer cancel()
+
+	var result Result
+	s.stats.processed.Add(1)
+
+	normalized, err := NormalizeEvent(event, time.Now())
+	if err != nil {
+		// A malformed event is neither scored nor matched. It is still
+		// stored as it arrived, so that nothing is lost, and it is
+		// reported with its cause.
+		s.stats.invalid.Add(1)
+		result.Err = err
+		s.logEvery(&s.stats.invalid, "ingest: rejecting event from %q: %v", event.GetHostId(), err)
+	} else {
+		result.Normalized = normalized
+		s.countWarnings(normalized)
+
+		if result.Duplicate, err = s.pipeline.ProcessEvent(ctx, normalized); err != nil {
+			result.Err = fmt.Errorf("pipeline: %w", err)
+			s.options.Logf("ingest: %v", result.Err)
+		}
+
+		// Signature detection sees the original event, on every delivery:
+		// two identical events are still two detections of one behaviour.
+		engineAlerts, err := s.engine.EvaluateEvent(ctx, event, s.options.AgentOS(event.GetHostId()))
+		if err != nil {
+			s.stats.engineErrors.Add(1)
+			result.Err = errors.Join(result.Err, fmt.Errorf("detection: %w", err))
+			s.options.Logf("ingest: detection failed for event %q: %v", event.GetEventId(), err)
+		}
+
+		alerts := make([]detection.Alert, 0, len(engineAlerts)+1)
+		alerts = append(alerts, engineAlerts...)
+		// The heuristic score raises its own alert independently of the
+		// rules: the scoring incident and the rule alerts describe
+		// different facts and neither hides the other.
+		if !result.Duplicate && s.pipeline.ShouldAlert(result.Normalized) {
+			alerts = append(alerts, HeuristicAlert(result.Normalized, s.options.SeverityFor(result.Normalized.Score)))
+		}
+
+		result.Alerts = s.alerts.PublishAll(ctx, alerts)
+		s.stats.published.Add(int64(len(result.Alerts)))
+	}
+
+	if err := s.events.StoreEvent(ctx, event); err != nil {
+		s.stats.storeFailed.Add(1)
+		result.Err = errors.Join(result.Err, fmt.Errorf("storing event: %w", err))
+		s.logEvery(&s.stats.storeFailed, "ingest: cannot store event %q: %v", event.GetEventId(), err)
+	}
+	return result
+}
+
+// countWarnings records the values of the event that are kept as sent but
+// excluded from every comparison.
+func (s *Service) countWarnings(event *pipeline.NormalizedEvent) {
+	if event.EnrichedData[warnInvalidSHA256] == true {
+		s.stats.invalidHashes.Add(1)
+	}
+	if event.EnrichedData[warnInvalidIP] == true {
+		s.stats.invalidIPs.Add(1)
+	}
+}
+
+// logEvery logs the first occurrence and then every hundredth, so that a
+// flood of malformed events cannot flood the log while the first one is
+// still reported with its cause.
+func (s *Service) logEvery(counter *atomic.Int64, format string, args ...interface{}) {
+	if n := counter.Load(); n == 1 || n%100 == 0 {
+		s.options.Logf(format, args...)
+	}
+}
+
+// Stats returns a copy of the counters of the service and of its pipeline.
+func (s *Service) Stats() ServiceStats {
+	pipelineStats := s.pipeline.GetStats()
+	return ServiceStats{
+		Processed:       s.stats.processed.Load(),
+		Invalid:         s.stats.invalid.Load(),
+		Duplicates:      pipelineStats.Duplicates,
+		EngineErrors:    s.stats.engineErrors.Load(),
+		StoreFailed:     s.stats.storeFailed.Load(),
+		InvalidSHA256:   s.stats.invalidHashes.Load(),
+		InvalidIP:       s.stats.invalidIPs.Load(),
+		AlertsPublished: s.stats.published.Load(),
+	}
+}
+
+// HeuristicAlert turns a pipeline score into the same alert shape the rule
+// engines produce, so the UI and the storage layer handle one type. The
+// alert lists the factor behind every point, so it explains itself.
+func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.Alert {
+	factors := make([]string, 0, len(event.Factors))
+	details := make(map[string]interface{}, len(event.Factors))
+	for _, factor := range event.Factors {
+		factors = append(factors, factor.Name)
+		details[factor.Name] = factor.Detail
+	}
+
+	description := "Heuristic score based on: " + strings.Join(factors, ", ")
+	if event.Process != nil {
+		description = fmt.Sprintf("%s (%s)", event.Process.Name, description)
+	}
+
+	return detection.Alert{
+		ID:              fmt.Sprintf("heuristic_%s_%s", event.HostID, event.ID),
+		RuleID:          HeuristicRuleID,
+		RuleTitle:       "Suspicious activity: " + strings.Join(factors, ", "),
+		Severity:        severity,
+		Description:     description,
+		HostID:          event.HostID,
+		EventID:         event.ID,
+		Timestamp:       event.Timestamp,
+		EventData:       map[string]interface{}{"factors": details, "correlation_id": event.CorrelationID},
+		Category:        string(event.Type),
+		Tags:            factors,
+		Status:          "new",
+		Score:           float64(event.Score),
+		DetectionMethod: "heuristic",
+		DetectionType:   "behavior",
+		Engine:          detection.PipelineEngineName,
+		EngineVersion:   detection.PipelineEngineVersion,
+		Source:          "heuristic",
+	}
+}

@@ -2,11 +2,7 @@ package collectors
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
-	"io"
 	"log"
-	"os"
 	"sync"
 	"time"
 )
@@ -24,6 +20,11 @@ type ProcessData struct {
 	// ParentName is the parent image path when the parent could be resolved,
 	// otherwise just the parent executable name (or empty when unknown).
 	ParentName string `json:"parent_name"`
+	// ParentPath is the full path of the parent image. Unlike ParentName it
+	// never falls back to the bare name: it is empty when the parent had
+	// already exited or its image could not be read, so that a path can be
+	// told apart from a name.
+	ParentPath string `json:"parent_path"`
 	ParentID   int    `json:"parent_id"`
 	SessionID  int    `json:"session_id"`
 	// CreateTime is the process creation time in Unix seconds (0 = unknown).
@@ -62,6 +63,7 @@ type procKey struct {
 type ProcessCollector struct {
 	interval     time.Duration
 	maxHashBytes int64
+	hasher       *hasher
 
 	// snap and describe are the platform-specific parts; tests replace them.
 	snap     func() ([]ProcessEntry, error)
@@ -82,6 +84,7 @@ func NewProcessCollector() *ProcessCollector {
 		snapshot:     make(map[uint32]ProcessEntry),
 		last:         make(map[procKey]struct{}),
 	}
+	c.hasher = newHasher(c.maxHashBytes, int(envInt("SENTINEL_HASH_CACHE_ENTRIES", 4096)))
 	c.snap = c.getProcessesNative
 	c.describe = c.describePlatform
 	return c
@@ -162,6 +165,7 @@ func newProcessData(p ProcessEntry, byPID map[uint32]ProcessEntry, baseline bool
 		Baseline:    baseline,
 	}
 	parentName, parentPath := resolveParent(p, byPID)
+	data.ParentPath = parentPath
 	if parentPath != "" {
 		data.ParentName = parentPath
 	} else {
@@ -206,29 +210,4 @@ func resolveParent(p ProcessEntry, byPID map[uint32]ProcessEntry) (name, path st
 		return "", ""
 	}
 	return parent.Name, parent.ExePath
-}
-
-// hashFile returns the SHA-256 of a regular file, or "" when the file cannot
-// be read or is larger than maxBytes (large images are skipped to keep the
-// agent's CPU and I/O usage low).
-func hashFile(path string, maxBytes int64) string {
-	if path == "" {
-		return ""
-	}
-	f, err := os.Open(path)
-	if err != nil {
-		return ""
-	}
-	defer f.Close()
-
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxBytes {
-		return ""
-	}
-
-	h := sha256.New()
-	if _, err := io.Copy(h, io.LimitReader(f, maxBytes+1)); err != nil {
-		return ""
-	}
-	return hex.EncodeToString(h.Sum(nil))
 }

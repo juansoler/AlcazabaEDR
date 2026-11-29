@@ -1,5 +1,47 @@
 # Sentinel EDR - Sistema de Detección y Respuesta Mejorado
 
+## Ronda 2026-11-29 (Fase 0: Base fiable de eventos, detección y persistencia)
+
+### Objetivo
+Base fiable para las fases siguientes: un único path de ingesta, normalización
+canónica, detección real con reglas builtin, persistencia real y tests antes de
+activar nuevas detecciones.
+
+### Ingesta (único path)
+- Nuevo paquete `pkg/server/ingest`: `NormalizeEvent(event *pb.Event, receivedAt time.Time)`
+  produce el `*pipeline.NormalizedEvent` canónico; el `Service` corre
+  normalizar -> pipeline -> engine -> persistir -> broadcast.
+- Los tres consumidores (gRPC bidireccional `Stream`, `SendEvents`, HTTP
+  `POST /api/v1/events`) usan el mismo service: Stream y SendEvents comparten
+  el resultado (test de paridad en `cmd/server`).
+
+### Normalización canónica
+- Un solo formato por tipo de evento antes de que los engines lo vean.
+- SHA-256 canónica del path/cmdline para comparar binaries y comandos; el hash
+  del proceso se mantiene como identidad del binario.
+- `parent_path` (campo 11 del `ProcessEvent`) con fallback a `parent_name` para
+  agentes viejos; la ruta del padre solo se usa cuando existe, para no atribuir
+  PIDs reciclados.
+
+### Detección
+- Motor: metadatos de engine (`sigma`, versión, reglas builtin/local), sources.
+- `eventToMap` usa hashes canónicos, direcciones normalizadas y `hashes` juntos.
+- `widen()` para selectores de lista; condiciones con `all of`/`1 of` etc.
+- Reglas builtin cargadas y evaluadas; reglas invalidas se rechazan al cargar.
+
+### Persistencia
+- ClickHouse: columnas nuevas en alerts (`event_id`, `detection_method`,
+  `rules_version`, `source`, `engine`, `engine_version`, `ioc_type`, `ioc_value`,
+  `metadata_json`); metadata acotada a 4096 bytes.
+- PostgreSQL: nuevo paquete `pkg/server/storage/postgres` (pool pgx, migraciones
+  embebidas con checksum + advisory lock, tabla `agents`, registry de agentes).
+- PostgreSQL requerido con `POSTGRES_DSN`; modo desarrollo explícito sin DSN.
+
+### Tests antes de habilitar detecciones nuevas
+- `pkg/server/ingest` (normalizer + service), `pkg/server/detection/alert_service`,
+  `pkg/server/pipeline/canonical`, `sigma_builtin`, `storage/postgres`, agent
+  hasher: todos en verde.
+
 ## Ronda 2026-11-28 (Respuesta, Despliegue, Higiene)
 
 ### Respuesta (fase 3, primer frente)

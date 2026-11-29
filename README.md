@@ -5,9 +5,14 @@ Endpoint Detection and Response (EDR) system with real-time monitoring and threa
 ## Architecture
 
 - **Agent**: Windows/Linux agents collect process and network events with native
-  APIs (Toolhelp/PEB/IP Helper on Windows, `/proc`/`ss`/`netstat` on Linux)
+  APIs (Toolhelp/PEB/IP Helper on Windows, `/proc`/`ss`/`netstat` on Linux), hash
+  the executable images (SHA-256, cached per file identity) and resolve parent
+  processes (never trusting a recycled PID)
 - **Server**: gRPC server with mTLS, ClickHouse storage, in-house Sigma detection,
   heuristic scoring pipeline and alert storage
+- **Metadata store**: PostgreSQL (agent registry, threat intel cache, rule bundles)
+  required when `POSTGRES_DSN` is set; the server runs in explicit development mode
+  without it otherwise
 - **UI**: React dashboard with alerts and agent management
 
 ## Features
@@ -18,6 +23,7 @@ Endpoint Detection and Response (EDR) system with real-time monitoring and threa
 - ✅ Optional threat intelligence for the addresses behind alerts (off by default)
 - ✅ Secure mTLS communication between agents and server
 - ✅ ClickHouse for high-performance event storage
+- ✅ PostgreSQL for the metadata store (agent registry)
 - ✅ Automated alert generation (Sigma rules plus pipeline scoring)
 - ✅ Docker containerization for easy deployment
 
@@ -33,6 +39,10 @@ curl http://localhost:8080/health
 # Access dashboard
 http://localhost:3002
 ```
+
+The compose stack starts ClickHouse, PostgreSQL and the server: the server
+connects to PostgreSQL, applies its embedded migrations and registers the
+agents there; ClickHouse receives events and alerts.
 
 ## Deploy Agents (one-liner)
 
@@ -82,6 +92,7 @@ Agent runtime configuration (set automatically by the installers):
 - **Server**: http://localhost:8080 (REST API) + gRPC on :50051
 - **Dashboard**: http://localhost:3002
 - **ClickHouse**: http://localhost:8123 (Web UI) + :9000 (native protocol)
+- **PostgreSQL**: localhost:5432 (metadata store: agent registry)
 
 ## API Endpoints
 
@@ -104,11 +115,34 @@ All `/api/v1/*` endpoints require authentication via the `X-API-Key` header
   unless `SENTINEL_INSECURE=true` is set explicitly
 - **Pipeline defaults**: destructive actions disabled, approval required
 
+## Phase 0 Status
+
+Phase 0 (base of events, detection and persistence) is implemented:
+
+- **Single ingestion path**: the gRPC bidirectional `Stream`, the one-way
+  `SendEvents` and the HTTP `POST /api/v1/events` all run through the same
+  normalizer → pipeline → detection → persist → broadcast path. There is no
+  second implementation left.
+- **Canonical normalization**: one canonical form per event type before the
+  engines see it, so Sigma selectors, heuristic factors and hashes are always
+  evaluated over the same values.
+- **Real persistence**: events and alerts in ClickHouse; the agent registry in
+  PostgreSQL (required via `POSTGRES_DSN`, explicit development mode otherwise).
+- **Real detection**: the built-in Sigma rules are loaded and evaluated (the
+  first ones fire, e.g. `edr-007` credential theft); alerts are persisted before
+  they are broadcast, deduplicated per rule/host/event.
+- **Real file hashes**: SHA-256 per executable image with a cache keyed by file
+  identity (size + mtime), bounded in size and entries; the digest is only the
+  digest of a stable file.
+
+Phase 1+ (ThreatFox intel feeds, YARA file scanning, ransomware detection,
+additional Sigma governance) build on top of this base.
+
 ## Technology Stack
 
 - **Agent**: Go (gRPC, Windows API, Linux syscalls)
-- **Server**: Go (Gin, gRPC, ClickHouse, Sigma detection)
-- **Database**: ClickHouse (events and alerts)
+- **Server**: Go (Gin, gRPC, ClickHouse, PostgreSQL, Sigma detection)
+- **Database**: ClickHouse (events and alerts) + PostgreSQL (metadata store)
 - **UI**: Next.js, React, TypeScript, Tailwind CSS
 - **Container**: Docker Compose
 
@@ -188,6 +222,11 @@ Agent (mTLS) → Server → Sigma Engine → Pipeline → Alerts → Dashboard
 | GRPC_INSECURE | false | Set `true` to run gRPC without mTLS (dev only) |
 | SENTINEL_INSECURE | false | Set `true` to run the agent without TLS (dev only) |
 | CLICKHOUSE_DSN | tcp://clickhouse:9000?... | ClickHouse connection |
+| POSTGRES_DSN | - | PostgreSQL DSN (agent registry, threat intel cache, rule bundles). Empty = explicit development mode without persistence |
+| POSTGRES_MAX_CONNS | 10 | PostgreSQL pool size |
+| SENTINEL_EVENT_TIMEOUT | 5s | Event processing timeout |
+| SENTINEL_MAX_HASH_BYTES | 134217728 | Max executable image size to hash (128 MB) |
+| SENTINEL_HASH_CACHE_ENTRIES | 4096 | Bounded in-memory hash cache size |
 | CORS_ORIGINS | http://localhost:3002,... | Allowed origins (HTTP + WebSocket) |
 | MTLS_CERT_DIR | certs | Directory with server.crt/server.key/ca.crt |
 | NEXT_PUBLIC_API_KEY | - | UI: same value as SENTINEL_API_KEY |

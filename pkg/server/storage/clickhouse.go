@@ -108,6 +108,22 @@ type AlertRecord struct {
 	AssignedTo    string     `json:"assigned_to" db:"assigned_to"`
 	ResolvedAt    *time.Time `json:"resolved_at" db:"resolved_at"`
 	Resolution    string     `json:"resolution" db:"resolution"`
+	// EventID links the alert to the event that produced it.
+	EventID string `json:"event_id" db:"event_id"`
+	// Detection metadata: which engine produced the alert, from which rule
+	// source, and which indicator matched. Empty values mean "not
+	// applicable", never a guess.
+	DetectionMethod string `json:"detection_method" db:"detection_method"`
+	RulesVersion    string `json:"rules_version" db:"rules_version"`
+	Source          string `json:"source" db:"source"`
+	Engine          string `json:"engine" db:"engine"`
+	EngineVersion   string `json:"engine_version" db:"engine_version"`
+	IOCType         string `json:"ioc_type" db:"ioc_type"`
+	IOCValue        string `json:"ioc_value" db:"ioc_value"`
+	// MetadataJSON is a bounded JSON document with the evidence of the
+	// alert (factors, indicators). It is validated and size-limited by the
+	// writer; it is never an arbitrary blob.
+	MetadataJSON string `json:"metadata_json" db:"metadata_json"`
 }
 
 func NewClickHouseClient(dsn string) (*ClickHouseClient, error) {
@@ -205,8 +221,32 @@ func (c *ClickHouseClient) initTables() error {
 		return fmt.Errorf("failed to create alerts table: %w", err)
 	}
 
+	// Columns added after the first deployment. ADD COLUMN IF NOT EXISTS is
+	// idempotent and additive: existing rows read the default, and running
+	// this on every start changes nothing once applied.
+	for _, column := range alertDetectionColumns {
+		if _, err := c.db.ExecContext(ctx, "ALTER TABLE alerts ADD COLUMN IF NOT EXISTS "+column); err != nil {
+			return fmt.Errorf("failed to add column to alerts: %w", err)
+		}
+	}
+
 	log.Println("ClickHouse tables initialized successfully")
 	return nil
+}
+
+// alertDetectionColumns are the detection metadata columns of the alerts
+// table, in the order they were introduced. They are constants of this
+// package, never user input.
+var alertDetectionColumns = []string{
+	"event_id String DEFAULT ''",
+	"detection_method String DEFAULT ''",
+	"rules_version String DEFAULT ''",
+	"source String DEFAULT ''",
+	"engine String DEFAULT ''",
+	"engine_version String DEFAULT ''",
+	"ioc_type String DEFAULT ''",
+	"ioc_value String DEFAULT ''",
+	"metadata_json String DEFAULT ''",
 }
 
 type EventValues struct {
@@ -420,24 +460,22 @@ func (c *ClickHouseClient) StoreAlert(ctx context.Context, alert *AlertRecord) e
 		INSERT INTO alerts (
 			alert_id, host_id, severity, title, description,
 			detection_type, rule_id, score, timestamp, status,
-			assigned_to, resolution
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			assigned_to, resolution,
+			event_id, detection_method, rules_version, source, engine,
+			engine_version, ioc_type, ioc_value, metadata_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
-
-	log.Printf("Storing alert: ID=%s, HostID=%s, Severity=%s, Title=%s, RuleID=%s",
-		alert.AlertID, alert.HostID, alert.Severity, alert.Title, alert.RuleID)
 
 	_, err := c.db.ExecContext(ctx, query,
 		alert.AlertID, alert.HostID, alert.Severity, alert.Title, alert.Description,
 		alert.DetectionType, alert.RuleID, alert.Score, alert.Timestamp, alert.Status,
 		alert.AssignedTo, alert.Resolution,
+		alert.EventID, alert.DetectionMethod, alert.RulesVersion, alert.Source, alert.Engine,
+		alert.EngineVersion, alert.IOCType, alert.IOCValue, alert.MetadataJSON,
 	)
 	if err != nil {
-		log.Printf("Failed to store alert: %v", err)
-		return fmt.Errorf("failed to store alert: %w", err)
+		return fmt.Errorf("failed to store alert %s: %w", alert.AlertID, err)
 	}
-
-	log.Printf("Successfully stored alert: %s", alert.AlertID)
 
 	return nil
 }
@@ -451,7 +489,9 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 			SELECT 
 				alert_id, host_id, severity, title, description,
 				detection_type, rule_id, score, timestamp, status,
-				assigned_to, resolution, resolved_at
+				assigned_to, resolution, resolved_at,
+				event_id, detection_method, rules_version, source, engine,
+				engine_version, ioc_type, ioc_value, metadata_json
 			FROM alerts 
 			ORDER BY timestamp DESC
 			LIMIT ?
@@ -462,7 +502,9 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 		SELECT 
 				alert_id, host_id, severity, title, description,
 				detection_type, rule_id, score, timestamp, status,
-				assigned_to, resolution, resolved_at
+				assigned_to, resolution, resolved_at,
+				event_id, detection_method, rules_version, source, engine,
+				engine_version, ioc_type, ioc_value, metadata_json
 			FROM alerts
 			WHERE host_id = ?
 			ORDER BY timestamp DESC
@@ -484,6 +526,8 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 			&alert.AlertID, &alert.HostID, &alert.Severity, &alert.Title, &alert.Description,
 			&alert.DetectionType, &alert.RuleID, &alert.Score, &alert.Timestamp, &alert.Status,
 			&alert.AssignedTo, &alert.Resolution, &alert.ResolvedAt,
+			&alert.EventID, &alert.DetectionMethod, &alert.RulesVersion, &alert.Source, &alert.Engine,
+			&alert.EngineVersion, &alert.IOCType, &alert.IOCValue, &alert.MetadataJSON,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan alert: %w", err)

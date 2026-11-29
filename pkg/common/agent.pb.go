@@ -79,17 +79,26 @@ func (EventType) EnumDescriptor() ([]byte, []int) {
 
 // Process event information
 type ProcessEvent struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Pid           int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
-	Name          string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
-	Path          string                 `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
-	CommandLine   string                 `protobuf:"bytes,4,opt,name=command_line,json=commandLine,proto3" json:"command_line,omitempty"`
-	ParentName    string                 `protobuf:"bytes,5,opt,name=parent_name,json=parentName,proto3" json:"parent_name,omitempty"`
-	ParentPid     int32                  `protobuf:"varint,6,opt,name=parent_pid,json=parentPid,proto3" json:"parent_pid,omitempty"`
-	User          string                 `protobuf:"bytes,7,opt,name=user,proto3" json:"user,omitempty"`
-	Timestamp     int64                  `protobuf:"varint,8,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
-	Hash          string                 `protobuf:"bytes,9,opt,name=hash,proto3" json:"hash,omitempty"`
-	SessionId     int32                  `protobuf:"varint,10,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	state       protoimpl.MessageState `protogen:"open.v1"`
+	Pid         int32                  `protobuf:"varint,1,opt,name=pid,proto3" json:"pid,omitempty"`
+	Name        string                 `protobuf:"bytes,2,opt,name=name,proto3" json:"name,omitempty"`
+	Path        string                 `protobuf:"bytes,3,opt,name=path,proto3" json:"path,omitempty"`
+	CommandLine string                 `protobuf:"bytes,4,opt,name=command_line,json=commandLine,proto3" json:"command_line,omitempty"`
+	// parent_name carries the parent image path when the agent could resolve
+	// it, otherwise the bare executable name. It is kept that way so that
+	// older servers keep matching ParentImage rules; parent_path is the
+	// explicit path (empty when unknown).
+	ParentName string `protobuf:"bytes,5,opt,name=parent_name,json=parentName,proto3" json:"parent_name,omitempty"`
+	ParentPid  int32  `protobuf:"varint,6,opt,name=parent_pid,json=parentPid,proto3" json:"parent_pid,omitempty"`
+	User       string `protobuf:"bytes,7,opt,name=user,proto3" json:"user,omitempty"`
+	Timestamp  int64  `protobuf:"varint,8,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// SHA-256 of the process image in lower-case hex, empty when the agent
+	// did not compute it (process already running at agent start, unreadable
+	// or oversized image).
+	Hash      string `protobuf:"bytes,9,opt,name=hash,proto3" json:"hash,omitempty"`
+	SessionId int32  `protobuf:"varint,10,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
+	// Added in a later protocol revision: never renumber earlier fields.
+	ParentPath    string `protobuf:"bytes,11,opt,name=parent_path,json=parentPath,proto3" json:"parent_path,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -192,6 +201,13 @@ func (x *ProcessEvent) GetSessionId() int32 {
 		return x.SessionId
 	}
 	return 0
+}
+
+func (x *ProcessEvent) GetParentPath() string {
+	if x != nil {
+		return x.ParentPath
+	}
+	return ""
 }
 
 // Network event information
@@ -1113,7 +1129,7 @@ var File_pkg_common_agent_proto protoreflect.FileDescriptor
 
 const file_pkg_common_agent_proto_rawDesc = "" +
 	"\n" +
-	"\x16pkg/common/agent.proto\x12\x05agent\"\x90\x02\n" +
+	"\x16pkg/common/agent.proto\x12\x05agent\"\xb1\x02\n" +
 	"\fProcessEvent\x12\x10\n" +
 	"\x03pid\x18\x01 \x01(\x05R\x03pid\x12\x12\n" +
 	"\x04name\x18\x02 \x01(\tR\x04name\x12\x12\n" +
@@ -1128,7 +1144,9 @@ const file_pkg_common_agent_proto_rawDesc = "" +
 	"\x04hash\x18\t \x01(\tR\x04hash\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\n" +
-	" \x01(\x05R\tsessionId\"\x9f\x02\n" +
+	" \x01(\x05R\tsessionId\x12\x1f\n" +
+	"\vparent_path\x18\v \x01(\tR\n" +
+	"parentPath\"\x9f\x02\n" +
 	"\fNetworkEvent\x12\x1a\n" +
 	"\bprotocol\x18\x01 \x01(\tR\bprotocol\x12#\n" +
 	"\rlocal_address\x18\x02 \x01(\tR\flocalAddress\x12\x1d\n" +

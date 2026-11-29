@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,8 +15,10 @@ import (
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enrichment"
+	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/pipeline"
 	"sentinel/pkg/server/storage"
+	"sentinel/pkg/server/storage/postgres"
 )
 
 // AgentInfo describes a registered agent.
@@ -112,17 +113,39 @@ type Server struct {
 	threatIntel     *enrichment.ThreatIntelWorker
 	findingsMu      sync.Mutex
 	findings        map[string]time.Time // host|address -> when it was last reported
+
+	// ingest is the single processing path of every event, whichever RPC
+	// carried it. alertService is the single path from a detection to the
+	// operator. pg is the metadata store; nil in the development mode
+	// without PostgreSQL.
+	ingest       *ingest.Service
+	alertService *detection.AlertService
+	pg           *postgres.Client
 }
 
-// queueEvent hands the event to the batch writer. Without a writer (tests)
-// the event is stored directly.
-func (s *Server) queueEvent(event *pb.Event) {
-	if s.eventWriter != nil {
-		s.eventWriter.Submit(event)
-		return
+// processEvent hands the event to the ingest service and, when an alert was
+// published for it, feeds the threat intel worker with its remote address.
+func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
+	// Aggregate counting instead of per-event logging to keep overhead low
+	// under high event rates.
+	if n := s.eventCount.Add(1); n%1000 == 0 {
+		log.Printf("Events processed: %d", n)
 	}
-	if err := s.chClient.StoreEvent(context.Background(), event); err != nil {
-		log.Printf("Failed to store event: %v", err)
+
+	result := s.ingest.Process(ctx, event)
+
+	// Reputation lookups cost a quota and send the address to third parties,
+	// so they only concern the addresses behind alerts.
+	if result.Alerted() && result.Normalized != nil && result.Normalized.Network != nil {
+		s.queueThreatIntel(event.HostId, event.EventId, result.Normalized.Network.DstIP)
+	}
+}
+
+// publishAlert sends an alert through the alert service: it is persisted
+// first and broadcast only if it was stored.
+func (s *Server) publishAlert(ctx context.Context, alert *detection.Alert) {
+	if _, err := s.alertService.Publish(ctx, alert); err != nil {
+		log.Printf("alert service: %v", err)
 	}
 }
 
@@ -147,7 +170,7 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 	}()
 
 	// Process the first event
-	s.processEvent(event)
+	s.processEvent(stream.Context(), event)
 
 	// Continue processing events
 	for {
@@ -157,110 +180,7 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 			return err
 		}
 
-		s.processEvent(event)
-	}
-}
-
-func (s *Server) processEvent(event *pb.Event) {
-	// Aggregate counting instead of per-event logging to keep overhead low
-	// under high event rates.
-	if n := s.eventCount.Add(1); n%1000 == 0 {
-		log.Printf("Events processed: %d", n)
-	}
-
-	normalized, duplicate, err := s.eventPipeline.ProcessEvent(context.Background(), pipeline.EventFromProto(event))
-	if err != nil {
-		log.Printf("pipeline: %v", err)
-	}
-
-	// Signature detection runs on every event, duplicates included: two
-	// identical events are still two detections.
-	agentOS := s.agentOS(event.HostId)
-	signatureAlerts, err := s.detectionEngine.EvaluateEvent(context.Background(), event, agentOS)
-	if err != nil {
-		log.Printf("detection: %v", err)
-	}
-	for i := range signatureAlerts {
-		s.publishAlert(&signatureAlerts[i])
-	}
-
-	// The heuristic score only produces an alert when no signature rule
-	// fired, so one event never generates two alerts for the same fact.
-	alerted := len(signatureAlerts) > 0
-	if normalized != nil && !duplicate && !alerted && s.eventPipeline.ShouldAlert(normalized) {
-		s.publishAlert(heuristicAlert(normalized, event.EventId, s.eventPipeline.SeverityFor(normalized.Score)))
-		alerted = true
-	}
-
-	// Reputation lookups cost a quota and send the address to third parties,
-	// so they only concern the addresses behind alerts.
-	if alerted && normalized != nil && normalized.Network != nil {
-		s.queueThreatIntel(event.HostId, event.EventId, normalized.Network.DstIP)
-	}
-
-	s.queueEvent(event)
-}
-
-// publishAlert sends an alert to the UI and stores it.
-func (s *Server) publishAlert(alert *detection.Alert) {
-	log.Printf("ALERT [%s] %s on %s (rule %s)", alert.Severity, alert.RuleTitle, alert.HostID, alert.RuleID)
-	if s.wsHub != nil {
-		s.wsHub.BroadcastAlert(alert)
-	}
-
-	record := &storage.AlertRecord{
-		AlertID:       alert.ID,
-		HostID:        alert.HostID,
-		Severity:      alert.Severity,
-		Title:         alert.RuleTitle,
-		Description:   alert.Description,
-		DetectionType: alert.DetectionType,
-		RuleID:        alert.RuleID,
-		Score:         int32(alert.Score),
-		Timestamp:     alert.Timestamp,
-		Status:        alert.Status,
-	}
-	if record.Status == "" {
-		record.Status = "new"
-	}
-	if s.chClient != nil {
-		if err := s.chClient.StoreAlert(context.Background(), record); err != nil {
-			log.Printf("Failed to store alert: %v", err)
-		}
-	}
-}
-
-// heuristicAlert turns a pipeline score into the same alert shape the
-// signature engine produces, so the UI and the storage layer handle one type.
-func heuristicAlert(event *pipeline.NormalizedEvent, eventID, severity string) *detection.Alert {
-	factors := make([]string, 0, len(event.Factors))
-	details := make(map[string]interface{}, len(event.Factors))
-	for _, factor := range event.Factors {
-		factors = append(factors, factor.Name)
-		details[factor.Name] = factor.Detail
-	}
-
-	description := "Heuristic score based on: " + strings.Join(factors, ", ")
-	if event.Process != nil {
-		description = fmt.Sprintf("%s (%s)", event.Process.Name, description)
-	}
-
-	return &detection.Alert{
-		ID:              fmt.Sprintf("heuristic_%s_%s", event.HostID, event.ID),
-		RuleID:          "heuristic-score",
-		RuleTitle:       "Suspicious activity: " + strings.Join(factors, ", "),
-		Severity:        severity,
-		Description:     description,
-		HostID:          event.HostID,
-		EventID:         eventID,
-		Timestamp:       event.Timestamp,
-		EventData:       map[string]interface{}{"factors": details, "correlation_id": event.CorrelationID},
-		Category:        string(event.Type),
-		Tags:            factors,
-		Status:          "new",
-		Score:           float64(event.Score),
-		DetectionMethod: "heuristic",
-		DetectionType:   "behavior",
+		s.processEvent(stream.Context(), event)
 	}
 }
 
@@ -285,8 +205,8 @@ func (s *Server) SendEvents(stream pb.AgentService_SendEventsServer) error {
 		}
 
 		eventCount++
-		// Same path as Stream: storage, detection and alerting.
-		s.processEvent(event)
+		// Same path as Stream: normalization, detection, alerting, storage.
+		s.processEvent(stream.Context(), event)
 	}
 
 	return stream.SendAndClose(&pb.SendEventsResponse{
@@ -319,12 +239,30 @@ func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.R
 	}
 	s.agentsMu.Unlock()
 
+	// The registry is persisted so that it survives a restart. A database
+	// failure is logged and never refuses a registration: the in-memory
+	// registry keeps working.
+	if s.pg != nil {
+		persistCtx, cancel := context.WithTimeout(ctx, registryTimeout)
+		err := s.pg.UpsertAgent(persistCtx, postgres.Agent{
+			HostID: req.HostId, Hostname: req.Hostname, OS: req.Os,
+			Arch: req.Arch, Version: req.Version, Metadata: req.Metadata,
+		})
+		cancel()
+		if err != nil {
+			log.Printf("postgres: registering agent %s: %v", req.HostId, err)
+		}
+	}
+
 	return &pb.RegisterResponse{
 		Success:       true,
 		Message:       "Agent registered successfully",
 		ServerVersion: version,
 	}, nil
 }
+
+// registryTimeout bounds one metadata write of the agent registry.
+const registryTimeout = 3 * time.Second
 
 func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.HeartbeatResponse, error) {
 	s.agentsMu.Lock()
@@ -343,6 +281,15 @@ func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.Hear
 		}
 	}
 	s.agentsMu.Unlock()
+
+	if s.pg != nil {
+		persistCtx, cancel := context.WithTimeout(ctx, registryTimeout)
+		err := s.pg.TouchAgent(persistCtx, req.HostId, req.Status)
+		cancel()
+		if err != nil {
+			log.Printf("postgres: heartbeat of agent %s: %v", req.HostId, err)
+		}
+	}
 
 	return &pb.HeartbeatResponse{
 		Success:   true,

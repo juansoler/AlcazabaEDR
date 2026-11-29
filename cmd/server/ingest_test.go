@@ -6,6 +6,8 @@ import (
 	"time"
 
 	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/pipeline"
 )
 
@@ -85,7 +87,7 @@ func TestAgentOS(t *testing.T) {
 
 func TestHeuristicAlertExplainsItself(t *testing.T) {
 	event := &pipeline.NormalizedEvent{
-		ID: "evt-1", HostID: "host-1", Timestamp: time.Now(), Score: 75,
+		ID: "wire-event-id", HostID: "host-1", Timestamp: time.Now(), Score: 75,
 		Process: &pipeline.ProcessInfo{Name: "svch0st.exe"},
 		Factors: []pipeline.ScoreFactor{
 			{Name: "lookalike_system_binary_name", Points: 50, Detail: "imitates svchost"},
@@ -93,11 +95,11 @@ func TestHeuristicAlertExplainsItself(t *testing.T) {
 		},
 	}
 
-	alert := heuristicAlert(event, "wire-event-id", "high")
+	alert := ingest.HeuristicAlert(event, "high")
 	if alert.EventID != "wire-event-id" || alert.Score != 75 || alert.Severity != "high" {
 		t.Fatalf("alert = %+v", alert)
 	}
-	if alert.DetectionMethod != "heuristic" || len(alert.Tags) != 2 {
+	if alert.DetectionMethod != "heuristic" || alert.Engine != detection.PipelineEngineName || len(alert.Tags) != 2 {
 		t.Errorf("alert = %+v", alert)
 	}
 	if alert.RuleTitle == "" || alert.Description == "" {

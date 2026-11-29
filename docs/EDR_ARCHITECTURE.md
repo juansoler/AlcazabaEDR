@@ -70,6 +70,10 @@ El agente de Sentinel se ejecuta en cada endpoint protegido y es responsable de:
 
 - **Process Collector**: crea de procesos con APIs nativas (Toolhelp/PEB/IP Helper
   en Windows, `/proc` en Linux), PID + creation time, línea de comandos, usuario
+- **Parent resolution**: el padre se resuelve por PID con verificación de
+  creación (un PID reciclado no se atribuye a un proceso distinto)
+- **Hash**: SHA-256 del binario de la imagen (fichero estable por tamaño+mtime,
+  caché acotada y sin servir digest de un fichero cambiado)
 - **Network Collector**: conexiones de red, puertos, protocolos, direcciones
 
 #### 1.2 Capacidades de Respuesta
@@ -92,7 +96,7 @@ El agente de Sentinel se ejecuta en cada endpoint protegido y es responsable de:
 El servidor central proporciona:
 
 - **Ingesta de Eventos**: Recibe y procesa eventos de todos los agentes
-- **Almacenamiento**: Persistencia en ClickHouse
+- **Almacenamiento**: ClickHouse para eventos/alertas, PostgreSQL para el registry
 - **Motor de Detección**: Evaluación Sigma + scoring heurístico
 - **API REST**: Interfaz para UI y herramientas externas
 - **WebSocket**: Notificaciones en tiempo real
@@ -135,6 +139,8 @@ Implementa el estándar Sigma (DRL 1.1) para detección basada en eventos:
 El evaluador interno soporta condiciones con `and`/`or`/`not`, paréntesis,
 cuantificadores (`1 of`, `all of`) y modificadores de campo (`|endswith`,
 `|contains`, `|re`, ...). Los conditions se compilan una sola vez al cargar.
+Los builtin del motor se cargan desde el directorio de reglas configurado
+(`SIGMA_RULES_PATH`); las reglas desconocidas se reportan y no se evalúan.
 
 ### 2. Scoring y Correlación
 
@@ -142,7 +148,7 @@ cuantificadores (`1 of`, `all of`) y modificadores de campo (`|endswith`,
   directorio de sistema, tool de robo de credenciales, ejecución desde
   directorio escribible por el usuario, Office → script interpreter, puertos
   abusivos). Cada factor aporta puntos y explica su contribución.
-- **Deduplicación**: ventana de 30 s sobre la clave del evento.
+- **Deduplicación**: ventana sobre la clave del evento.
 - **Baseline**: desviación sobre los arribos de cada clave.
 - **Correlación**: ventana de 5 min por host.
 
@@ -161,7 +167,13 @@ Está desactivado hasta que se configura alguna fuente (variables
 - Una dirección maliciosa genera una alerta (`threat-intel/ip-reputation`) por
   host y dirección, repetida como máximo una vez por hora.
 
-### 4. Machine Learning
+### 4. Alertas
+
+La alerta se genera (Sigma, heurística o threat intel) y se persiste antes de
+hacer broadcast, con deduplicación por regla + host + evento y metadatos
+acotados (máx. 4096 bytes).
+
+### 5. Machine Learning
 
 No implementado (el paquete `pkg/server/ml` fue eliminado).
 
@@ -235,9 +247,11 @@ No hay soporte de feeds tipo MISP todavía.
     "path": "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
     "command_line": "powershell -enc SQBFAFgAIAAoAE4AZQB3AC0A...",
     "parent_name": "winword.exe",
+    "parent_path": "C:\\Program Files\\Microsoft Office\\root\\Office16\\WINWORD.EXE",
     "parent_pid": 5678,
     "user": "DOMAIN\\user",
-    "session_id": 1
+    "session_id": 1,
+    "hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f8a58f6f8d0a...
   }
 }
 ```
@@ -268,8 +282,9 @@ No hay soporte de feeds tipo MISP todavía.
 | Método | Endpoint | Descripción |
 |--------|----------|-------------|
 | GET | `/api/v1/events` | Lista de eventos |
+| POST | `/api/v1/events` | Ingesta de evento (ruta única de procesamiento) |
 | GET | `/api/v1/alerts` | Lista de alertas |
-| GET | `/api/v1/agents` | Agentes conectados |
+| GET | `/api/v1/agents` | Registry de agentes (PostgreSQL) + conectados (gRPC) |
 | POST | `/api/v1/alerts/:id/action` | Ejecutar acción |
 | GET | `/api/v1/quarantine` | Lista de cuarentena |
 | GET | `/api/v1/allowlist` | Lista de permitidos |
@@ -315,6 +330,7 @@ heurística:
 
 - **Servidor**: 2 CPU, 4GB RAM, 50GB SSD
 - **ClickHouse**: 1GB RAM mínimo
+- **PostgreSQL**: 1GB RAM mínimo (metadata store)
 - **Agente**: Windows 7+, 50MB RAM
 
 ### Arquitectura de Despliegue

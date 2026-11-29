@@ -27,6 +27,7 @@ type simulatedProcess struct {
 	Path        string `json:"path"`
 	CommandLine string `json:"command_line"`
 	ParentName  string `json:"parent_name"`
+	ParentPath  string `json:"parent_path"`
 	ParentPID   int32  `json:"parent_pid"`
 	User        string `json:"user"`
 	Hash        string `json:"hash"`
@@ -81,6 +82,7 @@ func (e *simulatedEvent) toProto() (*pb.Event, error) {
 			Path:        e.Process.Path,
 			CommandLine: e.Process.CommandLine,
 			ParentName:  e.Process.ParentName,
+			ParentPath:  e.Process.ParentPath,
 			ParentPid:   e.Process.ParentPID,
 			User:        e.Process.User,
 			Hash:        e.Process.Hash,

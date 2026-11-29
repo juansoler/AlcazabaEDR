@@ -33,6 +33,10 @@ services:
       CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:3002,http://localhost:3000}
       MTLS_CERT_DIR: "/certs"
       SIGMA_RULES_PATH: "/rules/sigma"
+      # Required metadata store (agent registry, threat intel cache, rule
+      # bundles). Without it the server runs in development mode.
+      POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://${POSTGRES_USER:-sentinel}:${POSTGRES_PASSWORD:-sentinel}@postgres:5432/${POSTGRES_DB:-sentinel}}
+      POSTGRES_MAX_CONNS: ${POSTGRES_MAX_CONNS:-10}
     ports:
       - "50051:50051"
       - "8080:8080"
@@ -42,6 +46,25 @@ services:
     depends_on:
       clickhouse:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  postgres:
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sentinel}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sentinel}
+      POSTGRES_DB: ${POSTGRES_DB:-sentinel}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sentinel} -d ${POSTGRES_DB:-sentinel}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
     restart: unless-stopped
 
   ui:
@@ -61,3 +84,4 @@ services:
 
 volumes:
   clickhouse_data:
+  postgres_data:

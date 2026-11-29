@@ -29,10 +29,24 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			httpStatus = http.StatusServiceUnavailable
 		}
 
+		// PostgreSQL is "disabled" in the explicit development mode without
+		// POSTGRES_DSN; a configured database that does not answer is an
+		// error, not a mode.
+		postgresStatus := "disabled"
+		if server.pg != nil {
+			if err := server.pg.Health(ctx); err != nil {
+				postgresStatus = "unavailable"
+				httpStatus = http.StatusServiceUnavailable
+			} else {
+				postgresStatus = "connected"
+			}
+		}
+
 		c.JSON(httpStatus, gin.H{
 			"status":      "ok",
 			"grpc":        "running",
 			"clickhouse":  clickhouseStatus,
+			"postgres":    postgresStatus,
 			"detection":   server.detectionEngine.IsEnabled(),
 			"sigma_rules": server.detectionEngine.SigmaRuleCount(),
 			"tls":         tlsEnabled,
@@ -75,6 +89,29 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				}
 			}
 
+			alertServiceStats := gin.H{}
+			if server.alertService != nil {
+				stats := server.alertService.Stats()
+				alertServiceStats = gin.H{
+					"published":             stats.Published,
+					"suppressed_duplicates": stats.Suppressed,
+					"persist_failed":        stats.PersistFailed,
+				}
+			}
+			ingestStats := gin.H{}
+			if server.ingest != nil {
+				stats := server.ingest.Stats()
+				ingestStats = gin.H{
+					"processed":        stats.Processed,
+					"invalid_events":   stats.Invalid,
+					"engine_errors":    stats.EngineErrors,
+					"store_failed":     stats.StoreFailed,
+					"invalid_sha256":   stats.InvalidSHA256,
+					"invalid_ip":       stats.InvalidIP,
+					"alerts_published": stats.AlertsPublished,
+				}
+			}
+
 			c.JSON(http.StatusOK, gin.H{
 				"agents_connected":  agentCount,
 				"events_processed":  eventCount,
@@ -87,6 +124,8 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				"pipeline":          pipelineStats,
 				"event_writer":      writerStats,
 				"threat_intel":      threatIntelStats,
+				"alerts":            alertServiceStats,
+				"ingest":            ingestStats,
 				"tls_enabled":       tlsEnabled,
 			})
 		})
@@ -125,7 +164,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				return
 			}
 
-			server.processEvent(event)
+			server.processEvent(c.Request.Context(), event)
 			c.JSON(http.StatusAccepted, gin.H{
 				"message":  "event accepted and evaluated",
 				"event_id": event.EventId,

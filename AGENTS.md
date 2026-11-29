@@ -222,10 +222,11 @@ sentinel/
 │   │   └── platform/      # Platform helpers
 │   ├── server/
 │   │   ├── actions/       # Action execution + safety (dry-run, approval, audit)
-│   │   ├── detection/     # Sigma engine
+│   │   ├── detection/     # Sigma engine + alert service
+│   │   ├── ingest/        # Normalize -> pipeline -> detect -> persist
 │   │   ├── pipeline/      # Dedup, baseline, scoring, correlation
 │   │   ├── response/      # Response orchestration (quarantine, allowlist)
-│   │   └── storage/       # ClickHouse client + event writer
+│   │   └── storage/       # ClickHouse client + event writer, PostgreSQL client + migrations
 │   └── common/            # Shared types, proto
 ├── ui/                    # Next.js application
 │   └── src/
@@ -248,6 +249,17 @@ sentinel/
 - Partitioned by month
 - Ordered by event_type, host_id, timestamp
 
+### PostgreSQL (Metadata)
+- Required when `POSTGRES_DSN` is set; server refuses to start without it
+- Migrations are embedded (`//go:embed migrations/*.sql`) and applied once at
+  startup with a checksum + advisory-lock guard
+- Tables: `agents` (agent registry), `schema_migrations`
+- Events and alerts live in ClickHouse; PostgreSQL holds metadata only
+
+### Development mode
+- No `POSTGRES_DSN`: the server runs with PostgreSQL disabled (explicit dev mode)
+  and logs a warning at startup; the agent registry does not persist across restarts
+
 ## API Conventions
 
 ### Authentication
@@ -263,6 +275,8 @@ sentinel/
 - `GET /api/v1/quarantine` - List quarantined files
 - `GET /api/v1/allowlist` - List allowlist entries
 - `DELETE /api/v1/data/clear` - Clear all data (requires `?confirm=CLEAR_ALL_DATA`)
+- `POST /api/v1/events` - Ingest an event through the single ingestion path
+- `GET /api/v1/agents` - Agent registry (PostgreSQL) + connected agents (gRPC)
 
 ### Agent Deployment (one-liner installs)
 - `GET /api/v1/deploy/agent.ps1` - Templated PowerShell installer (Windows)
@@ -292,8 +306,14 @@ sentinel/
 
 ### Event Pipeline
 ```
-Raw Event → Normalize → Queue → Send (gRPC) → Validate → Store → Detect → Alert
+Raw Event (proto) → Normalize → Pipeline (dedup/scoring/baseline/correlation) → Detect (Sigma + heuristic) → Persist (ClickHouse) → Broadcast (WS/gRPC)
 ```
+
+### Ingestion
+- Single path: `pkg/server/ingest` normalizes the `*pb.Event`, runs the pipeline,
+  evaluates the detection engine and persists/broadcasts the alerts.
+- Consumed by the gRPC bidirectional `Stream`, the one-way `SendEvents` and the
+  HTTP `POST /api/v1/events` alike; all three produce the same result.
 
 ### Detection Pipeline
 ```

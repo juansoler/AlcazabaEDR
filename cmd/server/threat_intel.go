@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strings"
@@ -58,7 +59,7 @@ func (s *Server) handleThreatIntelFinding(lookup enrichment.Lookup, reputation *
 	if !s.firstFinding(lookup.HostID, lookup.IP, time.Now()) {
 		return
 	}
-	s.publishAlert(threatIntelAlert(lookup, reputation, s.eventPipeline.SeverityFor(reputation.Score)))
+	s.publishAlert(context.Background(), threatIntelAlert(lookup, reputation, s.eventPipeline.SeverityFor(reputation.Score)))
 }
 
 // firstFinding reports whether no finding for the host and address was

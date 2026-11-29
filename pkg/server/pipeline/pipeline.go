@@ -3,49 +3,37 @@ package pipeline
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"sync/atomic"
 	"time"
-
-	pb "sentinel/pkg/common"
 )
 
+// EventType is the canonical name of the kind of an event. It is always one
+// of the constants below, never the name of the wire enum.
 type EventType string
 
 const (
-	EventTypeProcess EventType = "process"
-	EventTypeNetwork EventType = "network"
+	EventTypeProcess  EventType = "process"
+	EventTypeNetwork  EventType = "network"
+	EventTypeResource EventType = "resource"
+	EventTypeHash     EventType = "hash"
 )
 
-// RawEvent carries the fields of one agent event in the server's own types.
-type RawEvent struct {
-	Type        EventType
-	Timestamp   time.Time
-	HostID      string
-	ProcessID   int
-	ProcessName string
-	ProcessPath string
-	CommandLine string
-	User        string
-	ParentName  string
-	ParentPID   int
-	Hash        string
-	SessionID   int
-	SrcIP       string
-	DstIP       string
-	SrcPort     int
-	DstPort     int
-	Protocol    string
-	State       string
-}
-
-// NormalizedEvent is an event after normalization and scoring.
+// NormalizedEvent is an event after normalization. It is produced by the
+// ingest normalizer from the wire event and carries only values that were
+// really reported by the agent: nothing here is guessed or enriched with
+// data from outside the event.
 type NormalizedEvent struct {
-	ID            string
-	Type          EventType
-	Timestamp     time.Time
-	HostID        string
-	Process       *ProcessInfo
-	Network       *NetworkInfo
+	// ID is the event ID assigned by the agent.
+	ID        string
+	Type      EventType
+	Timestamp time.Time
+	HostID    string
+	Process   *ProcessInfo
+	Network   *NetworkInfo
+	Hash      *HashInfo
+	// EnrichedData holds facts derived from the event itself (baseline
+	// deviation, deduplication count, validation warnings).
 	EnrichedData  map[string]interface{}
 	Score         int
 	Factors       []ScoreFactor // one entry per fact that added or removed points
@@ -60,17 +48,40 @@ type ProcessInfo struct {
 	CommandLine string
 	User        string
 	ParentName  string
-	Hash        string
-	SessionID   int
+	// ParentPath is the full path of the parent image, or empty when the
+	// agent could not resolve it. ParentName may hold a path or a bare name
+	// depending on what the agent could read; ParentPath is only ever a path.
+	ParentPath string
+	// Hash is the canonical (lower-case) SHA-256 of the image, or empty when
+	// the agent reported no hash or a value that is not a valid SHA-256.
+	Hash      string
+	SessionID int
 }
 
 type NetworkInfo struct {
 	Protocol    string
 	SrcIP       string
-	SrcPort     int
 	DstIP       string
+	SrcPort     int
 	DstPort     int
 	State       string
+	ProcessName string
+	PID         int
+	// SrcAddr and DstAddr are the parsed forms of SrcIP and DstIP in the
+	// canonical (unmapped) representation. They are invalid (IsValid reports
+	// false) when the agent sent something that is not an IP address, so
+	// that an unparsable value can never produce a match.
+	SrcAddr netip.Addr
+	DstAddr netip.Addr
+}
+
+// HashInfo is a file identity reported by an agent as a hash event.
+type HashInfo struct {
+	FilePath    string
+	SHA256      string // canonical lower-case hex, empty when invalid
+	SHA1        string
+	MD5         string
+	FileSize    int64
 	ProcessName string
 	PID         int
 }
@@ -100,9 +111,9 @@ type Stats struct {
 	ScoredAlert int64 `json:"scored_above_threshold"`
 }
 
-// Pipeline normalizes agent events, removes duplicates, tracks behavior
-// baselines and computes a heuristic score from the facts in the event. It
-// performs no network I/O: every value it produces is derived from the event.
+// Pipeline removes duplicate events, tracks behavior baselines and computes
+// a heuristic score from the facts in the event. It performs no network I/O:
+// every value it produces is derived from the event.
 type Pipeline struct {
 	config     *Config
 	dedup      *DeduplicatorImpl
@@ -128,112 +139,41 @@ func NewPipeline(config *Config) *Pipeline {
 	}
 }
 
-// EventFromProto converts a wire event into a RawEvent without losing the
-// fields the pipeline scores on.
-func EventFromProto(event *pb.Event) *RawEvent {
-	raw := &RawEvent{
-		Timestamp: time.Unix(event.Timestamp, 0),
-		HostID:    event.HostId,
+// ProcessEvent runs an already normalized event through the pipeline:
+// deduplication, baseline tracking, scoring and correlation. It reports
+// whether the event repeats one seen inside the deduplication window.
+// Building the normalized event from the wire event is the job of the
+// ingest normalizer, so that every entry path shares one definition.
+func (p *Pipeline) ProcessEvent(ctx context.Context, event *NormalizedEvent) (bool, error) {
+	if event == nil {
+		return false, fmt.Errorf("nil event")
 	}
-	if raw.Timestamp.IsZero() {
-		raw.Timestamp = time.Now()
+	if event.EnrichedData == nil {
+		event.EnrichedData = map[string]interface{}{}
 	}
-
-	switch data := event.EventData.(type) {
-	case *pb.Event_Process:
-		p := data.Process
-		raw.Type = EventTypeProcess
-		raw.ProcessID, raw.ProcessName, raw.ProcessPath = int(p.Pid), p.Name, p.Path
-		raw.CommandLine, raw.User, raw.ParentName = p.CommandLine, p.User, p.ParentName
-		raw.ParentPID, raw.Hash, raw.SessionID = int(p.ParentPid), p.Hash, int(p.SessionId)
-	case *pb.Event_Network:
-		n := data.Network
-		raw.Type = EventTypeNetwork
-		raw.SrcIP, raw.DstIP = n.LocalAddress, n.RemoteAddress
-		raw.SrcPort, raw.DstPort = int(n.LocalPort), int(n.RemotePort)
-		raw.Protocol, raw.State = n.Protocol, n.State
-		raw.ProcessID, raw.ProcessName = int(n.Pid), n.ProcessName
-	default:
-		// Resource and hash events have no scoring model yet; they keep
-		// their wire name so they remain distinguishable downstream.
-		raw.Type = EventType(event.EventType.String())
-	}
-	return raw
-}
-
-// ProcessEvent runs one event through the pipeline. The second return value
-// reports whether the event is a duplicate of one seen within the window.
-func (p *Pipeline) ProcessEvent(ctx context.Context, raw *RawEvent) (*NormalizedEvent, bool, error) {
 	p.processed.Add(1)
 
-	normalized, err := p.normalize(raw)
-	if err != nil {
-		return nil, false, err
-	}
-
-	if _, duplicate := p.dedup.Deduplicate(normalized); duplicate {
+	if _, duplicate := p.dedup.Deduplicate(event); duplicate {
 		p.duplicates.Add(1)
-		return normalized, true, nil
+		return true, nil
 	}
 
-	if isBaseline, deviation, err := p.baseline.CheckBaseline(ctx, normalized); err == nil && !isBaseline {
-		normalized.EnrichedData["baseline_deviation"] = deviation
+	if isBaseline, deviation, err := p.baseline.CheckBaseline(ctx, event); err == nil && !isBaseline {
+		event.EnrichedData["baseline_deviation"] = deviation
 	}
 
-	normalized.Score, normalized.Factors = p.scorer.CalculateScore(normalized)
-	if p.ShouldAlert(normalized) {
+	event.Score, event.Factors = p.scorer.CalculateScore(event)
+	if p.ShouldAlert(event) {
 		p.scoredAlert.Add(1)
 	}
 
-	correlationID, err := p.correlator.Correlate(ctx, normalized)
+	correlationID, err := p.correlator.Correlate(ctx, event)
 	if err != nil {
-		return normalized, false, fmt.Errorf("correlation failed: %w", err)
+		return false, fmt.Errorf("correlation failed: %w", err)
 	}
-	normalized.CorrelationID = correlationID
+	event.CorrelationID = correlationID
 
-	return normalized, false, nil
-}
-
-// normalize copies every field of the raw event into the normalized shape.
-func (p *Pipeline) normalize(raw *RawEvent) (*NormalizedEvent, error) {
-	if raw == nil {
-		return nil, fmt.Errorf("nil event")
-	}
-	event := &NormalizedEvent{
-		ID:           fmt.Sprintf("%d-%d", raw.Timestamp.UnixNano(), raw.ProcessID),
-		Type:         raw.Type,
-		Timestamp:    raw.Timestamp,
-		HostID:       raw.HostID,
-		EnrichedData: map[string]interface{}{},
-	}
-
-	switch raw.Type {
-	case EventTypeProcess:
-		event.Process = &ProcessInfo{
-			PID:         raw.ProcessID,
-			PPID:        raw.ParentPID,
-			Name:        raw.ProcessName,
-			Path:        raw.ProcessPath,
-			CommandLine: raw.CommandLine,
-			User:        raw.User,
-			ParentName:  raw.ParentName,
-			Hash:        raw.Hash,
-			SessionID:   raw.SessionID,
-		}
-	case EventTypeNetwork:
-		event.Network = &NetworkInfo{
-			Protocol:    raw.Protocol,
-			SrcIP:       raw.SrcIP,
-			SrcPort:     raw.SrcPort,
-			DstIP:       raw.DstIP,
-			DstPort:     raw.DstPort,
-			State:       raw.State,
-			ProcessName: raw.ProcessName,
-			PID:         raw.ProcessID,
-		}
-	}
-
-	return event, nil
+	return false, nil
 }
 
 // ShouldAlert reports whether the heuristic score alone justifies an alert.

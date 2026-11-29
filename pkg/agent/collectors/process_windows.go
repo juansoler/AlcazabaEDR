@@ -104,7 +104,7 @@ func (c *ProcessCollector) describePlatform(p ProcessEntry, byPID map[uint32]Pro
 	// Hashing every image of the startup snapshot would read gigabytes for
 	// little value, so only processes created afterwards are hashed.
 	if !baseline {
-		data.Hash = hashFile(p.ExePath, c.maxHashBytes)
+		data.Hash = c.hasher.SHA256(p.ExePath)
 	}
 	return data
 }

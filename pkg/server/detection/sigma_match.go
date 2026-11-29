@@ -26,7 +26,7 @@ var sigmaFieldAliases = map[string][]string{
 	"processexecutable":  {"path"},
 	"commandline":        {"command_line"},
 	"processcommandline": {"command_line"},
-	"parentimage":        {"parent_name"},
+	"parentimage":        {"parent_path", "parent_name"},
 	"parentprocesspath":  {"parent_name"},
 	"parentcommandline":  {"parent_command_line"},
 	"parentprocessid":    {"parent_pid"},
@@ -84,7 +84,7 @@ func normalizeSigmaField(field string) string {
 // matchSelector applies Sigma's selector semantics: a map is an AND of its
 // fields, a list is an OR of its items.
 func (m *sigmaMatcher) matchSelector(selector interface{}) (bool, error) {
-	switch s := selector.(type) {
+	switch s := widen(selector).(type) {
 	case []interface{}:
 		for _, item := range s {
 			ok, err := m.matchSelector(item)
@@ -263,8 +263,22 @@ type sigmaMatchOptions struct {
 	fieldRef      bool
 }
 
+// widen turns the typed slices of the built-in rules into the generic shape
+// the YAML loader produces, so that a rule shipped in the server binary and
+// a rule read from a file are evaluated exactly the same way.
+func widen(value interface{}) interface{} {
+	if list, ok := value.([]string); ok {
+		items := make([]interface{}, len(list))
+		for i, item := range list {
+			items[i] = item
+		}
+		return items
+	}
+	return value
+}
+
 func sigmaPatterns(condition interface{}) []string {
-	switch c := condition.(type) {
+	switch c := widen(condition).(type) {
 	case []interface{}:
 		patterns := make([]string, 0, len(c))
 		for _, item := range c {

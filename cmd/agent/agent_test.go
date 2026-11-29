@@ -217,7 +217,8 @@ func TestBuildEvent(t *testing.T) {
 	proc, ok := buildEvent("host-1", &collectors.ProcessData{
 		ID: 42, PPID: 7, Name: "cmd.exe", Path: `C:\Windows\System32\cmd.exe`,
 		CommandLine: `cmd.exe /c whoami`, Username: `CONTOSO\bob`, ParentName: `C:\Windows\explorer.exe`,
-		ParentID: 7, SessionID: 3, Hash: "abc",
+		ParentPath: `C:\Windows\explorer.exe`,
+		ParentID:   7, SessionID: 3, Hash: "abc",
 	})
 	if !ok {
 		t.Fatal("process event not built")
@@ -226,6 +227,7 @@ func TestBuildEvent(t *testing.T) {
 	if proc.HostId != "host-1" || proc.EventType != pb.EventType_EVENT_TYPE_PROCESS ||
 		p.Pid != 42 || p.ParentPid != 7 || p.Name != "cmd.exe" || p.Path != `C:\Windows\System32\cmd.exe` ||
 		p.CommandLine != `cmd.exe /c whoami` || p.User != `CONTOSO\bob` || p.ParentName != `C:\Windows\explorer.exe` ||
+		p.ParentPath != `C:\Windows\explorer.exe` ||
 		p.Hash != "abc" || p.SessionId != 3 || proc.Timestamp == 0 {
 		t.Fatalf("process event = %+v", proc)
 	}

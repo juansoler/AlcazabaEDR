@@ -6,8 +6,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	pb "sentinel/pkg/common"
 )
 
 func procEvent(name, path, parent string) *NormalizedEvent {
@@ -133,72 +131,48 @@ func TestIsLookalikeSystemBinary(t *testing.T) {
 	}
 }
 
-// Regression test for the defect that made the server blind: normalization
-// dropped every field of the event, so the score was always 0.
-func TestProcessEvent_KeepsTheFieldsOfTheEvent(t *testing.T) {
+// Regression test for the defect that made the server blind: an event whose
+// fields were dropped before reaching the pipeline always scored 0. The wire
+// to normalized conversion is covered by the ingest normalizer tests; this
+// checks that the pipeline scores exactly the fields it is given.
+func TestProcessEvent_ScoresTheFieldsOfTheEvent(t *testing.T) {
 	p := NewPipeline(nil)
 	ctx := context.Background()
 
-	raw := EventFromProto(&pb.Event{
-		EventId: "e1", HostId: "host-A", EventType: pb.EventType_EVENT_TYPE_PROCESS, Timestamp: time.Now().Unix(),
-		EventData: &pb.Event_Process{Process: &pb.ProcessEvent{
-			Pid: 4242, Name: "mimikatz.exe", Path: `C:\Users\bob\AppData\Local\Temp\mimikatz.exe`,
-			CommandLine: `mimikatz.exe "sekurlsa::logonpasswords" "exit"`, ParentName: "cmd.exe", ParentPid: 77,
-			User: `CONTOSO\bob`, Hash: "abc", SessionId: 3,
-		}},
-	})
-	normalized, dup, err := p.ProcessEvent(ctx, raw)
+	normalized := &NormalizedEvent{Type: EventTypeProcess, HostID: "host-A", Timestamp: time.Now(),
+		EnrichedData: map[string]interface{}{},
+		Process: &ProcessInfo{
+			PID: 4242, Name: "mimikatz.exe", Path: `C:\Users\bob\AppData\Local\Temp\mimikatz.exe`,
+			CommandLine: `mimikatz.exe "sekurlsa::logonpasswords" "exit"`, ParentName: "cmd.exe", PPID: 77,
+			User: `CONTOSO\bob`, Hash: "abc", SessionID: 3,
+		}}
+	dup, err := p.ProcessEvent(ctx, normalized)
 	if err != nil || dup {
 		t.Fatalf("ProcessEvent: dup=%v err=%v", dup, err)
-	}
-	if normalized.Process == nil {
-		t.Fatal("the process was dropped by normalization")
-	}
-	if normalized.Type != EventTypeProcess || normalized.HostID != "host-A" ||
-		normalized.Process.Name != "mimikatz.exe" || normalized.Process.PID != 4242 ||
-		normalized.Process.CommandLine != `mimikatz.exe "sekurlsa::logonpasswords" "exit"` ||
-		normalized.Process.User != `CONTOSO\bob` || normalized.Process.ParentName != "cmd.exe" ||
-		normalized.Process.PPID != 77 || normalized.Process.Hash != "abc" || normalized.Process.SessionID != 3 {
-		t.Fatalf("normalized process = %+v", normalized.Process)
 	}
 	// credential theft tool (+40) + execution from temp (+25)
 	if normalized.Score != 65 || !p.ShouldAlert(normalized) {
 		t.Fatalf("score = %d (factors %+v), want 65 and an alert", normalized.Score, normalized.Factors)
 	}
 
-	raw = EventFromProto(&pb.Event{
-		EventId: "e2", HostId: "host-A", EventType: pb.EventType_EVENT_TYPE_NETWORK, Timestamp: time.Now().Unix(),
-		EventData: &pb.Event_Network{Network: &pb.NetworkEvent{
-			Protocol: "tcp", LocalAddress: "10.0.0.5", LocalPort: 49152, RemoteAddress: "203.0.113.7",
-			RemotePort: 4444, State: "ESTABLISHED", Pid: 4242, ProcessName: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
-		}},
-	})
-	normalized, dup, err = p.ProcessEvent(ctx, raw)
+	network := &NormalizedEvent{Type: EventTypeNetwork, HostID: "host-A", Timestamp: time.Now(), EnrichedData: map[string]interface{}{},
+		Network: &NetworkInfo{
+			Protocol: "tcp", SrcIP: "10.0.0.5", SrcPort: 49152, DstIP: "203.0.113.7",
+			DstPort: 4444, State: "ESTABLISHED", PID: 4242, ProcessName: `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+		}}
+	dup, err = p.ProcessEvent(ctx, network)
 	if err != nil || dup {
 		t.Fatalf("ProcessEvent: dup=%v err=%v", dup, err)
 	}
-	if normalized.Network == nil || normalized.Network.DstIP != "203.0.113.7" || normalized.Network.DstPort != 4444 ||
-		normalized.Network.SrcIP != "10.0.0.5" || normalized.Network.SrcPort != 49152 || normalized.Network.PID != 4242 {
-		t.Fatalf("normalized network = %+v", normalized.Network)
-	}
 	// script interpreter (+25) + abused port (+15)
-	if normalized.Score != 40 || p.ShouldAlert(normalized) {
-		t.Fatalf("score = %d (factors %+v), want 40 and no alert", normalized.Score, normalized.Factors)
+	if network.Score != 40 || p.ShouldAlert(network) {
+		t.Fatalf("score = %d (factors %+v), want 40 and no alert", network.Score, network.Factors)
 	}
 }
 
-func TestEventFromProto_TypeNames(t *testing.T) {
-	raw := EventFromProto(&pb.Event{EventType: pb.EventType_EVENT_TYPE_PROCESS, EventData: &pb.Event_Process{Process: &pb.ProcessEvent{}}})
-	if raw.Type != EventTypeProcess {
-		t.Fatalf("Type = %q, want %q", raw.Type, EventTypeProcess)
-	}
-	raw = EventFromProto(&pb.Event{EventType: pb.EventType_EVENT_TYPE_NETWORK, EventData: &pb.Event_Network{Network: &pb.NetworkEvent{}}})
-	if raw.Type != EventTypeNetwork {
-		t.Fatalf("Type = %q, want %q", raw.Type, EventTypeNetwork)
-	}
-	raw = EventFromProto(&pb.Event{EventType: pb.EventType_EVENT_TYPE_RESOURCE, EventData: &pb.Event_Resource{Resource: &pb.ResourceEvent{}}})
-	if raw.Type != "EVENT_TYPE_RESOURCE" || raw.HostID == "" && raw.Timestamp.IsZero() {
-		t.Fatalf("unsupported kinds must stay distinguishable: %+v", raw)
+func TestProcessEvent_RejectsNilEvent(t *testing.T) {
+	if _, err := NewPipeline(nil).ProcessEvent(context.Background(), nil); err == nil {
+		t.Fatal("a nil event must be an error, not a silent success")
 	}
 }
 
@@ -221,12 +195,15 @@ func TestPipeline_ThresholdsAndSeverity(t *testing.T) {
 func TestPipeline_CountsDuplicates(t *testing.T) {
 	p := NewPipeline(nil)
 	ctx := context.Background()
-	raw := &RawEvent{Type: EventTypeProcess, HostID: "h", ProcessID: 5, ProcessName: "cmd.exe"}
+	newEvent := func() *NormalizedEvent {
+		return &NormalizedEvent{Type: EventTypeProcess, HostID: "h", Timestamp: time.Now(),
+			EnrichedData: map[string]interface{}{}, Process: &ProcessInfo{PID: 5, Name: "cmd.exe"}}
+	}
 
-	if _, dup, _ := p.ProcessEvent(ctx, raw); dup {
+	if dup, _ := p.ProcessEvent(ctx, newEvent()); dup {
 		t.Fatal("first event reported as duplicate")
 	}
-	if _, dup, _ := p.ProcessEvent(ctx, raw); !dup {
+	if dup, _ := p.ProcessEvent(ctx, newEvent()); !dup {
 		t.Fatal("identical event within the window must be a duplicate")
 	}
 	stats := p.GetStats()
@@ -249,13 +226,13 @@ func TestPipeline_ConcurrentStreams(t *testing.T) {
 			defer wg.Done()
 			host := fmt.Sprintf("host-%d", stream)
 			for i := 0; i < 300; i++ {
-				var raw *RawEvent
-				if i%2 == 0 {
-					raw = &RawEvent{Type: EventTypeProcess, HostID: host, ProcessID: i, ProcessName: fmt.Sprintf("app%d.exe", i%7)}
-				} else {
-					raw = &RawEvent{Type: EventTypeNetwork, HostID: host, ProcessID: i, DstIP: "10.0.0.1", DstPort: 443, Protocol: "tcp"}
+				event := &NormalizedEvent{Type: EventTypeProcess, HostID: host, Timestamp: time.Now(),
+					EnrichedData: map[string]interface{}{}, Process: &ProcessInfo{PID: i, Name: fmt.Sprintf("app%d.exe", i%7)}}
+				if i%2 != 0 {
+					event = &NormalizedEvent{Type: EventTypeNetwork, HostID: host, Timestamp: time.Now(),
+						EnrichedData: map[string]interface{}{}, Network: &NetworkInfo{PID: i, DstIP: "10.0.0.1", DstPort: 443, Protocol: "tcp"}}
 				}
-				if _, _, err := p.ProcessEvent(ctx, raw); err != nil {
+				if _, err := p.ProcessEvent(ctx, event); err != nil {
 					t.Errorf("ProcessEvent: %v", err)
 					return
 				}

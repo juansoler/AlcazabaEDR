@@ -11,6 +11,13 @@ import (
 
 	"gopkg.in/yaml.v3"
 	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/pipeline"
+)
+
+// Rule sources: where a rule came from. Assigned by the loader.
+const (
+	RuleSourceBuiltin = "builtin"
+	RuleSourceLocal   = "local"
 )
 
 func getSigmaRulesPath() string {
@@ -86,6 +93,11 @@ type SigmaRule struct {
 	Detection      SigmaDetection  `yaml:"detection" json:"detection"`
 	Falsepositives sigmaStringList `yaml:"falsepositives" json:"falsepositives"`
 	Tags           []string        `yaml:"tags" json:"tags"`
+	// Source is where the rule came from: "builtin" (shipped in the server
+	// binary) or "local" (a file under the rules directory). It is assigned
+	// by the loader, never read from the YAML, so a rule file cannot claim
+	// to be a built-in rule.
+	Source string `yaml:"-" json:"source,omitempty"`
 
 	// condition and compileErr are filled in by LoadSigmaRules. Rules that
 	// cannot be evaluated are kept in the slice (so the stats can report
@@ -152,9 +164,21 @@ type Alert struct {
 	Score           float64                `json:"score,omitempty"`
 	DetectionMethod string                 `json:"detection_method,omitempty"`
 	DetectionType   string                 `json:"detection_type,omitempty"`
-	MitreTechniques []string               `json:"mitre_techniques,omitempty"`
-	Indicators      []string               `json:"indicators,omitempty"`
-	ScoreBreakdown  *ScoreBreakdown        `json:"score_breakdown,omitempty"`
+	// Engine, EngineVersion, Source and RulesVersion say which code and
+	// which rule set produced the alert. RulesVersion stays empty until
+	// rule bundles are versioned; an empty value is never filled with a
+	// guess.
+	Engine        string `json:"engine,omitempty"`
+	EngineVersion string `json:"engine_version,omitempty"`
+	Source        string `json:"source,omitempty"`
+	RulesVersion  string `json:"rules_version,omitempty"`
+	// IOCType and IOCValue hold the indicator that matched, when the alert
+	// comes from threat intelligence.
+	IOCType         string          `json:"ioc_type,omitempty"`
+	IOCValue        string          `json:"ioc_value,omitempty"`
+	MitreTechniques []string        `json:"mitre_techniques,omitempty"`
+	Indicators      []string        `json:"indicators,omitempty"`
+	ScoreBreakdown  *ScoreBreakdown `json:"score_breakdown,omitempty"`
 }
 
 type ScoreBreakdown struct {
@@ -182,6 +206,9 @@ func NewDetectionEngine() *DetectionEngine {
 // keeps the per-event path to matching only.
 func (d *DetectionEngine) LoadSigmaRules() error {
 	rules := builtinSigmaRules()
+	for i := range rules {
+		rules[i].Source = RuleSourceBuiltin
+	}
 
 	fileRules, err := d.loadSigmaRulesFromFiles()
 	if err != nil {
@@ -354,6 +381,9 @@ func (d *DetectionEngine) loadSigmaRuleFromFile(filePath string) (*SigmaRule, er
 	if err := yaml.Unmarshal(data, &rule); err != nil {
 		return nil, fmt.Errorf("parsing %s: %w", filePath, err)
 	}
+	// The source is decided here, by where the rule was read from: a rule
+	// file cannot present itself as a built-in rule.
+	rule.Source = RuleSourceLocal
 	if rule.ID == "" {
 		rule.ID = filepath.Base(filePath)
 	}
@@ -413,6 +443,9 @@ func (r *SigmaRule) buildAlert(event *pb.Event, eventData map[string]interface{}
 		Score:           severityScore(level),
 		DetectionMethod: "sigma",
 		DetectionType:   "signature",
+		Engine:          SigmaEngineName,
+		EngineVersion:   SigmaEngineVersion,
+		Source:          r.Source,
 	}
 }
 
@@ -482,7 +515,7 @@ func ruleTargetsEndpoint(rule *SigmaRule) bool {
 		if found {
 			return
 		}
-		switch s := selector.(type) {
+		switch s := widen(selector).(type) {
 		case map[string]interface{}:
 			for field, condition := range s {
 				if endpointFields[normalizeSigmaField(strings.Split(field, "|")[0])] {
@@ -508,7 +541,7 @@ func ruleTargetsEndpoint(rule *SigmaRule) bool {
 func validateSigmaSelectors(selectors map[string]interface{}) error {
 	var walk func(selector interface{}) error
 	walk = func(selector interface{}) error {
-		switch s := selector.(type) {
+		switch s := widen(selector).(type) {
 		case map[string]interface{}:
 			for field, condition := range s {
 				parts := strings.Split(field, "|")
@@ -561,28 +594,33 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["path"] = p.Path
 		data["command_line"] = p.CommandLine
 		data["parent_name"] = p.ParentName
+		if p.ParentPath != "" {
+			data["parent_path"] = p.ParentPath
+		}
 		data["parent_pid"] = p.ParentPid
 		data["user"] = p.User
-		data["hash"] = p.Hash
 		data["session_id"] = p.SessionId
-		if p.Hash != "" {
-			data["sha256"] = p.Hash
-			data["hashes"] = "SHA256=" + p.Hash
+		// Only a real SHA-256 digest is offered to the rules. A malformed
+		// value is not a hash and must not be matched as if it were one.
+		if hash := pipeline.CanonicalSHA256(p.Hash); hash != "" {
+			data["hash"] = hash
+			data["sha256"] = hash
+			data["hashes"] = "SHA256=" + hash
 		}
 
 	case *pb.Event_Network:
 		n := e.Network
 		data["protocol"] = n.Protocol
-		data["local_address"] = n.LocalAddress
+		data["local_address"] = addressOrRaw(n.LocalAddress)
 		data["local_port"] = n.LocalPort
-		data["remote_address"] = n.RemoteAddress
+		data["remote_address"] = addressOrRaw(n.RemoteAddress)
 		data["remote_port"] = n.RemotePort
 		data["state"] = n.State
 		data["pid"] = n.Pid
 		data["process_name"] = n.ProcessName
 		data["path"] = n.ProcessName
 		data["name"] = filepath.Base(n.ProcessName)
-		data["remote"] = fmt.Sprintf("%s:%d", n.RemoteAddress, n.RemotePort)
+		data["remote"] = fmt.Sprintf("%s:%d", data["remote_address"], n.RemotePort)
 
 	case *pb.Event_Resource:
 		r := e.Resource
@@ -596,18 +634,43 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 	case *pb.Event_Hash:
 		h := e.Hash
 		data["file_path"] = h.FilePath
-		data["md5"] = h.Md5
-		data["sha1"] = h.Sha1
-		data["sha256"] = h.Sha256
-		data["hashes"] = strings.Join([]string{
-			"MD5=" + h.Md5, "SHA1=" + h.Sha1, "SHA256=" + h.Sha256,
-		}, ",")
+		// Each digest is offered only when it really is one, and "hashes"
+		// lists exactly the valid ones, as Sigma expects ("ALGO=value").
+		if md5 := pipeline.CanonicalHex(h.Md5, 16); md5 != "" {
+			data["md5"] = md5
+		}
+		if sha1 := pipeline.CanonicalHex(h.Sha1, 20); sha1 != "" {
+			data["sha1"] = sha1
+		}
+		if sha256 := pipeline.CanonicalSHA256(h.Sha256); sha256 != "" {
+			data["sha256"] = sha256
+		}
+		var hashes []string
+		for _, entry := range []struct{ name, key string }{{"MD5", "md5"}, {"SHA1", "sha1"}, {"SHA256", "sha256"}} {
+			if value, ok := data[entry.key].(string); ok {
+				hashes = append(hashes, entry.name+"="+value)
+			}
+		}
+		if len(hashes) > 0 {
+			data["hashes"] = strings.Join(hashes, ",")
+		}
 		data["file_size"] = h.FileSize
 		data["process_name"] = h.ProcessName
 		data["pid"] = h.Pid
 	}
 
 	return data
+}
+
+// addressOrRaw returns the canonical form of an IP address, so that a rule
+// compares against one spelling of every address (an IPv4-mapped IPv6 value
+// is the IPv4 address). A value that is not an address is passed on as it
+// was reported: it can then only match a rule written for that exact text.
+func addressOrRaw(ip string) string {
+	if canonical := pipeline.CanonicalIP(ip); canonical != "" {
+		return canonical
+	}
+	return ip
 }
 
 func (d *DetectionEngine) GetRuleStats() map[string]int {

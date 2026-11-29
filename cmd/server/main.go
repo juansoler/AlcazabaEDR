@@ -24,13 +24,13 @@ import (
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enrichment"
+	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/pipeline"
 	"sentinel/pkg/server/storage"
+	"sentinel/pkg/server/storage/postgres"
 )
 
-func loadServerTLSConfig() (*tls.Config, error) {
-	certsDir := getEnv("MTLS_CERT_DIR", "certs")
-
+func loadServerTLSConfig(certsDir string) (*tls.Config, error) {
 	// Load server certificate
 	serverCert, err := tls.LoadX509KeyPair(
 		filepath.Join(certsDir, "server.crt"),
@@ -71,22 +71,46 @@ func getEnv(key, defaultValue string) string {
 var version = "dev"
 
 func main() {
+	cfg, err := loadConfig()
+	if err != nil {
+		log.Fatalf("Invalid configuration: %v", err)
+	}
 	log.Printf("Starting Sentinel Server %s with Detection Engine and mTLS...", version)
 
-	// Read configuration from environment variables with defaults
-	clickhouseDSN := getEnv("CLICKHOUSE_DSN", "tcp://clickhouse:9000?username=sentinel&password=sentinel&database=sentinel")
-	grpcPort := getEnv("GRPC_PORT", "50051")
-	httpPort := getEnv("HTTP_PORT", "8080")
-	grpcInsecure := getEnv("GRPC_INSECURE", "false") == "true"
-
 	// Initialize ClickHouse client
-	chClient, err := storage.NewClickHouseClient(clickhouseDSN)
+	chClient, err := storage.NewClickHouseClient(cfg.ClickHouseDSN)
 	if err != nil {
 		log.Fatalf("Failed to connect to ClickHouse: %v", err)
 	}
 	defer chClient.Close()
 
 	log.Println("Connected to ClickHouse successfully")
+
+	// Initialize PostgreSQL, the metadata store. When POSTGRES_DSN is set
+	// the database is required: the server refuses to start if it cannot
+	// reach or migrate it. When it is empty the server runs in the explicit
+	// development mode without metadata persistence, and says so.
+	startupCtx, startupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer startupCancel()
+
+	var pgClient *postgres.Client
+	if cfg.PostgresDSN != "" {
+		pgClient, err = postgres.NewClient(startupCtx, cfg.PostgresDSN, postgres.Config{
+			MaxConns:       cfg.PostgresMaxConns,
+			ConnectTimeout: 10 * time.Second,
+		})
+		if err != nil {
+			log.Fatalf("Failed to connect to PostgreSQL: %v", err)
+		}
+		defer pgClient.Close()
+		if err := pgClient.Migrate(startupCtx); err != nil {
+			log.Fatalf("Failed to migrate PostgreSQL: %v", err)
+		}
+		log.Println("Connected to PostgreSQL; migrations applied")
+	} else {
+		log.Println("WARNING: POSTGRES_DSN is not set - PostgreSQL is disabled (development mode): " +
+			"the agent registry will not persist across restarts")
+	}
 
 	// Initialize detection engine
 	detectionEngine := detection.NewMasterEngine()
@@ -117,10 +141,10 @@ func main() {
 	// Load mTLS certificates. Secure by default: if certificates are
 	// missing, the server refuses to start unless GRPC_INSECURE=true is
 	// set explicitly for local development.
-	tlsConfig, err := loadServerTLSConfig()
+	tlsConfig, err := loadServerTLSConfig(cfg.MTLSCertDir)
 	tlsEnabled := err == nil
 	if err != nil {
-		if !grpcInsecure {
+		if !cfg.GRPCInsecure {
 			log.Fatalf("Failed to load TLS certificates: %v. "+
 				"Run 'go run scripts/generate_certs.go' or set GRPC_INSECURE=true for local development only.", err)
 		}
@@ -132,7 +156,7 @@ func main() {
 
 	// Create gRPC listener
 	var lis net.Listener
-	grpcAddr := "0.0.0.0:" + grpcPort
+	grpcAddr := "0.0.0.0:" + cfg.GRPCPort
 	if tlsEnabled {
 		lis, err = tls.Listen("tcp", grpcAddr, tlsConfig)
 	} else {
@@ -167,7 +191,29 @@ func main() {
 		agents:          make(map[string]*AgentInfo),
 		eventPipeline:   eventPipeline,
 		threatIntel:     threatIntelWorker,
+		pg:              pgClient,
 	}
+
+	// Alerts are persisted before they are broadcast; every event goes
+	// through the single ingest path.
+	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsHub, detection.DefaultAlertServiceOptions())
+	ingestService, err := ingest.New(eventPipeline, detectionEngine, alertService, eventWriter, ingest.Options{
+		EventTimeout: cfg.EventTimeout,
+		AgentOS:      server.agentOS,
+		SeverityFor:  eventPipeline.SeverityFor,
+	})
+	if err != nil {
+		log.Fatalf("Failed to build the ingest service: %v", err)
+	}
+	server.alertService = alertService
+	server.ingest = ingestService
+
+	// Known agents are restored from the registry as offline; their next
+	// heartbeat marks them online.
+	if pgClient != nil {
+		loadAgentRegistry(startupCtx, pgClient, server)
+	}
+
 	pb.RegisterAgentServiceServer(grpcServer, server)
 
 	reflection.Register(grpcServer)
@@ -193,10 +239,8 @@ func main() {
 	router := gin.Default()
 
 	// Configure CORS using official middleware
-	corsOrigins := getEnv("CORS_ORIGINS", "http://localhost:3002,http://localhost:3000")
-	allowedOrigins := strings.Split(corsOrigins, ",")
 	corsConfig := cors.Config{
-		AllowOrigins:     allowedOrigins,
+		AllowOrigins:     cfg.CORSOrigins,
 		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-API-Key"},
 		ExposeHeaders:    []string{"Content-Length"},
@@ -211,22 +255,20 @@ func main() {
 	responseServer := NewResponseServer(chClient, "data", streamManager, actionManager)
 
 	// Agent deployment endpoints (install scripts, binaries, certs)
-	deployDir := getEnv("DEPLOY_DIR", "deploy")
-	certsDir := getEnv("MTLS_CERT_DIR", "certs")
-	deployServer := NewDeployServer(deployDir, certsDir, grpcPort, tlsEnabled)
+	deployServer := NewDeployServer(cfg.DeployDir, cfg.MTLSCertDir, cfg.GRPCPort, tlsEnabled)
 
-	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, apiKey, allowedOrigins, tlsEnabled)
+	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, apiKey, cfg.CORSOrigins, tlsEnabled)
 
 	go func() {
-		log.Println("HTTP server starting on port " + httpPort)
-		if err := router.Run(":" + httpPort); err != nil && err != http.ErrServerClosed {
+		log.Println("HTTP server starting on port " + cfg.HTTPPort)
+		if err := router.Run(":" + cfg.HTTPPort); err != nil && err != http.ErrServerClosed {
 			log.Printf("HTTP server error: %v", err)
 		}
 	}()
 
 	log.Println("Sentinel Server started successfully")
-	log.Println("HTTP API: http://localhost:" + httpPort)
-	log.Println("gRPC API: localhost:" + grpcPort)
+	log.Println("HTTP API: http://localhost:" + cfg.HTTPPort)
+	log.Println("gRPC API: localhost:" + cfg.GRPCPort)
 
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM)
@@ -240,4 +282,38 @@ func main() {
 	// Stop the async threat intel worker.
 	cancelThreatIntel()
 	log.Println("Server stopped")
+}
+
+// loadAgentRegistry restores the agents known to the metadata store as
+// offline: they appear in the API until their next heartbeat marks them
+// online. A failure is logged; the server runs with an empty registry.
+func loadAgentRegistry(ctx context.Context, pg *postgres.Client, server *Server) {
+	agents, err := pg.ListAgents(ctx)
+	if err != nil {
+		log.Printf("WARNING: cannot load the agent registry: %v", err)
+		return
+	}
+
+	server.agentsMu.Lock()
+	defer server.agentsMu.Unlock()
+	for _, agent := range agents {
+		info := &AgentInfo{
+			HostID:       agent.HostID,
+			Hostname:     agent.Hostname,
+			OS:           agent.OS,
+			Arch:         agent.Arch,
+			Version:      agent.Version,
+			IP:           agent.IP,
+			Status:       "offline",
+			RegisteredAt: agent.FirstSeenAt.Unix(),
+			Metadata:     agent.Metadata,
+		}
+		if agent.LastHeartbeatAt != nil {
+			info.LastHeartbeat = agent.LastHeartbeatAt.Unix()
+		}
+		server.agents[agent.HostID] = info
+	}
+	if len(agents) > 0 {
+		log.Printf("Loaded %d known agents from the registry (offline until their next heartbeat)", len(agents))
+	}
 }
