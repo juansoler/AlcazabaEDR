@@ -31,6 +31,12 @@ type Config struct {
 	// to start if it cannot migrate it.
 	PostgresDSN      string
 	PostgresMaxConns int32
+
+	// ThreatFox IOC feed: disabled by default. When enabled, the feed is
+	// downloaded in the background and matched against the file hashes the
+	// agents report; no data about the endpoint leaves the server.
+	ThreatFoxEnabled bool
+	ThreatFoxRefresh time.Duration
 }
 
 // loadConfig reads and validates the configuration from the environment.
@@ -47,6 +53,9 @@ func loadConfig() (Config, error) {
 
 		PostgresDSN:      strings.TrimSpace(os.Getenv("POSTGRES_DSN")),
 		PostgresMaxConns: int32(getEnvInt("POSTGRES_MAX_CONNS", 10)),
+
+		ThreatFoxEnabled: getEnv("THREATFOX_ENABLED", "false") == "true",
+		ThreatFoxRefresh: getEnvDuration("THREATFOX_REFRESH", time.Hour),
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
@@ -69,6 +78,9 @@ func (c Config) validate() error {
 	}
 	if c.PostgresMaxConns < 1 || c.PostgresMaxConns > 100 {
 		return fmt.Errorf("POSTGRES_MAX_CONNS must be between 1 and 100, got %d", c.PostgresMaxConns)
+	}
+	if c.ThreatFoxEnabled && (c.ThreatFoxRefresh <= 0 || c.ThreatFoxRefresh > 24*time.Hour) {
+		return fmt.Errorf("THREATFOX_REFRESH must be between 0 and 24h when enabled, got %s", c.ThreatFoxRefresh)
 	}
 	return nil
 }

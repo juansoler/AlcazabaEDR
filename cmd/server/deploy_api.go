@@ -232,10 +232,11 @@ $Server    = "{{.ServerURL}}"
 $ApiKey    = "{{.APIKey}}"
 $GrpcAddr  = "{{.GRPCAddr}}"
 $TlsOn     = {{if .TLSEnabled}}$true{{else}}$false{{end}}
-$ServerChecksums = "{{.Checksums.Binaries.Windows.SHA256}}"
+$ExpectedSHA256 = "{{.Checksums.Binaries.Windows.SHA256}}"
 $InstallDir = "$env:ProgramFiles\SentinelEDR"
 $CertDir    = "$InstallDir\certs"
 $Headers    = @{ "X-API-Key" = $ApiKey }
+$TaskName   = "SentinelEDRAgent"
 
 Write-Host "=== Sentinel EDR Agent Installer ===" -ForegroundColor Cyan
 Write-Host "Server: $Server"
@@ -249,59 +250,80 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
     exit 1
 }
 
+# 0. Stop existing service/agent if running (allows in-place upgrade)
+Write-Host "[0/6] Stopping existing agent if running..."
+try {
+    # Stop the scheduled task
+    $existingTask = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+    if ($existingTask) {
+        Write-Host "  Stopping scheduled task '$TaskName'..."
+        Stop-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 2
+    }
+    # Kill any remaining agent processes
+    $procs = Get-Process -Name "sentinel-agent" -ErrorAction SilentlyContinue
+    if ($procs) {
+        Write-Host "  Stopping $($procs.Count) sentinel-agent process(es)..."
+        $procs | Stop-Process -Force -ErrorAction SilentlyContinue
+        Start-Sleep -Seconds 1
+    }
+} catch {
+    Write-Warning "Could not stop existing agent cleanly: $_"
+}
+
 # 1. Create directories
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $CertDir | Out-Null
-Write-Host "[1/5] Install directory: $InstallDir"
+Write-Host "[1/6] Install directory: $InstallDir"
 
 # 2. Download agent binary
-Write-Host "[2/5] Downloading agent..."
+Write-Host "[2/6] Downloading agent..."
 Invoke-WebRequest -Uri "$Server/api/v1/deploy/download/windows" -Headers $Headers -OutFile "$InstallDir\sentinel-agent.exe"
 
 # 2b. Verify the downloaded binary against the SHA256 published by the server
-Write-Host "[2b/5] Verifying agent binary checksum..."
+Write-Host "[2b/6] Verifying agent binary checksum..."
 $downloaded = Get-FileHash -Path "$InstallDir\sentinel-agent.exe" -Algorithm SHA256
-$expected  = $ServerChecksums.Binaries.Windows.SHA256
+$expected  = $ExpectedSHA256
 if ($downloaded.Hash.ToLower() -ne $expected.ToLower()) {
     Write-Error "Agent binary checksum mismatch for windows. Expected $expected, got $($downloaded.Hash). Aborting installation."
     exit 1
 }
-Write-Host "[2b/5] Checksum OK"
+Write-Host "[2b/6] Checksum OK"
 
 # 3. Download certificates (mTLS)
 if ($TlsOn) {
-    Write-Host "[3/5] Downloading mTLS certificates..."
+    Write-Host "[3/6] Downloading mTLS certificates..."
     foreach ($cert in @("ca.crt", "agent.crt", "agent.key")) {
         Invoke-WebRequest -Uri "$Server/api/v1/deploy/certs/$cert" -Headers $Headers -OutFile "$CertDir\$cert"
     }
 } else {
-    Write-Host "[3/5] Server runs without mTLS (GRPC_INSECURE), skipping certificates"
+    Write-Host "[3/6] Server runs without mTLS (GRPC_INSECURE), skipping certificates"
 }
 
 # 4. Persist configuration as machine environment variables
-Write-Host "[4/5] Configuring environment..."
+Write-Host "[4/6] Configuring environment..."
 [Environment]::SetEnvironmentVariable("SENTINEL_SERVER", $GrpcAddr, "Machine")
 [Environment]::SetEnvironmentVariable("SENTINEL_CERT_DIR", $CertDir, "Machine")
 
 # 5. Register scheduled task (runs as SYSTEM at startup) and start it now
-Write-Host "[5/5] Creating scheduled task..."
-$taskName = "SentinelEDRAgent"
+Write-Host "[5/6] Creating/updating scheduled task..."
 $action = New-ScheduledTaskAction -Execute "$InstallDir\sentinel-agent.exe" -WorkingDirectory $InstallDir
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principalTask = New-ScheduledTaskPrincipal -UserId "SYSTEM" -LogonType ServiceAccount -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
 
-Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
-Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Principal $principalTask -Settings $settings | Out-Null
-Start-ScheduledTask -TaskName $taskName
+Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction SilentlyContinue
+Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principalTask -Settings $settings | Out-Null
+Start-ScheduledTask -TaskName $TaskName
 
+# 6. Verify the agent is running
 Start-Sleep -Seconds 3
 $proc = Get-Process -Name "sentinel-agent" -ErrorAction SilentlyContinue
 if ($proc) {
     Write-Host ""
     Write-Host "=== Installation complete ===" -ForegroundColor Green
     Write-Host "Agent running (PID $($proc.Id)). It will enroll automatically."
-    Write-Host "Logs: check Task Scheduler > $taskName"
+    Write-Host "Logs: check Task Scheduler > $TaskName"
 } else {
     Write-Host "Agent installed but not running yet. It will start with the scheduled task." -ForegroundColor Yellow
 }

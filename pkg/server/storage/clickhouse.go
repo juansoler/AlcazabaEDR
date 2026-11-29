@@ -3,6 +3,7 @@ package storage
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
@@ -124,6 +125,12 @@ type AlertRecord struct {
 	// alert (factors, indicators). It is validated and size-limited by the
 	// writer; it is never an arbitrary blob.
 	MetadataJSON string `json:"metadata_json" db:"metadata_json"`
+	// EventDataJSON stores the event data as a JSON string in the database.
+	EventDataJSON string `json:"-" db:"event_data"`
+	// EventData is the typed event data map exposed to the UI after unmarshalling
+	// from the database. It contains the full process / file / network details
+	// that the detection engine attached to the alert.
+	EventData map[string]interface{} `json:"event_data" db:"-"`
 }
 
 func NewClickHouseClient(dsn string) (*ClickHouseClient, error) {
@@ -247,6 +254,7 @@ var alertDetectionColumns = []string{
 	"ioc_type String DEFAULT ''",
 	"ioc_value String DEFAULT ''",
 	"metadata_json String DEFAULT ''",
+	"event_data String DEFAULT ''",
 }
 
 type EventValues struct {
@@ -462,8 +470,8 @@ func (c *ClickHouseClient) StoreAlert(ctx context.Context, alert *AlertRecord) e
 			detection_type, rule_id, score, timestamp, status,
 			assigned_to, resolution,
 			event_id, detection_method, rules_version, source, engine,
-			engine_version, ioc_type, ioc_value, metadata_json
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			engine_version, ioc_type, ioc_value, metadata_json, event_data
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`
 
 	_, err := c.db.ExecContext(ctx, query,
@@ -471,7 +479,7 @@ func (c *ClickHouseClient) StoreAlert(ctx context.Context, alert *AlertRecord) e
 		alert.DetectionType, alert.RuleID, alert.Score, alert.Timestamp, alert.Status,
 		alert.AssignedTo, alert.Resolution,
 		alert.EventID, alert.DetectionMethod, alert.RulesVersion, alert.Source, alert.Engine,
-		alert.EngineVersion, alert.IOCType, alert.IOCValue, alert.MetadataJSON,
+		alert.EngineVersion, alert.IOCType, alert.IOCValue, alert.MetadataJSON, alert.EventDataJSON,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to store alert %s: %w", alert.AlertID, err)
@@ -491,7 +499,7 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 				detection_type, rule_id, score, timestamp, status,
 				assigned_to, resolution, resolved_at,
 				event_id, detection_method, rules_version, source, engine,
-				engine_version, ioc_type, ioc_value, metadata_json
+				engine_version, ioc_type, ioc_value, metadata_json, event_data
 			FROM alerts 
 			ORDER BY timestamp DESC
 			LIMIT ?
@@ -504,7 +512,7 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 				detection_type, rule_id, score, timestamp, status,
 				assigned_to, resolution, resolved_at,
 				event_id, detection_method, rules_version, source, engine,
-				engine_version, ioc_type, ioc_value, metadata_json
+				engine_version, ioc_type, ioc_value, metadata_json, event_data
 			FROM alerts
 			WHERE host_id = ?
 			ORDER BY timestamp DESC
@@ -527,11 +535,14 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 			&alert.DetectionType, &alert.RuleID, &alert.Score, &alert.Timestamp, &alert.Status,
 			&alert.AssignedTo, &alert.Resolution, &alert.ResolvedAt,
 			&alert.EventID, &alert.DetectionMethod, &alert.RulesVersion, &alert.Source, &alert.Engine,
-			&alert.EngineVersion, &alert.IOCType, &alert.IOCValue, &alert.MetadataJSON,
+			&alert.EngineVersion, &alert.IOCType, &alert.IOCValue, &alert.MetadataJSON, &alert.EventDataJSON,
 		)
 		if err != nil {
 			return nil, fmt.Errorf("failed to scan alert: %w", err)
 		}
+		// The event data is stored as a JSON string in the database and is
+		// turned back into the map shape the engines and the UI work with.
+		alert.EventData = unmarshalJSONMap(alert.EventDataJSON)
 		alerts = append(alerts, alert)
 	}
 
@@ -565,6 +576,19 @@ func (c *ClickHouseClient) GetAlertStats(ctx context.Context) (map[string]int64,
 	}
 
 	return stats, rows.Err()
+}
+
+// unmarshalJSONMap converts a JSON string into a map[string]interface{}.
+// An empty or invalid string returns nil.
+func unmarshalJSONMap(s string) map[string]interface{} {
+	var m map[string]interface{}
+	if s == "" {
+		return nil
+	}
+	if err := json.Unmarshal([]byte(s), &m); err != nil {
+		return nil
+	}
+	return m
 }
 
 func (c *ClickHouseClient) GetEventCount(ctx context.Context) (int64, error) {

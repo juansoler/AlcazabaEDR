@@ -135,8 +135,20 @@ Phase 0 (base of events, detection and persistence) is implemented:
   identity (size + mtime), bounded in size and entries; the digest is only the
   digest of a stable file.
 
-Phase 1+ (ThreatFox intel feeds, YARA file scanning, ransomware detection,
-additional Sigma governance) build on top of this base.
+Phase 1 (ThreatFox IOC feeds, YARA file scanning, ransomware detection,
+additional Sigma governance) builds on top of this base. The first increment is
+implemented:
+
+- **ThreatFox IOC matching by file hash**: a background refresh loop keeps the
+  ThreatFox indicator cache fresh; the detection path only reads the cache, so
+  a slow or failing feed never blocks event ingestion. Alerts carry
+  `Source = threatfox`, `IOCType = file`, `IOCValue = hash`,
+  `RuleID = threatfox/<ioc_id>` and `DetectionMethod = ioc`; no response action
+  is taken from an IOC hit alone — it goes through the same human approval
+  path as every other action.
+- **Configuration**: set `THREATFOX_ENABLED=true` (default off),
+  `THREATFOX_REFRESH` (default `1h`), `THREATFOX_URL` for a mirror. See
+  `.env.example`.
 
 ## Technology Stack
 

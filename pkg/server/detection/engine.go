@@ -12,13 +12,15 @@ import (
 // alerts they produce. It holds no state about the events themselves: the
 // pipeline owns scoring, deduplication and correlation.
 //
-// The only engine today is the Sigma engine. The YARA rules in rules/ are
+// The engines are Sigma rules and IOC indicators from a threat-intelligence
+// feed (for example ThreatFox file hashes). YARA rules in rules/ are
 // file-content rules: evaluating them requires a real YARA scanner and file
 // events, neither of which the agent produces yet. Matching their string
 // literals against process command lines (as an earlier version did) is not
 // YARA and produced meaningless alerts, so it was removed.
 type MasterEngine struct {
 	sigmaEngine *DetectionEngine
+	iocEngine   *IOCEngine
 	enabled     bool
 	mu          sync.RWMutex
 }
@@ -26,6 +28,7 @@ type MasterEngine struct {
 func NewMasterEngine() *MasterEngine {
 	return &MasterEngine{
 		sigmaEngine: NewDetectionEngine(),
+		iocEngine:   NewIOCEngine(nil),
 		enabled:     true,
 	}
 }
@@ -51,7 +54,16 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 	if err != nil {
 		log.Printf("sigma engine: %v", err)
 	}
-	return alerts, nil
+	var allAlerts []Alert
+	allAlerts = append(allAlerts, alerts...)
+	// The IOC engine raises its own alerts independently of the rules.
+	if m.iocEngine != nil && m.iocEngine.IsEnabled() {
+		iocAlerts := m.iocEngine.EvaluateEvent(ctx, event)
+		for _, i := range iocAlerts {
+			allAlerts = append(allAlerts, i)
+		}
+	}
+	return allAlerts, nil
 }
 
 func (m *MasterEngine) GetEngineStats() map[string]interface{} {
@@ -66,6 +78,9 @@ func (m *MasterEngine) Enable() {
 	defer m.mu.Unlock()
 	m.enabled = true
 	m.sigmaEngine.Enable()
+	if m.iocEngine != nil {
+		m.iocEngine.Enable()
+	}
 }
 
 func (m *MasterEngine) Disable() {
@@ -73,12 +88,23 @@ func (m *MasterEngine) Disable() {
 	defer m.mu.Unlock()
 	m.enabled = false
 	m.sigmaEngine.Disable()
+	if m.iocEngine != nil {
+		m.iocEngine.Disable()
+	}
 }
 
 func (m *MasterEngine) IsEnabled() bool {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	return m.enabled
+}
+
+// SetFileIOCMatcher attaches the feed matcher used to raise IOC alerts.
+func (m *MasterEngine) SetFileIOCMatcher(matcher FileIOCMatcher) *IOCEngine {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.iocEngine = NewIOCEngine(matcher)
+	return m.iocEngine
 }
 
 // SigmaRuleCount reports how many Sigma rules are loaded.

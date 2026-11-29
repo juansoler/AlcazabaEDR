@@ -118,6 +118,18 @@ func main() {
 		log.Fatalf("Failed to initialize detection engine: %v", err)
 	}
 
+	// ThreatFox IOC feed: the indicators are matched against the file hashes
+	// of the events. The feed is downloaded in the background, so a slow or
+	// failing feed never blocks event ingestion.
+	var threatFoxClient *enrichment.ThreatFoxClient
+	if cfg.ThreatFoxEnabled {
+		threatFoxClient = enrichment.NewThreatFoxClient(nil)
+		detectionEngine.SetFileIOCMatcher(threatFoxClient)
+		log.Println("ThreatFox IOC feed enabled")
+	} else {
+		log.Println("ThreatFox IOC feed disabled (set THREATFOX_ENABLED=true to enable)")
+	}
+
 	// Initialize event pipeline
 	eventPipeline := pipeline.NewPipeline(pipeline.DefaultConfig())
 	log.Println("Event pipeline initialized with layered filtering")
@@ -226,6 +238,9 @@ func main() {
 		threatIntelWorker.SetFindingHandler(server.handleThreatIntelFinding)
 		go threatIntelWorker.Start(threatIntelCtx)
 	}
+	if threatFoxClient != nil {
+		go refreshThreatFoxIOCs(threatIntelCtx, threatFoxClient, cfg.ThreatFoxRefresh)
+	}
 
 	// Start gRPC server
 	go func() {
@@ -315,5 +330,30 @@ func loadAgentRegistry(ctx context.Context, pg *postgres.Client, server *Server)
 	}
 	if len(agents) > 0 {
 		log.Printf("Loaded %d known agents from the registry (offline until their next heartbeat)", len(agents))
+	}
+}
+
+// refreshThreatFoxIOCs keeps the ThreatFox indicator cache fresh. The first
+// download happens immediately; a failure is logged and retried on the next
+// tick. The detection path only reads the cache, so this goroutine is the only
+// one that talks to the feed.
+func refreshThreatFoxIOCs(ctx context.Context, client *enrichment.ThreatFoxClient, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if err := client.Refresh(ctx); err != nil {
+				log.Printf("threatfox: refresh failed: %v", err)
+			} else {
+				log.Printf("threatfox: %d indicators cached", len(client.IOCs()))
+			}
+			timer.Reset(interval)
+		}
 	}
 }

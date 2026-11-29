@@ -337,12 +337,14 @@ Action Request → Validation → Dry-run → Execute → Audit → Notify
 - Off by default: enabled only when `ABUSEIPDB_API_KEY`, `GREYNOISE_API_KEY` or
   `ALIENVAULT_OTX_ENABLED=true` is set, because lookups send addresses to
   third parties.
-- Only the public remote address of a network event that already raised an
-  alert is looked up (`cmd/server/threat_intel.go`), by an async worker
-  (`pkg/server/enrichment`), never from the detection path.
-- A source failure is an error, never a "not flagged" reputation.
-- A malicious address (confidence >= 60) raises `threat-intel/ip-reputation`,
-  once per host and address per hour.
+- **ThreatFox file-hash IOC feed**: off by default (`THREATFOX_ENABLED=false`).
+  When enabled, the server keeps a cached copy of indicators published by
+  threatfox-api.abuse.ch and matches them against the SHA-256 hashes agents
+  report for files. Alerts carry `Source = threatfox`, `IOCType = file`,
+  `RuleID = threatfox/<ioc_id>`, `DetectionMethod = ioc`. A background refresh
+  loop keeps the cache fresh; no data leaves the server and no destructive action
+  follows an IOC hit alone — it goes through the same human approval path as other
+  actions.
 
 ## Important Notes
 

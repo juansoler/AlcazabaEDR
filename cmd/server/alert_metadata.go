@@ -30,6 +30,12 @@ func alertRecord(alert *detection.Alert) *storage.AlertRecord {
 	if status == "" {
 		status = "new"
 	}
+	eventDataJSON := ""
+	if alert.EventData != nil {
+		if data, err := json.Marshal(alert.EventData); err == nil {
+			eventDataJSON = string(data)
+		}
+	}
 	return &storage.AlertRecord{
 		AlertID:         alert.ID,
 		HostID:          alert.HostID,
@@ -50,6 +56,7 @@ func alertRecord(alert *detection.Alert) *storage.AlertRecord {
 		IOCType:         alert.IOCType,
 		IOCValue:        alert.IOCValue,
 		MetadataJSON:    boundedMetadata(alert),
+		EventDataJSON:   eventDataJSON,
 	}
 }
 

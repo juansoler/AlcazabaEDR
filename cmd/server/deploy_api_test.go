@@ -94,7 +94,7 @@ func TestLinuxScriptNoTLS(t *testing.T) {
 func TestWindowsScriptVerifiesChecksum(t *testing.T) {
 	out := renderToString(t, windowsInstallScript, true)
 	for _, want := range []string{
-		`$ServerChecksums = "`,
+		`$ExpectedSHA256 = "`,
 		`# 2b. Verify the downloaded binary against the SHA256 published by the server`,
 		`if ($downloaded.Hash.ToLower() -ne $expected.ToLower()) {`,
 		`Write-Error "Agent binary checksum mismatch for windows. Expected $expected, got $($downloaded.Hash). Aborting installation."`,

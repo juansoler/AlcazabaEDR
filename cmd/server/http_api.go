@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -11,6 +12,86 @@ import (
 
 	"sentinel/pkg/server/storage"
 )
+
+// AlertResponse is the API shape the UI expects (camelCase, includes eventData).
+type AlertResponse struct {
+	ID                 string                 `json:"id"`
+	RuleID             string                 `json:"ruleId"`
+	RuleTitle          string                 `json:"ruleTitle"`
+	Severity           string                 `json:"severity"`
+	Description        string                 `json:"description"`
+	HostID             string                 `json:"hostId"`
+	Timestamp          int64                  `json:"timestamp"` // milliseconds since epoch
+	EventData          map[string]interface{} `json:"eventData"`
+	Category           string                 `json:"category,omitempty"`
+	Tags               []string               `json:"tags,omitempty"`
+	Score              int                    `json:"score,omitempty"`
+	Status             string                 `json:"status,omitempty"`
+	DetectionType      string                 `json:"detectionType,omitempty"`
+	DetectionMethod    string                 `json:"detectionMethod,omitempty"`
+	Source             string                 `json:"source,omitempty"`
+	Engine             string                 `json:"engine,omitempty"`
+	EngineVersion      string                 `json:"engineVersion,omitempty"`
+	IOCType            string                 `json:"iocType,omitempty"`
+	IOCValue           string                 `json:"iocValue,omitempty"`
+	MitreTechniques    []string               `json:"mitreTechniques,omitempty"`
+	Indicators         []string               `json:"indicators,omitempty"`
+	ScoreBreakdown     interface{}            `json:"scoreBreakdown,omitempty"`
+	RecommendedActions interface{}            `json:"recommendedActions,omitempty"`
+}
+
+// toAlertResponse converts a storage AlertRecord to the UI-compatible response.
+func toAlertResponse(a storage.AlertRecord) AlertResponse {
+	ts := a.Timestamp.UnixMilli()
+	if ts == 0 && !a.Timestamp.IsZero() {
+		ts = a.Timestamp.Unix() * 1000
+	}
+	resp := AlertResponse{
+		ID:              a.AlertID,
+		RuleID:          a.RuleID,
+		RuleTitle:       a.Title,
+		Severity:        a.Severity,
+		Description:     a.Description,
+		HostID:          a.HostID,
+		Timestamp:       ts,
+		EventData:       a.EventData,
+		Score:           int(a.Score),
+		Status:          a.Status,
+		DetectionType:   a.DetectionType,
+		DetectionMethod: a.DetectionMethod,
+		Source:          a.Source,
+		Engine:          a.Engine,
+		EngineVersion:   a.EngineVersion,
+		IOCType:         a.IOCType,
+		IOCValue:        a.IOCValue,
+	}
+	// The bounded metadata document carries the tags, the indicators and
+	// the score breakdown. It is parsed best-effort: a malformed document
+	// leaves those fields empty rather than failing the request.
+	if a.MetadataJSON != "" {
+		var meta map[string]interface{}
+		if err := json.Unmarshal([]byte(a.MetadataJSON), &meta); err == nil {
+			if tags, ok := meta["tags"].([]interface{}); ok {
+				for _, t := range tags {
+					if s, ok := t.(string); ok {
+						resp.Tags = append(resp.Tags, s)
+					}
+				}
+			}
+			if indicators, ok := meta["indicators"].([]interface{}); ok {
+				for _, i := range indicators {
+					if s, ok := i.(string); ok {
+						resp.Indicators = append(resp.Indicators, s)
+					}
+				}
+			}
+			if sb, ok := meta["score_breakdown"]; ok {
+				resp.ScoreBreakdown = sb
+			}
+		}
+	}
+	return resp
+}
 
 // registerRoutes wires every HTTP route on the gin engine.
 // The /api/v1 group is protected by the API key middleware; /health is open.
@@ -183,9 +264,15 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				return
 			}
 
+			// Map storage AlertRecord to UI-compatible AlertResponse (camelCase, eventData).
+			resp := make([]AlertResponse, len(alerts))
+			for i, a := range alerts {
+				resp[i] = toAlertResponse(a)
+			}
+
 			c.JSON(http.StatusOK, gin.H{
-				"alerts": alerts,
-				"count":  len(alerts),
+				"alerts": resp,
+				"count":  len(resp),
 			})
 		})
 
