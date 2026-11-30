@@ -141,10 +141,11 @@ func (d *SigmaDetection) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type DetectionEngine struct {
-	sigmaRules   []SigmaRule
-	enabled      bool
-	lastCompile  time.Time
-	skippedRules int
+	sigmaRules    []SigmaRule
+	categoryIndex map[string][]int
+	enabled       bool
+	lastCompile   time.Time
+	skippedRules  int
 }
 
 type Alert struct {
@@ -404,9 +405,9 @@ func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, ag
 	eventData := d.eventToMap(event)
 	var alerts []Alert
 
-	for i := range d.sigmaRules {
-		rule := &d.sigmaRules[i]
-		if rule.compileErr != nil || !d.matchesLogSource(rule, event, agentOS) {
+	for _, idx := range d.candidateRuleIndices(event.EventType) {
+		rule := &d.sigmaRules[idx]
+		if !d.matchesLogSource(rule, event, agentOS) {
 			continue
 		}
 
@@ -419,6 +420,38 @@ func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, ag
 	}
 
 	return alerts, nil
+}
+
+func (d *DetectionEngine) ensureCategoryIndex() {
+	if d.categoryIndex != nil {
+		return
+	}
+	idx := make(map[string][]int, 8)
+	for i := range d.sigmaRules {
+		if d.sigmaRules[i].compileErr != nil {
+			continue
+		}
+		cat := strings.ToLower(d.sigmaRules[i].Log.Category)
+		idx[cat] = append(idx[cat], i)
+	}
+	d.categoryIndex = idx
+}
+
+func (d *DetectionEngine) candidateRuleIndices(et pb.EventType) []int {
+	d.ensureCategoryIndex()
+	var cat string
+	switch et {
+	case pb.EventType_EVENT_TYPE_PROCESS:
+		cat = "process_creation"
+	case pb.EventType_EVENT_TYPE_NETWORK:
+		cat = "network_connection"
+	}
+	var out []int
+	if cat != "" {
+		out = append(out, d.categoryIndex[cat]...)
+	}
+	out = append(out, d.categoryIndex[""]...)
+	return out
 }
 
 func (r *SigmaRule) buildAlert(event *pb.Event, eventData map[string]interface{}) *Alert {
@@ -680,12 +713,23 @@ func (d *DetectionEngine) GetRuleStats() map[string]int {
 	}
 
 	severityCount := map[string]int{}
-	for _, rule := range d.sigmaRules {
+	evaluable := 0
+	for i := range d.sigmaRules {
+		rule := &d.sigmaRules[i]
 		if rule.compileErr != nil {
 			continue
 		}
 		severityCount[strings.ToLower(rule.Level)]++
+		switch strings.ToLower(rule.Log.Category) {
+		case "process_creation", "network_connection":
+			evaluable++
+		case "":
+			if ruleTargetsEndpoint(rule) {
+				evaluable++
+			}
+		}
 	}
+	stats["evaluable"] = evaluable
 	stats["critical"] = severityCount["critical"]
 	stats["high"] = severityCount["high"]
 	stats["medium"] = severityCount["medium"]

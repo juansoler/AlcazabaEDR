@@ -48,6 +48,9 @@ type Options struct {
 	SeverityFor func(score int) string
 	// Logf receives the diagnostics of the service; log.Printf by default.
 	Logf func(format string, args ...interface{})
+	// OnAlert is invoked asynchronously for each published alert (e.g. for
+	// SMTP notifications or automatic response policy evaluation).
+	OnAlert func(alert detection.Alert)
 }
 
 // DefaultEventTimeout is the processing budget of one event.
@@ -232,6 +235,11 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 
 		result.Alerts = s.alerts.PublishAll(ctx, alerts)
 		s.stats.published.Add(int64(len(result.Alerts)))
+		if s.options.OnAlert != nil {
+			for _, a := range result.Alerts {
+				go s.options.OnAlert(a)
+			}
+		}
 	}
 
 	if err := s.events.StoreEvent(ctx, event); err != nil {
@@ -273,8 +281,23 @@ func (s *Service) suppressRepeatedAlerts(event *pipeline.NormalizedEvent, alerts
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	// Purge expired keys so the map cannot grow without bound.
+	if len(s.suppressed) > maxSuppressedKeys {
+		for key, last := range s.suppressed {
+			if now.Sub(last) >= window {
+				delete(s.suppressed, key)
+			}
+		}
+	}
+
 	kept := make([]detection.Alert, 0, len(alerts))
 	for _, alert := range alerts {
+		// High and critical alerts are never suppressed: a malicious
+		// process that is relaunched must alert on every run.
+		if neverSuppressed(alert.Severity) {
+			kept = append(kept, alert)
+			continue
+		}
 		key := fmt.Sprintf("%s:%s:%s", alert.HostID, alert.RuleID, procName)
 		if last, ok := s.suppressed[key]; ok && now.Sub(last) < window {
 			s.suppressed[key] = now
@@ -285,6 +308,18 @@ func (s *Service) suppressRepeatedAlerts(event *pipeline.NormalizedEvent, alerts
 		kept = append(kept, alert)
 	}
 	return kept
+}
+
+// maxSuppressedKeys is the size above which expired suppression keys are purged.
+const maxSuppressedKeys = 10000
+
+// neverSuppressed reports whether alerts of this severity bypass suppression.
+func neverSuppressed(severity string) bool {
+	switch strings.ToLower(severity) {
+	case "high", "critical":
+		return true
+	}
+	return false
 }
 
 // logEvery logs the first occurrence and then every hundredth, so that a

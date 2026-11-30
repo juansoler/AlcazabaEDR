@@ -368,36 +368,51 @@ detection:
 }
 
 // Repeated benign alerts from the same process (different event IDs and PIDs,
-// e.g. node.exe relaunched) are suppressed within the dedup window.
+// e.g. node.exe relaunched) are suppressed within the dedup window, but high
+// and critical alerts are never suppressed: a relaunched threat must alert.
 func TestService_RepeatedProcessAlertIsSuppressed(t *testing.T) {
-	engine := &fakeEngine{alerts: []detection.Alert{sigmaAlert("ba3874b9")}}
-	publisher := &fakePublisher{}
-	service := newTestService(t, engine, publisher, &fakeSink{}, testOptions())
-
-	// Two different events (different event IDs and PIDs) from the same
-	// process name trigger the same rule.
-	first := processWireEvent()
-	first.EventId = "evt-a"
-	first.GetProcess().Pid = 100
-	first.GetProcess().Name = "node.exe"
-	first.GetProcess().Path = `C:\Program Files\nodejs\node.exe`
-	first.GetProcess().CommandLine = `node C:\app\script.js`
-
-	second := processWireEvent()
-	second.EventId = "evt-b"
-	second.GetProcess().Pid = 200
-	second.GetProcess().Name = "node.exe"
-	second.GetProcess().Path = `C:\Program Files\nodejs\node.exe`
-	second.GetProcess().CommandLine = `node C:\app\other.js`
-
-	service.Process(context.Background(), first)
-	service.Process(context.Background(), second)
-
-	if got := publisher.ruleIDs(); len(got) != 1 || got[0] != "ba3874b9" {
-		t.Fatalf("published = %v, want one suppressed alert", got)
+	tests := []struct {
+		severity       string
+		wantPublished  int
+		wantSuppressed int64
+	}{
+		{severity: "low", wantPublished: 1, wantSuppressed: 1},
+		{severity: "medium", wantPublished: 1, wantSuppressed: 1},
+		{severity: "high", wantPublished: 2, wantSuppressed: 0},
+		{severity: "critical", wantPublished: 2, wantSuppressed: 0},
 	}
-	if stats := service.Stats(); stats.Suppressed != 1 {
-		t.Fatalf("Suppressed = %d, want 1", stats.Suppressed)
+	for _, tt := range tests {
+		t.Run(tt.severity, func(t *testing.T) {
+			alert := sigmaAlert("ba3874b9")
+			alert.Severity = tt.severity
+			engine := &fakeEngine{alerts: []detection.Alert{alert}}
+			publisher := &fakePublisher{}
+			service := newTestService(t, engine, publisher, &fakeSink{}, testOptions())
+
+			first := processWireEvent()
+			first.EventId = "evt-a"
+			first.GetProcess().Pid = 100
+			first.GetProcess().Name = "node.exe"
+			first.GetProcess().Path = `C:\Program Files\nodejs\node.exe`
+			first.GetProcess().CommandLine = `node C:\app\script.js`
+
+			second := processWireEvent()
+			second.EventId = "evt-b"
+			second.GetProcess().Pid = 200
+			second.GetProcess().Name = "node.exe"
+			second.GetProcess().Path = `C:\Program Files\nodejs\node.exe`
+			second.GetProcess().CommandLine = `node C:\app\other.js`
+
+			service.Process(context.Background(), first)
+			service.Process(context.Background(), second)
+
+			if got := publisher.ruleIDs(); len(got) != tt.wantPublished {
+				t.Fatalf("published = %v, want %d", got, tt.wantPublished)
+			}
+			if stats := service.Stats(); stats.Suppressed != tt.wantSuppressed {
+				t.Fatalf("Suppressed = %d, want %d", stats.Suppressed, tt.wantSuppressed)
+			}
+		})
 	}
 }
 

@@ -343,7 +343,12 @@ export default function SentinelDashboard() {
         <div className="flex items-center gap-3">
           <Shield className="w-8 h-8 text-emerald-500" />
           <div>
-            <h1 className="text-xl font-bold text-white">Sentinel EDR</h1>
+            <div className="flex items-center gap-2">
+              <h1 className="text-xl font-bold text-white">Sentinel EDR</h1>
+              <span className="px-2 py-0.5 text-xs font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded">
+                {process.env.NEXT_PUBLIC_UI_VERSION || 'v1.1.0'}
+              </span>
+            </div>
             <p className="text-xs text-slate-400">Endpoint Detection & Response</p>
           </div>
         </div>

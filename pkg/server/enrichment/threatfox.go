@@ -7,6 +7,7 @@
 package enrichment
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -22,9 +23,9 @@ import (
 // indicators of compromise (hashes) matched against the events of an agent.
 const SourceThreatFox = "threatfox"
 
-// ThreatFoxFeedURL is the default ThreatFox feed of indicators. It can be
+// ThreatFoxFeedURL is the default ThreatFox API endpoint. It can be
 // overridden with the THREATFOX_URL environment variable for mirrors.
-const ThreatFoxFeedURL = "https://threatfox-api.abuse.ch/v1/threatfox/"
+const ThreatFoxFeedURL = "https://threatfox-api.abuse.ch/api/v1/"
 
 const (
 	threatFoxCacheDuration  = time.Hour
@@ -40,8 +41,22 @@ type IOC struct {
 	LastSeen       time.Time `json:"last_seen"`
 }
 
-type threatfoxFeedResponse struct {
+type threatfoxAPIResponse struct {
+	QueryStatus string            `json:"query_status"`
+	Data        []threatfoxAPIIOC `json:"data"`
+	// Legacy/mock field kept for backwards-compatible test fixtures.
 	IOCs []IOC `json:"iocs"`
+}
+
+type threatfoxAPIIOC struct {
+	ID            string `json:"id"`
+	IOC           string `json:"ioc"`
+	IOCType       string `json:"ioc_type"`
+	ThreatType    string `json:"threat_type"`
+	Malware       string `json:"malware"`
+	FirstSeen     string `json:"first_seen"`
+	LastSeen      string `json:"last_seen"`
+	IndicatorType string `json:"indicator_type"`
 }
 
 // ThreatFoxClient downloads the indicator feed with a TTL cache and reports
@@ -50,9 +65,11 @@ type threatfoxFeedResponse struct {
 // failure never blocks event ingestion (it only means the next event misses
 // the indicators of that feed).
 type ThreatFoxClient struct {
-	url    string
-	client *http.Client
-	ttl    time.Duration
+	url     string
+	authKey string
+	days    int
+	client  *http.Client
+	ttl     time.Duration
 
 	mu            sync.RWMutex
 	cacheUntil    time.Time
@@ -75,6 +92,8 @@ func NewThreatFoxClient(client *http.Client) *ThreatFoxClient {
 	}
 	return &ThreatFoxClient{
 		url:        feedURL,
+		authKey:    strings.TrimSpace(os.Getenv("ABUSECH_AUTH_KEY")),
+		days:       7,
 		client:     client,
 		ttl:        threatFoxCacheDuration,
 		cacheUntil: time.Time{},
@@ -103,7 +122,11 @@ func (c *ThreatFoxClient) FetchIOCs(ctx context.Context) ([]IOC, error) {
 	ctx, cancel := context.WithTimeout(ctx, threatFoxRefreshTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.url, nil)
+	payload, _ := json.Marshal(map[string]any{
+		"query": "get_iocs",
+		"days":  c.days,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url, bytes.NewReader(payload))
 	if err != nil {
 		cErr := fmt.Errorf("threatfox: building the request: %w", err)
 		c.cacheErr = cErr
@@ -111,6 +134,10 @@ func (c *ThreatFoxClient) FetchIOCs(ctx context.Context) ([]IOC, error) {
 		return nil, cErr
 	}
 	req.Header.Set("Accept", "application/json")
+	req.Header.Set("Content-Type", "application/json")
+	if c.authKey != "" {
+		req.Header.Set("Auth-Key", c.authKey)
+	}
 	resp, err := c.client.Do(req)
 	if err != nil {
 		cErr := fmt.Errorf("threatfox: fetching the feed: %w", err)
@@ -134,14 +161,39 @@ func (c *ThreatFoxClient) FetchIOCs(ctx context.Context) ([]IOC, error) {
 		return nil, cErr
 	}
 
-	var feed threatfoxFeedResponse
+	var feed threatfoxAPIResponse
 	if err := json.Unmarshal(body, &feed); err != nil {
 		cErr := fmt.Errorf("threatfox: parsing the feed: %w", err)
 		c.cacheErr = cErr
 		c.cacheErrUntil = time.Now().Add(c.ttl)
 		return nil, cErr
 	}
+	if feed.QueryStatus != "" && feed.QueryStatus != "ok" && feed.QueryStatus != "no_result" {
+		cErr := fmt.Errorf("threatfox: query_status=%s", feed.QueryStatus)
+		c.cacheErr = cErr
+		c.cacheErrUntil = time.Now().Add(c.ttl)
+		return nil, cErr
+	}
 	cached := feed.IOCs
+	for _, raw := range feed.Data {
+		indType := raw.IOCType
+		if indType == "" {
+			indType = raw.IndicatorType
+		}
+		// Normalize ThreatFox hash types (sha256_hash, md5_hash) to "file"
+		if strings.HasSuffix(strings.ToLower(indType), "_hash") || strings.EqualFold(indType, "sha256") || strings.EqualFold(indType, "md5") {
+			indType = "file"
+		}
+		firstSeen, _ := time.Parse("2006-01-02 15:04:05 UTC", raw.FirstSeen)
+		lastSeen, _ := time.Parse("2006-01-02 15:04:05 UTC", raw.LastSeen)
+		cached = append(cached, IOC{
+			IOCID:          raw.ID,
+			IndicatorType:  indType,
+			IndicatorValue: raw.IOC,
+			FirstSeen:      firstSeen,
+			LastSeen:       lastSeen,
+		})
+	}
 	if cached == nil {
 		cached = []IOC{}
 	}

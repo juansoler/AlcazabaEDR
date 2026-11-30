@@ -17,8 +17,6 @@ import (
 
 	"github.com/getlantern/systray"
 	"golang.org/x/sys/windows"
-
-	"sentinel/pkg/agent/collectors"
 )
 
 var (
@@ -168,37 +166,36 @@ func defaultStateDirectory() string {
 
 // protectedWindowsProcesses are never terminated on request: killing them
 // crashes or cripples the operating system.
-var protectedWindowsProcesses = map[string]bool{
+var protectedProcessNames = map[string]bool{
 	"system": true, "registry": true, "smss.exe": true, "csrss.exe": true,
 	"wininit.exe": true, "winlogon.exe": true, "services.exe": true,
 	"lsass.exe": true, "svchost.exe": true, "dwm.exe": true, "fontdrvhost.exe": true,
+	"lsaiso.exe": true, "memcompression": true, "secure system": true,
 }
 
-func terminateProcess(target string) actionResult {
-	pid64, err := strconv.ParseInt(target, 10, 32)
-	if err != nil || pid64 <= 4 {
-		return actionFail("%q is not a valid PID of a user process", target)
-	}
-	pid := uint32(pid64)
-	if pid == uint32(os.Getpid()) {
-		return actionFail("refusing to terminate the Sentinel agent itself (PID %d)", pid)
-	}
+var procNtSuspendProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSuspendProcess")
 
-	image := collectors.ImagePath(pid)
-	if name := strings.ToLower(filepath.Base(image)); protectedWindowsProcesses[name] {
-		return actionFail("refusing to terminate the protected system process %s (PID %d)", filepath.Base(image), pid)
-	}
-
-	handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+// platformSuspendPID freezes every thread of a process so it cannot act
+// (or respawn children) while its tree is being terminated.
+func platformSuspendPID(pid uint32) error {
+	handle, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, pid)
 	if err != nil {
-		return actionFail("cannot open process %d: %v", pid, err)
+		return err
 	}
 	defer windows.CloseHandle(handle)
-
-	if err := windows.TerminateProcess(handle, 1); err != nil {
-		return actionFail("cannot terminate process %d: %v", pid, err)
+	if status, _, _ := procNtSuspendProcess.Call(uintptr(handle)); status != 0 {
+		return fmt.Errorf("NtSuspendProcess: NTSTATUS 0x%x", status)
 	}
-	return actionOK("process %d (%s) terminated", pid, filepath.Base(image))
+	return nil
+}
+
+func platformKillPID(pid uint32) error {
+	handle, err := windows.OpenProcess(windows.PROCESS_TERMINATE, false, pid)
+	if err != nil {
+		return fmt.Errorf("cannot open process: %w", err)
+	}
+	defer windows.CloseHandle(handle)
+	return windows.TerminateProcess(handle, 1)
 }
 
 // protectedQuarantinePath refuses the files whose removal would break the
@@ -234,4 +231,48 @@ func blockNetworkTarget(target string) actionResult {
 		}
 	}
 	return actionOK("IP %s blocked (inbound and outbound)", ip)
+}
+
+// isolateHost blocks all outbound/inbound traffic except the Sentinel server IP
+// and essential DHCP/DNS so the endpoint remains manageable.
+func isolateHost(serverAddr string) actionResult {
+	host, _, err := net.SplitHostPort(serverAddr)
+	if err != nil {
+		host = serverAddr
+	}
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		if addrs, err := net.LookupIP(host); err == nil && len(addrs) > 0 {
+			ip = addrs[0]
+		}
+	}
+	if ip == nil {
+		return actionFail("isolate needs a valid server IP or resolvable host, got %q", serverAddr)
+	}
+
+	cmds := [][]string{
+		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Allow Server", "dir=out", "action=allow", "remoteip=" + ip.String()},
+		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Allow DNS", "dir=out", "action=allow", "protocol=UDP", "remoteport=53"},
+		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All Out", "dir=out", "action=block", "remoteip=any"},
+		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All In", "dir=in", "action=block", "remoteip=any"},
+	}
+	for _, args := range cmds {
+		if out, err := exec.Command("netsh", args...).CombinedOutput(); err != nil {
+			return actionFail("isolate failed (%v): %s", err, strings.TrimSpace(string(out)))
+		}
+	}
+	return actionOK("host isolated (only Sentinel server %s and DNS allowed)", ip)
+}
+
+func unisolateHost() actionResult {
+	names := []string{
+		"Sentinel Isolate Allow Server",
+		"Sentinel Isolate Allow DNS",
+		"Sentinel Isolate Block All Out",
+		"Sentinel Isolate Block All In",
+	}
+	for _, name := range names {
+		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name).Run()
+	}
+	return actionOK("host isolation removed")
 }

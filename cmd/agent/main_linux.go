@@ -3,11 +3,11 @@
 package main
 
 import (
-	"fmt"
 	"log"
+	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"syscall"
 )
@@ -24,34 +24,48 @@ func defaultStateDirectory() string {
 
 // protectedLinuxProcesses are never terminated on request: the system cannot
 // run (or be reached) without them.
-var protectedLinuxProcesses = map[string]bool{
+var protectedProcessNames = map[string]bool{
 	"systemd": true, "init": true, "sshd": true,
 }
 
-func terminateProcess(target string) actionResult {
-	pid, err := strconv.Atoi(target)
-	if err != nil || pid <= 2 {
-		return actionFail("%q is not a valid PID of a user process", target)
-	}
-	if pid == os.Getpid() {
-		return actionFail("refusing to terminate the Sentinel agent itself (PID %d)", pid)
-	}
-	if comm := processComm(pid); protectedLinuxProcesses[comm] {
-		return actionFail("refusing to terminate the protected system process %s (PID %d)", comm, pid)
-	}
-
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil {
-		return actionFail("cannot kill PID %d: %v", pid, err)
-	}
-	return actionOK("process %d terminated", pid)
+func platformSuspendPID(pid uint32) error {
+	return syscall.Kill(int(pid), syscall.SIGSTOP)
 }
 
-func processComm(pid int) string {
-	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/comm", pid))
+func platformKillPID(pid uint32) error {
+	return syscall.Kill(int(pid), syscall.SIGKILL)
+}
+
+func isolateHost(serverAddr string) actionResult {
+	host, _, err := net.SplitHostPort(serverAddr)
 	if err != nil {
-		return ""
+		host = serverAddr
 	}
-	return strings.TrimSpace(string(data))
+	ip := net.ParseIP(strings.TrimSpace(host))
+	if ip == nil {
+		if addrs, err := net.LookupIP(host); err == nil && len(addrs) > 0 {
+			ip = addrs[0]
+		}
+	}
+	if ip == nil {
+		return actionFail("isolate needs a valid server IP or resolvable host, got %q", serverAddr)
+	}
+	script := "add table inet sentinel_isolate; " +
+		"add chain inet sentinel_isolate output { type filter hook output priority 0; policy drop; }; " +
+		"add rule inet sentinel_isolate output oif lo accept; " +
+		"add rule inet sentinel_isolate output ip daddr " + ip.String() + " accept; " +
+		"add rule inet sentinel_isolate output udp dport 53 accept"
+	if out, err := exec.Command("nft", script).CombinedOutput(); err != nil {
+		return actionFail("isolate failed (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	return actionOK("host isolated (only Sentinel server %s and DNS allowed)", ip)
+}
+
+func unisolateHost() actionResult {
+	if out, err := exec.Command("nft", "delete", "table", "inet", "sentinel_isolate").CombinedOutput(); err != nil {
+		return actionFail("unisolate failed (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	return actionOK("host isolation removed")
 }
 
 // protectedQuarantinePath refuses the files the system needs to boot or to

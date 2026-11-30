@@ -101,7 +101,18 @@ func (c *ProcessCollector) Start(ctx context.Context, eventCh chan<- interface{}
 		return
 	}
 
-	ticker := time.NewTicker(c.interval)
+	// Take the initial baseline snapshot immediately.
+	c.collect(ctx, eventCh)
+
+	// Start real-time ETW monitoring when available (Windows admin/SYSTEM).
+	// Even with ETW active, keep a slower periodic snapshot to refresh
+	// LookupProcess for the network collector.
+	pollInterval := c.interval
+	if c.startRealtimeProcessMonitor(ctx, eventCh) {
+		pollInterval = 30 * time.Second
+	}
+
+	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 
 	for {
@@ -150,6 +161,11 @@ func (c *ProcessCollector) collect(ctx context.Context, eventCh chan<- interface
 			return
 		}
 	}
+}
+
+// SnapshotProcesses returns the current process list from the native source.
+func SnapshotProcesses() ([]ProcessEntry, error) {
+	return (&ProcessCollector{}).getProcessesNative()
 }
 
 // newProcessData builds the platform-independent part of a process event.

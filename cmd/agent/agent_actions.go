@@ -17,6 +17,14 @@ type ActionParameters struct {
 	TargetID   string `json:"target_id"`
 	TargetType string `json:"target_type"`
 	AlertID    string `json:"alert_id"`
+	// CreateTime is the creation time (Unix seconds) of the target process
+	// when it was detected; a kill is refused if the live PID differs.
+	CreateTime int64 `json:"create_time,omitempty"`
+	// NotAfter is the detection time (Unix seconds): a process with the
+	// target PID created after it is a recycled PID and is not killed.
+	NotAfter int64 `json:"not_after,omitempty"`
+	// QuarantineImage quarantines the executable after a kill.
+	QuarantineImage bool `json:"quarantine_image,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -42,6 +50,8 @@ var supportedActions = map[string]bool{
 	"quarantine": true,
 	"block":      true,
 	"allow":      true,
+	"isolate":    true,
+	"unisolate":  true,
 }
 
 // parseAction validates an action and decodes its parameters.
@@ -80,13 +90,17 @@ func executeAction(action *pb.Action) actionResult {
 
 	switch strings.ToLower(action.ActionType) {
 	case "kill", "terminate":
-		return terminateProcess(params.TargetID)
+		return terminateTree(params)
 	case "quarantine":
 		return quarantineFile(params.TargetID)
 	case "block":
 		return blockNetworkTarget(params.TargetID)
 	case "allow":
 		return addToAllowlist(params.TargetID)
+	case "isolate":
+		return isolateHost(params.TargetID)
+	case "unisolate":
+		return unisolateHost()
 	}
 	return actionFail("unsupported action type %q", action.ActionType)
 }

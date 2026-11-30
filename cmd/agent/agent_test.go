@@ -131,7 +131,7 @@ func TestExecuteAction_ValidatesBeforeRunning(t *testing.T) {
 		wantOK bool
 		want   string
 	}{
-		{"isolate is not implemented", &pb.Action{ActionType: "isolate", Parameters: params("host")}, false, "unsupported"},
+		{"reboot is not implemented", &pb.Action{ActionType: "reboot", Parameters: params("host")}, false, "unsupported"},
 		{"unknown type", &pb.Action{ActionType: "format-disk"}, false, "unsupported"},
 		{"missing target", &pb.Action{ActionType: "terminate", Parameters: []byte(`{"target_id":"  "}`)}, false, "missing target_id"},
 		{"invalid json", &pb.Action{ActionType: "kill", Parameters: []byte(`{`)}, false, "invalid parameters"},

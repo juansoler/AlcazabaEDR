@@ -37,6 +37,10 @@ type Config struct {
 	// agents report; no data about the endpoint leaves the server.
 	ThreatFoxEnabled bool
 	ThreatFoxRefresh time.Duration
+	AbuseCHAuthKey   string
+
+	// EnableTestAPI exposes /api/v1/test/action; disabled in production by default.
+	EnableTestAPI bool
 }
 
 // loadConfig reads and validates the configuration from the environment.
@@ -56,6 +60,8 @@ func loadConfig() (Config, error) {
 
 		ThreatFoxEnabled: getEnv("THREATFOX_ENABLED", "false") == "true",
 		ThreatFoxRefresh: getEnvDuration("THREATFOX_REFRESH", time.Hour),
+		AbuseCHAuthKey:   strings.TrimSpace(os.Getenv("ABUSECH_AUTH_KEY")),
+		EnableTestAPI:    getEnv("SENTINEL_ENABLE_TEST_API", "false") == "true",
 	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err

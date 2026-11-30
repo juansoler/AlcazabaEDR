@@ -25,7 +25,9 @@ import (
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/ingest"
+	"sentinel/pkg/server/notify"
 	"sentinel/pkg/server/pipeline"
+	"sentinel/pkg/server/response"
 	"sentinel/pkg/server/storage"
 	"sentinel/pkg/server/storage/postgres"
 )
@@ -123,6 +125,9 @@ func main() {
 	// failing feed never blocks event ingestion.
 	var threatFoxClient *enrichment.ThreatFoxClient
 	if cfg.ThreatFoxEnabled {
+		if cfg.AbuseCHAuthKey == "" {
+			log.Println("WARNING: THREATFOX_ENABLED=true but ABUSECH_AUTH_KEY is not set; ThreatFox API v1 requires an Auth-Key")
+		}
 		threatFoxClient = enrichment.NewThreatFoxClient(nil)
 		detectionEngine.SetFileIOCMatcher(threatFoxClient)
 		log.Println("ThreatFox IOC feed enabled")
@@ -206,6 +211,21 @@ func main() {
 		pg:              pgClient,
 	}
 
+	var notifier *notify.SMTPNotifier
+	if smtpCfg := notify.LoadSMTPConfigFromEnv(); smtpCfg.Enabled() {
+		notifier = notify.NewSMTPNotifier(smtpCfg)
+		log.Println("SMTP alert notifications enabled")
+	}
+	var policyEngine *response.PolicyEngine
+	if policyPath := strings.TrimSpace(os.Getenv("SENTINEL_POLICY_FILE")); policyPath != "" {
+		if pe, err := response.LoadPoliciesFromFile(policyPath); err != nil {
+			log.Printf("WARNING: failed to load response policies from %s: %v", policyPath, err)
+		} else {
+			policyEngine = pe
+			log.Printf("Response policy engine loaded from %s", policyPath)
+		}
+	}
+
 	// Alerts are persisted before they are broadcast; every event goes
 	// through the single ingest path.
 	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsHub, detection.DefaultAlertServiceOptions())
@@ -213,6 +233,22 @@ func main() {
 		EventTimeout: cfg.EventTimeout,
 		AgentOS:      server.agentOS,
 		SeverityFor:  eventPipeline.SeverityFor,
+		OnAlert: func(alert detection.Alert) {
+			if notifier != nil && (strings.EqualFold(alert.Severity, "high") || strings.EqualFold(alert.Severity, "critical")) {
+				subject := fmt.Sprintf("[Sentinel %s] %s on %s", strings.ToUpper(alert.Severity), alert.RuleTitle, alert.HostID)
+				body := fmt.Sprintf("Alert ID: %s\nHost: %s\nRule: %s\nSeverity: %s\nDescription: %s\n",
+					alert.ID, alert.HostID, alert.RuleID, alert.Severity, alert.Description)
+				if err := notifier.Send(subject, body); err != nil {
+					log.Printf("notify: failed to send alert email: %v", err)
+				}
+			}
+			if policyEngine != nil {
+				if rule, mode, matched := policyEngine.Evaluate(alert.HostID, alert.RuleID, alert.Severity, alert.Source, time.Now()); matched {
+					log.Printf("policy: alert=%s matched rule=%q mode=%s actions=%v (approval required)",
+						alert.ID, rule.Name, mode, rule.Actions)
+				}
+			}
+		},
 	})
 	if err != nil {
 		log.Fatalf("Failed to build the ingest service: %v", err)

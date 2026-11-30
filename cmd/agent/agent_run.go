@@ -89,6 +89,8 @@ func runAgent(hooks agentHooks) {
 
 	events := make(chan *pb.Event, eventBufferSize)
 	go runCollectors(ctx, hostID, events)
+	go startBehaviorContainmentLoop(ctx)
+	go startAutoUpdateLoop(ctx)
 
 	backoff := minBackoff
 	for {

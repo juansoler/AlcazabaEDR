@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net/http"
@@ -12,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
+	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/response"
 	storage "sentinel/pkg/server/storage"
 )
@@ -22,6 +24,8 @@ type ResponseServer struct {
 	chClient      *storage.ClickHouseClient
 	streamManager *AgentStreamManager
 	actionManager *actions.ActionManager
+	yaraEngine    *detection.YaraEngine
+	knownHashes   *detection.KnownHashStore
 }
 
 // NewResponseServer crea un nuevo servidor de respuesta
@@ -53,8 +57,10 @@ func (rs *ResponseServer) SetupRoutes(router *gin.RouterGroup) {
 	// Endpoint de evaluación de archivo
 	router.POST("/evaluate/file", rs.EvaluateFile)
 
-	// Endpoint de test directo de acciones
-	router.POST("/test/action", rs.TestAction)
+	// Endpoint de test directo de acciones (solo si SENTINEL_ENABLE_TEST_API=true)
+	if os.Getenv("SENTINEL_ENABLE_TEST_API") == "true" {
+		router.POST("/test/action", rs.TestAction)
+	}
 }
 
 // GetQuarantineList devuelve la lista de archivos en cuarentena
@@ -224,10 +230,11 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	alertID := c.Param("alertId")
 
 	var req struct {
-		ActionType string `json:"action_type"` // "block", "quarantine", "allow", "investigate", "terminate"
-		TargetID   string `json:"target_id"`
-		TargetType string `json:"target_type"` // "process", "file", "network"
-		Reason     string `json:"reason"`
+		ActionType      string `json:"action_type"` // "block", "quarantine", "allow", "investigate", "terminate"
+		TargetID        string `json:"target_id"`
+		TargetType      string `json:"target_type"` // "process", "file", "network"
+		Reason          string `json:"reason"`
+		QuarantineImage bool   `json:"quarantine_image"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -241,21 +248,39 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		return
 	}
 
-	// Obtener host ID de la alerta para enviar la acción al agente correcto
+	// Obtener host ID y timestamp de la alerta para enviar la acción al agente correcto
+	// y evitar matar un PID reciclado tras la detección.
 	hostID := c.DefaultQuery("host_id", "")
-	if hostID == "" {
-		// Try to get from alert
+	var notAfter int64
+	if rs.chClient != nil && (hostID == "" || alertID != "") {
 		alerts, _ := rs.chClient.GetRecentAlerts(c.Request.Context(), "", 100)
 		for _, a := range alerts {
 			if a.AlertID == alertID {
-				hostID = a.HostID
+				if hostID == "" {
+					hostID = a.HostID
+				}
+				if !a.Timestamp.IsZero() {
+					notAfter = a.Timestamp.Unix()
+				}
 				break
 			}
 		}
 	}
 
+	targetType := req.TargetType
+	if targetType == "" {
+		targetType = "process"
+	}
+	params := actionDispatchParams{
+		AlertID:         alertID,
+		TargetID:        req.TargetID,
+		TargetType:      targetType,
+		NotAfter:        notAfter,
+		QuarantineImage: req.QuarantineImage,
+	}
+
 	ctx := c.Request.Context()
-	status, message := rs.dispatchAction(ctx, hostID, actionType, req.TargetID, req.Reason)
+	status, message := rs.dispatchAction(ctx, hostID, actionType, params, req.Reason)
 
 	// Persistir el registro de la acción para la traza.
 	responseAction := response.ResponseAction{
@@ -291,15 +316,27 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	})
 }
 
+type actionDispatchParams struct {
+	TargetID        string `json:"target_id"`
+	TargetType      string `json:"target_type"`
+	AlertID         string `json:"alert_id"`
+	NotAfter        int64  `json:"not_after,omitempty"`
+	QuarantineImage bool   `json:"quarantine_image,omitempty"`
+}
+
 // dispatchAction applies the action safety policy and forwards the action to
 // the connected agent. It returns the resulting status and a human readable
 // message. Destructive actions run in dry-run first; sensitive actions beyond
 // that wait for operator approval.
-func (rs *ResponseServer) dispatchAction(ctx context.Context, hostID, actionType, targetID, reason string) (string, string) {
+func (rs *ResponseServer) dispatchAction(ctx context.Context, hostID, actionType string, params actionDispatchParams, reason string) (string, string) {
+	rawParams, err := json.Marshal(params)
+	if err != nil {
+		return "failed", fmt.Sprintf("invalid action parameters: %v", err)
+	}
 	action := &pb.Action{
 		ActionId:   fmt.Sprintf("action_%d", time.Now().UnixNano()),
 		ActionType: actionType,
-		Parameters: []byte(fmt.Sprintf(`{"target_id":%q,"target_type":"process","alert_id":"response"}`, targetID)),
+		Parameters: rawParams,
 		Reason:     reason,
 	}
 
@@ -394,7 +431,7 @@ func (rs *ResponseServer) EvaluateFile(c *gin.Context) {
 		return
 	}
 
-	// Verificar en allowlist
+	// Verificar en allowlist o en clean-set de hashes conocidos
 	if allowed, entry := rs.responseMgr.IsAllowed("file_hash", req.Hash); allowed {
 		c.JSON(http.StatusOK, gin.H{
 			"status":   "allowed",
@@ -404,11 +441,28 @@ func (rs *ResponseServer) EvaluateFile(c *gin.Context) {
 		})
 		return
 	}
+	if rs.knownHashes != nil && rs.knownHashes.IsKnownGood(req.Hash) {
+		c.JSON(http.StatusOK, gin.H{
+			"status": "allowed",
+			"reason": "File hash matches known-good baseline",
+			"score":  0,
+		})
+		return
+	}
 
-	// The detection engine has no file-content evaluation yet (that needs a
-	// real YARA scanner and file collection on the server), so this endpoint
-	// checks the allowlist and reports everything else as pending manual
-	// review. It never fabricates a threat verdict or score.
+	if rs.yaraEngine != nil && req.FilePath != "" {
+		if matches, err := rs.yaraEngine.ScanFile(req.FilePath); err == nil && len(matches) > 0 {
+			c.JSON(http.StatusOK, gin.H{
+				"status":    "malicious",
+				"score":     95,
+				"detection": "YARA rule match",
+				"matches":   matches,
+				"actions":   []string{"Quarantine file", "Terminate process"},
+			})
+			return
+		}
+	}
+
 	result := gin.H{
 		"status":    "pending_analysis",
 		"score":     0,
@@ -445,7 +499,16 @@ func (rs *ResponseServer) TestAction(c *gin.Context) {
 	}
 
 	actionID := fmt.Sprintf("test_%d", time.Now().UnixNano())
-	status, message := rs.dispatchAction(c.Request.Context(), req.HostID, actionType, req.TargetID, req.Reason)
+	targetType := req.TargetType
+	if targetType == "" {
+		targetType = "process"
+	}
+	params := actionDispatchParams{
+		TargetID:   req.TargetID,
+		TargetType: targetType,
+		AlertID:    "test",
+	}
+	status, message := rs.dispatchAction(c.Request.Context(), req.HostID, actionType, params, req.Reason)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":    status,
