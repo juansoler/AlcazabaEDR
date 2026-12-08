@@ -1,6 +1,5 @@
 // Package postgres is the metadata store of the server: the agent registry
-// today, threat intelligence and rule bundles in later phases. Events and
-// alerts stay in ClickHouse.
+// and the file hash verdicts. Events and alerts stay in ClickHouse.
 package postgres
 
 import (

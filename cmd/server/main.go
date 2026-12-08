@@ -262,6 +262,12 @@ func main() {
 			server.publishAlert(context.Background(), &alert)
 		})
 		server.hashReputation = hashReputation
+		if pgClient != nil {
+			// Verdicts survive a restart: a hash is not asked to its
+			// providers again while its verdict is still valid.
+			hashReputation.SetStore(postgresVerdictStore{db: pgClient})
+			log.Println("File hash verdicts are kept in PostgreSQL")
+		}
 		log.Printf("File hash reputation enabled (%d providers)", len(hashProviders))
 	}
 
@@ -367,6 +373,9 @@ func main() {
 	}
 	if hashReputation != nil {
 		go hashReputation.Start(threatIntelCtx)
+		if pgClient != nil {
+			go pruneHashVerdicts(threatIntelCtx, hashVerdictPruneInterval, pgClient.DeleteExpiredHashVerdicts)
+		}
 	}
 
 	// Start gRPC server
