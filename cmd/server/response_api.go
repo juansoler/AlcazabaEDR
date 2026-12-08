@@ -230,10 +230,15 @@ func (rs *ResponseServer) RemoveFromAllowlist(c *gin.Context) {
 	})
 }
 
+// pidReuseTolerance is added to the moment a target was observed before the
+// endpoint uses it as a bound: a process created after that moment is a
+// recycled PID and is not terminated. It absorbs minor clock skew.
+const pidReuseTolerance = 10 * time.Second
+
 // ExecuteAction procesa una acción de respuesta sobre una alerta: aplica la
-// política de seguridad (dry-run por defecto, aprobación para acciones
-// sensibles), persiste el registro y, si procede, reenvía la acción al agente
-// conectado por el stream gRPC.
+// política de seguridad (dry-run por defecto; "confirmed" es la aprobación
+// del operador), persiste el registro y, si procede, reenvía la acción al
+// agente conectado por el stream gRPC.
 func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	alertID := c.Param("alertId")
 
@@ -245,6 +250,9 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		QuarantineImage bool   `json:"quarantine_image"`
 		Confirmed       bool   `json:"confirmed"`
 		DryRun          bool   `json:"dry_run"`
+		// NotAfter is when the target was observed (Unix seconds), for a
+		// request that is not about an alert.
+		NotAfter int64 `json:"not_after"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -268,10 +276,15 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 				hostID = alert.HostID
 			}
 			if !alert.Timestamp.IsZero() {
-				// 10s tolerance absorbs minor clock skew between endpoint and server.
-				notAfter = alert.Timestamp.Unix() + 10
+				notAfter = alert.Timestamp.Unix() + int64(pidReuseTolerance/time.Second)
 			}
 		}
+	}
+	// A request that is not about an alert (an event seen in the dashboard)
+	// carries the moment its target was observed. Without it the endpoint
+	// would terminate whoever holds the PID now.
+	if notAfter == 0 && req.NotAfter > 0 {
+		notAfter = req.NotAfter + int64(pidReuseTolerance/time.Second)
 	}
 
 	targetType := req.TargetType

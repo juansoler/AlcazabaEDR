@@ -224,6 +224,8 @@ export interface PendingActionRequest {
   processName?: string;
   ruleTitle?: string;
   allowQuarantineImage?: boolean;
+  /** Unix seconds. When the target was observed, for a request that is not about an alert. */
+  notAfter?: number;
 }
 
 export interface Notification {

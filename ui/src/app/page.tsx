@@ -184,7 +184,7 @@ export default function SentinelDashboard() {
     targetId: string,
     targetType: string,
     hostId?: string,
-    opts?: { confirmed?: boolean; dryRun?: boolean; quarantineImage?: boolean }
+    opts?: { confirmed?: boolean; dryRun?: boolean; quarantineImage?: boolean; notAfter?: number }
   ): Promise<ActionResult> => {
     const key = `${actionType}-${targetId}`;
     setActionInProgress(key);
@@ -202,9 +202,13 @@ export default function SentinelDashboard() {
           target_id: targetId,
           target_type: targetType,
           reason: 'Manual action by operator',
-          confirmed: opts?.confirmed ?? true,
-          dry_run: opts?.dryRun ?? false,
+          // Sin opciones explícitas la petición es solo una simulación: una
+          // acción real en un endpoint necesita siempre la confirmación del
+          // operador (ConfirmActionModal).
+          confirmed: opts?.confirmed ?? false,
+          dry_run: opts?.dryRun ?? true,
           quarantine_image: opts?.quarantineImage ?? false,
+          not_after: opts?.notAfter,
         })
       });
 
@@ -634,7 +638,7 @@ export default function SentinelDashboard() {
               pendingAction.targetId,
               pendingAction.targetType,
               pendingAction.hostId,
-              opts
+              { ...opts, notAfter: pendingAction.notAfter }
             )
           }
         />
@@ -645,8 +649,7 @@ export default function SentinelDashboard() {
         <EventDetailModal
           event={selectedEvent}
           onClose={() => setSelectedEvent(null)}
-          onAction={executeResponseAction}
-          actionInProgress={actionInProgress}
+          onRequestAction={setPendingAction}
         />
       )}
 

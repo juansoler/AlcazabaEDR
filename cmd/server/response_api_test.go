@@ -1,10 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"google.golang.org/grpc"
@@ -147,5 +149,47 @@ func TestExecuteAction_ConfirmedBypassesDryRunAndWaitsForAgentResult(t *testing.
 	}
 	if len(stream.sent) != 1 || stream.sent[0].DryRun {
 		t.Fatalf("expected non-dry-run action sent to agent, got %+v", stream.sent)
+	}
+}
+
+// A request that is not about an alert carries the moment its target was
+// observed. Without it the endpoint would terminate whoever holds the PID now.
+func TestExecuteAction_ForwardsNotAfterForANonAlertRequest(t *testing.T) {
+	rs, _ := newTestResponseServer(t)
+	stream := &fakeAgentStream{}
+	rs.streamManager = NewAgentStreamManager()
+	rs.streamManager.RegisterStream("host-1", stream)
+
+	var sent *pb.Action
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for deadline := time.Now().Add(3 * time.Second); len(stream.sent) == 0; {
+			if time.Now().After(deadline) {
+				return
+			}
+		}
+		sent = stream.sent[0]
+		rs.HandleActionResult(&pb.ActionResult{ActionId: sent.ActionId, Success: true})
+	}()
+
+	const observedAt = 1767225600 // 2026-01-01T00:00:00Z
+	_, w := postAction(t, rs, `{"action_type":"terminate","target_id":"1234","target_type":"process","confirmed":true,"not_after":1767225600}`)
+	<-done
+
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if sent == nil {
+		t.Fatal("no action reached the agent")
+	}
+	var params actionDispatchParams
+	if err := json.Unmarshal(sent.Parameters, &params); err != nil {
+		t.Fatalf("the action parameters are not JSON: %v", err)
+	}
+	// The same tolerance the alert path applies is added to what the client sent.
+	const want = observedAt + 10
+	if params.NotAfter != want {
+		t.Fatalf("not_after = %d, want %d", params.NotAfter, want)
 	}
 }

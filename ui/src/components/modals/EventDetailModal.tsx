@@ -1,8 +1,8 @@
 import {
-  Cpu, Network, FileCode, X, Skull, FileLock, Ban, RefreshCw
+  Cpu, Network, FileCode, X, Skull, FileLock, Ban
 } from 'lucide-react';
 import type {
-  ActionResult, FileEventData, NetworkEventData,
+  FileEventData, NetworkEventData, PendingActionRequest,
   ProcessEventData, SecurityEvent
 } from '@/lib/types';
 import { formatBytes, formatTimestamp } from '@/lib/utils';
@@ -10,13 +10,13 @@ import { formatBytes, formatTimestamp } from '@/lib/utils';
 export function EventDetailModal({
   event,
   onClose,
-  onAction,
-  actionInProgress
+  onRequestAction
 }: {
   event: SecurityEvent;
   onClose: () => void;
-  onAction: (alertId: string, actionType: string, targetId: string, targetType: string, hostId?: string) => Promise<ActionResult>;
-  actionInProgress: string | null;
+  // The actions here only open the confirmation dialog: nothing reaches an
+  // endpoint until the operator confirms it there.
+  onRequestAction: (req: PendingActionRequest) => void;
 }) {
   return (
     <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
@@ -44,10 +44,10 @@ export function EventDetailModal({
 
         <div className="p-6 overflow-y-auto max-h-[calc(90vh-100px)]">
           {event.type === 'process' && event.process && (
-            <ProcessEventDetails process={event.process} hostId={event.hostId} onAction={onAction} actionInProgress={actionInProgress} />
+            <ProcessEventDetails process={event.process} hostId={event.hostId} observedAt={event.timestamp} onRequestAction={onRequestAction} />
           )}
           {event.type === 'network' && event.network && (
-            <NetworkEventDetails network={event.network} hostId={event.hostId} onAction={onAction} actionInProgress={actionInProgress} />
+            <NetworkEventDetails network={event.network} hostId={event.hostId} onRequestAction={onRequestAction} />
           )}
           {event.type === 'file' && event.file && (
             <FileEventDetails file={event.file} />
@@ -61,13 +61,13 @@ export function EventDetailModal({
 function ProcessEventDetails({
   process,
   hostId,
-  onAction,
-  actionInProgress
+  observedAt,
+  onRequestAction
 }: {
   process: ProcessEventData;
   hostId: string;
-  onAction: (alertId: string, actionType: string, targetId: string, targetType: string, hostId?: string) => Promise<ActionResult>;
-  actionInProgress: string | null;
+  observedAt: number;
+  onRequestAction: (req: PendingActionRequest) => void;
 }) {
   return (
     <div className="space-y-4">
@@ -117,23 +117,41 @@ function ProcessEventDetails({
         )}
       </div>
 
-      {/* Actions */}
+      {/* Actions: each one opens the confirmation dialog */}
       <div className="flex gap-2 mt-4">
         <button
-          onClick={() => onAction('test', 'terminate', String(process.pid), 'process', hostId)}
-          disabled={actionInProgress === `terminate-${process.pid}`}
-          className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 rounded-lg font-medium transition-colors disabled:opacity-50"
+          onClick={() =>
+            onRequestAction({
+              // The event is not an alert: "test" tells the server so.
+              alertId: 'test',
+              actionType: 'terminate',
+              targetId: String(process.pid),
+              targetType: 'process',
+              hostId,
+              processName: process.name,
+              // When the process was seen. The endpoint refuses to terminate
+              // a process created after it, which would be a recycled PID.
+              notAfter: observedAt,
+              allowQuarantineImage: true,
+            })
+          }
+          className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 rounded-lg font-medium transition-colors"
         >
-          {actionInProgress === `terminate-${process.pid}` ? (
-            <RefreshCw className="w-4 h-4 animate-spin" />
-          ) : (
-            <Skull className="w-4 h-4" />
-          )}
+          <Skull className="w-4 h-4" />
           Terminar Proceso
         </button>
         <button
-          onClick={() => onAction('test', 'quarantine', process.path || '', 'file', hostId)}
-          disabled={actionInProgress === `quarantine-${process.path}` || !process.path}
+          onClick={() =>
+            onRequestAction({
+              alertId: 'test',
+              actionType: 'quarantine',
+              targetId: process.path,
+              targetType: 'file',
+              hostId,
+              processName: process.name,
+            })
+          }
+          disabled={!process.path}
           className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-orange-600 hover:bg-orange-700 rounded-lg font-medium transition-colors disabled:opacity-50"
         >
           <FileLock className="w-4 h-4" />
@@ -147,13 +165,11 @@ function ProcessEventDetails({
 function NetworkEventDetails({
   network,
   hostId,
-  onAction,
-  actionInProgress
+  onRequestAction
 }: {
   network: NetworkEventData;
   hostId: string;
-  onAction: (alertId: string, actionType: string, targetId: string, targetType: string, hostId?: string) => Promise<ActionResult>;
-  actionInProgress: string | null;
+  onRequestAction: (req: PendingActionRequest) => void;
 }) {
   return (
     <div className="space-y-4">
@@ -200,18 +216,23 @@ function NetworkEventDetails({
         </div>
       )}
 
-      {/* Actions */}
+      {/* Actions: it opens the confirmation dialog */}
       <div className="flex gap-2 mt-4">
         <button
-          onClick={() => onAction('test', 'block', network.remoteAddress, 'network', hostId)}
-          disabled={actionInProgress === `block-${network.remoteAddress}`}
-          className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 rounded-lg font-medium transition-colors disabled:opacity-50"
+          onClick={() =>
+            onRequestAction({
+              // The event is not an alert: "test" tells the server so.
+              alertId: 'test',
+              actionType: 'block',
+              targetId: network.remoteAddress,
+              targetType: 'network',
+              hostId,
+              processName: network.processName,
+            })
+          }
+          className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-red-600 hover:bg-red-700 rounded-lg font-medium transition-colors"
         >
-          {actionInProgress === `block-${network.remoteAddress}` ? (
-            <RefreshCw className="w-4 h-4 animate-spin" />
-          ) : (
-            <Ban className="w-4 h-4" />
-          )}
+          <Ban className="w-4 h-4" />
           Bloquear IP
         </button>
       </div>
