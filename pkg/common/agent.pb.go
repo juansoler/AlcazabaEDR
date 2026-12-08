@@ -1236,7 +1236,7 @@ const file_pkg_common_agent_proto_rawDesc = "" +
 	"\x12EVENT_TYPE_PROCESS\x10\x01\x12\x16\n" +
 	"\x12EVENT_TYPE_NETWORK\x10\x02\x12\x17\n" +
 	"\x13EVENT_TYPE_RESOURCE\x10\x03\x12\x13\n" +
-	"\x0fEVENT_TYPE_HASH\x10\x042\xa7\x02\n" +
+	"\x0fEVENT_TYPE_HASH\x10\x042\xec\x02\n" +
 	"\fAgentService\x12)\n" +
 	"\x06Stream\x12\f.agent.Event\x1a\r.agent.Action(\x010\x01\x127\n" +
 	"\n" +
@@ -1244,7 +1244,8 @@ const file_pkg_common_agent_proto_rawDesc = "" +
 	"\n" +
 	"GetActions\x12\x18.agent.AgentRegistration\x1a\r.agent.Action0\x01\x12=\n" +
 	"\bRegister\x12\x18.agent.AgentRegistration\x1a\x17.agent.RegisterResponse\x12;\n" +
-	"\rSendHeartbeat\x12\x10.agent.Heartbeat\x1a\x18.agent.HeartbeatResponseB\x15Z\x13sentinel/pkg/commonb\x06proto3"
+	"\rSendHeartbeat\x12\x10.agent.Heartbeat\x1a\x18.agent.HeartbeatResponse\x12C\n" +
+	"\x12ReportActionResult\x12\x13.agent.ActionResult\x1a\x18.agent.HeartbeatResponseB\x15Z\x13sentinel/pkg/commonb\x06proto3"
 
 var (
 	file_pkg_common_agent_proto_rawDescOnce sync.Once
@@ -1290,13 +1291,15 @@ var file_pkg_common_agent_proto_depIdxs = []int32{
 	6,  // 9: agent.AgentService.GetActions:input_type -> agent.AgentRegistration
 	6,  // 10: agent.AgentService.Register:input_type -> agent.AgentRegistration
 	7,  // 11: agent.AgentService.SendHeartbeat:input_type -> agent.Heartbeat
-	8,  // 12: agent.AgentService.Stream:output_type -> agent.Action
-	10, // 13: agent.AgentService.SendEvents:output_type -> agent.SendEventsResponse
-	8,  // 14: agent.AgentService.GetActions:output_type -> agent.Action
-	11, // 15: agent.AgentService.Register:output_type -> agent.RegisterResponse
-	12, // 16: agent.AgentService.SendHeartbeat:output_type -> agent.HeartbeatResponse
-	12, // [12:17] is the sub-list for method output_type
-	7,  // [7:12] is the sub-list for method input_type
+	9,  // 12: agent.AgentService.ReportActionResult:input_type -> agent.ActionResult
+	8,  // 13: agent.AgentService.Stream:output_type -> agent.Action
+	10, // 14: agent.AgentService.SendEvents:output_type -> agent.SendEventsResponse
+	8,  // 15: agent.AgentService.GetActions:output_type -> agent.Action
+	11, // 16: agent.AgentService.Register:output_type -> agent.RegisterResponse
+	12, // 17: agent.AgentService.SendHeartbeat:output_type -> agent.HeartbeatResponse
+	12, // 18: agent.AgentService.ReportActionResult:output_type -> agent.HeartbeatResponse
+	13, // [13:19] is the sub-list for method output_type
+	7,  // [7:13] is the sub-list for method input_type
 	7,  // [7:7] is the sub-list for extension type_name
 	7,  // [7:7] is the sub-list for extension extendee
 	0,  // [0:7] is the sub-list for field type_name

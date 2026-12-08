@@ -11,6 +11,6 @@ func NewYaraScanner(_ string) (Scanner, error) {
 	return &stubScanner{}, nil
 }
 
-func (s *stubScanner) Enabled() bool                                       { return false }
+func (s *stubScanner) Enabled() bool                                         { return false }
 func (s *stubScanner) ScanFile(_ context.Context, _ string) ([]Match, error) { return nil, nil }
-func (s *stubScanner) Close() error                                        { return nil }
+func (s *stubScanner) Close() error                                          { return nil }

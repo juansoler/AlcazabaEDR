@@ -19,9 +19,9 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	AgentService_Stream_FullMethodName        = "/agent.AgentService/Stream"
-	AgentService_SendEvents_FullMethodName    = "/agent.AgentService/SendEvents"
-	AgentService_GetActions_FullMethodName    = "/agent.AgentService/GetActions"
+	AgentService_Stream_FullMethodName             = "/agent.AgentService/Stream"
+	AgentService_SendEvents_FullMethodName         = "/agent.AgentService/SendEvents"
+	AgentService_GetActions_FullMethodName         = "/agent.AgentService/GetActions"
 	AgentService_Register_FullMethodName           = "/agent.AgentService/Register"
 	AgentService_SendHeartbeat_FullMethodName      = "/agent.AgentService/SendHeartbeat"
 	AgentService_ReportActionResult_FullMethodName = "/agent.AgentService/ReportActionResult"
