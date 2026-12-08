@@ -65,21 +65,6 @@ export function AgentsView({
               <button
                 onClick={(e) => {
                   e.stopPropagation();
-                  onIsolate(agent.hostId);
-                }}
-                disabled={actionInProgress === `isolate-${agent.hostId}`}
-                className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-red-900/50 border border-red-800 rounded-lg text-red-400 hover:bg-red-900/70 transition-colors disabled:opacity-50"
-              >
-                {actionInProgress === `isolate-${agent.hostId}` ? (
-                  <RefreshCw className="w-4 h-4 animate-spin" />
-                ) : (
-                  <ShieldX className="w-4 h-4" />
-                )}
-                Aislar
-              </button>
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
                   onAgentClick(agent);
                 }}
                 className="flex-1 flex items-center justify-center gap-2 px-3 py-2 bg-slate-800 border border-slate-600 rounded-lg text-slate-300 hover:bg-slate-700 transition-colors"

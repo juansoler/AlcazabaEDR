@@ -137,6 +137,9 @@ service AgentService {
     
     // Send heartbeat
     rpc SendHeartbeat(Heartbeat) returns (HeartbeatResponse);
+
+    // Report the outcome of an action executed on the endpoint
+    rpc ReportActionResult(ActionResult) returns (HeartbeatResponse);
 }
 
 // Response messages

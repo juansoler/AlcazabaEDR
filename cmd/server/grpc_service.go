@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
 	pb "sentinel/pkg/common"
@@ -17,6 +19,7 @@ import (
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/pipeline"
+	"sentinel/pkg/server/reputation"
 	"sentinel/pkg/server/storage"
 	"sentinel/pkg/server/storage/postgres"
 )
@@ -111,6 +114,8 @@ type Server struct {
 	eventPipeline   *pipeline.Pipeline
 	eventCount      atomic.Int64
 	threatIntel     *enrichment.ThreatIntelWorker
+	knownHashes     *detection.KnownHashStore
+	hashReputation  *reputation.Service
 	findingsMu      sync.Mutex
 	findings        map[string]time.Time // host|address -> when it was last reported
 
@@ -121,6 +126,28 @@ type Server struct {
 	ingest       *ingest.Service
 	alertService *detection.AlertService
 	pg           *postgres.Client
+	onActionRes  func(*pb.ActionResult)
+}
+
+// verifyAgentIdentity ensures that when an agent connects with a per-host mTLS
+// certificate (CN != "sentinel-agent"), the claimed hostID matches the cert CN.
+func verifyAgentIdentity(ctx context.Context, hostID string) error {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.AuthInfo == nil {
+		return nil
+	}
+	tlsInfo, ok := p.AuthInfo.(credentials.TLSInfo)
+	if !ok || len(tlsInfo.State.VerifiedChains) == 0 || len(tlsInfo.State.VerifiedChains[0]) == 0 {
+		return nil
+	}
+	cn := tlsInfo.State.VerifiedChains[0][0].Subject.CommonName
+	if cn == "" || cn == "sentinel-agent" {
+		return nil
+	}
+	if cn != hostID {
+		return status.Errorf(codes.PermissionDenied, "host_id %q does not match mTLS certificate CN %q", hostID, cn)
+	}
+	return nil
 }
 
 // processEvent hands the event to the ingest service and, when an alert was
@@ -138,6 +165,25 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 	// so they only concern the addresses behind alerts.
 	if result.Alerted() && result.Normalized != nil && result.Normalized.Network != nil {
 		s.queueThreatIntel(event.HostId, event.EventId, result.Normalized.Network.DstIP)
+	}
+
+	if s.hashReputation != nil && result.Normalized != nil && !result.Duplicate {
+		var sha, path string
+		if result.Normalized.Process != nil && result.Normalized.Process.Hash != "" {
+			sha = result.Normalized.Process.Hash
+			path = result.Normalized.Process.Path
+		} else if result.Normalized.Hash != nil && result.Normalized.Hash.SHA256 != "" {
+			sha = result.Normalized.Hash.SHA256
+			path = result.Normalized.Hash.FilePath
+		}
+		if sha != "" && (s.knownHashes == nil || !s.knownHashes.IsKnownGood(sha)) {
+			s.hashReputation.Enqueue(reputation.LookupRequest{
+				HostID:   event.HostId,
+				EventID:  event.EventId,
+				FilePath: path,
+				SHA256:   sha,
+			})
+		}
 	}
 }
 
@@ -291,6 +337,19 @@ func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.Hear
 		}
 	}
 
+	return &pb.HeartbeatResponse{
+		Success:   true,
+		Timestamp: time.Now().Unix(),
+	}, nil
+}
+
+func (s *Server) ReportActionResult(ctx context.Context, req *pb.ActionResult) (*pb.HeartbeatResponse, error) {
+	if req != nil {
+		log.Printf("Action result from agent: action_id=%s success=%v err=%q", req.ActionId, req.Success, req.ErrorMessage)
+		if s.onActionRes != nil {
+			s.onActionRes(req)
+		}
+	}
 	return &pb.HeartbeatResponse{
 		Success:   true,
 		Timestamp: time.Now().Unix(),

@@ -22,8 +22,9 @@ const (
 	AgentService_Stream_FullMethodName        = "/agent.AgentService/Stream"
 	AgentService_SendEvents_FullMethodName    = "/agent.AgentService/SendEvents"
 	AgentService_GetActions_FullMethodName    = "/agent.AgentService/GetActions"
-	AgentService_Register_FullMethodName      = "/agent.AgentService/Register"
-	AgentService_SendHeartbeat_FullMethodName = "/agent.AgentService/SendHeartbeat"
+	AgentService_Register_FullMethodName           = "/agent.AgentService/Register"
+	AgentService_SendHeartbeat_FullMethodName      = "/agent.AgentService/SendHeartbeat"
+	AgentService_ReportActionResult_FullMethodName = "/agent.AgentService/ReportActionResult"
 )
 
 // AgentServiceClient is the client API for AgentService service.
@@ -42,6 +43,8 @@ type AgentServiceClient interface {
 	Register(ctx context.Context, in *AgentRegistration, opts ...grpc.CallOption) (*RegisterResponse, error)
 	// Send heartbeat
 	SendHeartbeat(ctx context.Context, in *Heartbeat, opts ...grpc.CallOption) (*HeartbeatResponse, error)
+	// Report the outcome of an action executed on the endpoint
+	ReportActionResult(ctx context.Context, in *ActionResult, opts ...grpc.CallOption) (*HeartbeatResponse, error)
 }
 
 type agentServiceClient struct {
@@ -117,6 +120,16 @@ func (c *agentServiceClient) SendHeartbeat(ctx context.Context, in *Heartbeat, o
 	return out, nil
 }
 
+func (c *agentServiceClient) ReportActionResult(ctx context.Context, in *ActionResult, opts ...grpc.CallOption) (*HeartbeatResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(HeartbeatResponse)
+	err := c.cc.Invoke(ctx, AgentService_ReportActionResult_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 // AgentServiceServer is the server API for AgentService service.
 // All implementations must embed UnimplementedAgentServiceServer
 // for forward compatibility.
@@ -133,6 +146,8 @@ type AgentServiceServer interface {
 	Register(context.Context, *AgentRegistration) (*RegisterResponse, error)
 	// Send heartbeat
 	SendHeartbeat(context.Context, *Heartbeat) (*HeartbeatResponse, error)
+	// Report the outcome of an action executed on the endpoint
+	ReportActionResult(context.Context, *ActionResult) (*HeartbeatResponse, error)
 	mustEmbedUnimplementedAgentServiceServer()
 }
 
@@ -157,6 +172,9 @@ func (UnimplementedAgentServiceServer) Register(context.Context, *AgentRegistrat
 }
 func (UnimplementedAgentServiceServer) SendHeartbeat(context.Context, *Heartbeat) (*HeartbeatResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method SendHeartbeat not implemented")
+}
+func (UnimplementedAgentServiceServer) ReportActionResult(context.Context, *ActionResult) (*HeartbeatResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReportActionResult not implemented")
 }
 func (UnimplementedAgentServiceServer) mustEmbedUnimplementedAgentServiceServer() {}
 func (UnimplementedAgentServiceServer) testEmbeddedByValue()                      {}
@@ -240,6 +258,24 @@ func _AgentService_SendHeartbeat_Handler(srv interface{}, ctx context.Context, d
 	return interceptor(ctx, in, info, handler)
 }
 
+func _AgentService_ReportActionResult_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ActionResult)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(AgentServiceServer).ReportActionResult(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: AgentService_ReportActionResult_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(AgentServiceServer).ReportActionResult(ctx, req.(*ActionResult))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 // AgentService_ServiceDesc is the grpc.ServiceDesc for AgentService service.
 // It's only intended for direct use with grpc.RegisterService,
 // and not to be introspected or modified (even as a copy)
@@ -254,6 +290,10 @@ var AgentService_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "SendHeartbeat",
 			Handler:    _AgentService_SendHeartbeat_Handler,
+		},
+		{
+			MethodName: "ReportActionResult",
+			Handler:    _AgentService_ReportActionResult_Handler,
 		},
 	},
 	Streams: []grpc.StreamDesc{

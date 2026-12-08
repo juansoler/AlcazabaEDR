@@ -147,7 +147,7 @@ func (c *ThreatFoxClient) FetchIOCs(ctx context.Context) ([]IOC, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<20))
 	if err != nil {
 		cErr := fmt.Errorf("threatfox: reading the feed: %w", err)
 		c.cacheErr = cErr

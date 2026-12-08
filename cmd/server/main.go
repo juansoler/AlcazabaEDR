@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"fmt"
 	"log"
 	"net"
@@ -27,6 +28,7 @@ import (
 	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/notify"
 	"sentinel/pkg/server/pipeline"
+	"sentinel/pkg/server/reputation"
 	"sentinel/pkg/server/response"
 	"sentinel/pkg/server/storage"
 	"sentinel/pkg/server/storage/postgres"
@@ -195,6 +197,28 @@ func main() {
 		log.Println("Threat intel enrichment disabled (no source configured)")
 	}
 
+	knownHashes := detection.NewKnownHashStore()
+	if knownPath := strings.TrimSpace(os.Getenv("KNOWN_GOOD_HASHES_FILE")); knownPath != "" {
+		if loaded, err := knownHashes.LoadFromFile(knownPath); err != nil {
+			log.Printf("WARNING: failed to load known-good hashes from %s: %v", knownPath, err)
+		} else {
+			log.Printf("Known-good hash baseline loaded: %d hashes from %s", loaded, knownPath)
+		}
+	}
+
+	var hashProviders []reputation.Provider
+	if os.Getenv("HASH_REPUTATION_ENABLED") == "true" {
+		if os.Getenv("CIRCL_HASHLOOKUP_ENABLED") != "false" {
+			hashProviders = append(hashProviders, reputation.NewCIRCLProvider("", nil))
+		}
+		if cfg.AbuseCHAuthKey != "" {
+			hashProviders = append(hashProviders, reputation.NewMalwareBazaarProvider("", cfg.AbuseCHAuthKey, nil))
+		}
+		if vtKey := strings.TrimSpace(os.Getenv("VIRUSTOTAL_API_KEY")); vtKey != "" {
+			hashProviders = append(hashProviders, reputation.NewVirusTotalProvider("", vtKey, 5, nil))
+		}
+	}
+
 	// Create gRPC server
 	grpcServer := grpc.NewServer()
 	streamManager := NewAgentStreamManager()
@@ -208,7 +232,37 @@ func main() {
 		agents:          make(map[string]*AgentInfo),
 		eventPipeline:   eventPipeline,
 		threatIntel:     threatIntelWorker,
+		knownHashes:     knownHashes,
 		pg:              pgClient,
+	}
+
+	var hashReputation *reputation.Service
+	if len(hashProviders) > 0 {
+		hashReputation = reputation.NewService(hashProviders, 6*time.Hour, func(req reputation.LookupRequest, v reputation.Verdict) {
+			alert := detection.Alert{
+				ID:              fmt.Sprintf("rep_%s_%s_%d", v.Source, req.HostID, time.Now().UnixNano()),
+				RuleID:          "reputation/" + v.Source,
+				RuleTitle:       fmt.Sprintf("Malicious file hash (%s)", v.Source),
+				Severity:        "high",
+				Description:     fmt.Sprintf("File %q (SHA-256 %s) flagged by %s (family=%q, detections=%d).", req.FilePath, req.SHA256, v.Source, v.Family, v.Detections),
+				HostID:          req.HostID,
+				EventID:         req.EventID,
+				Timestamp:       time.Now(),
+				Category:        "file",
+				Tags:            []string{"reputation", v.Source},
+				Status:          "new",
+				Score:           85,
+				DetectionMethod: "file_reputation",
+				DetectionType:   "file_hash",
+				Engine:          v.Source,
+				Source:          v.Source,
+				IOCType:         "file",
+				IOCValue:        req.SHA256,
+			}
+			server.publishAlert(context.Background(), &alert)
+		})
+		server.hashReputation = hashReputation
+		log.Printf("File hash reputation enabled (%d providers)", len(hashProviders))
 	}
 
 	var notifier *notify.SMTPNotifier
@@ -248,6 +302,40 @@ func main() {
 						alert.ID, rule.Name, mode, rule.Actions)
 				}
 			}
+			// Push an immediate endpoint notification for critical/high alerts so the user can react fast.
+			if strings.EqualFold(alert.Severity, "critical") || strings.EqualFold(alert.Severity, "high") {
+				pidStr := ""
+				procName := ""
+				if alert.EventData != nil {
+					if p, ok := alert.EventData["pid"]; ok {
+						pidStr = fmt.Sprintf("%v", p)
+					}
+					if n, ok := alert.EventData["name"]; ok {
+						procName = fmt.Sprintf("%v", n)
+					} else if n, ok := alert.EventData["process_name"]; ok {
+						procName = fmt.Sprintf("%v", n)
+					}
+				}
+				switch strings.ToLower(filepath.Base(procName)) {
+				case "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe":
+					return
+				}
+				payload, _ := json.Marshal(map[string]string{
+					"target_id":    alert.HostID,
+					"target_type":  "host",
+					"alert_id":     alert.ID,
+					"title":        alert.RuleTitle,
+					"description":  alert.Description,
+					"severity":     alert.Severity,
+					"process_name": procName,
+					"pid":          pidStr,
+				})
+				_ = streamManager.SendAction(alert.HostID, &pb.Action{
+					ActionId:   fmt.Sprintf("notify_%d", time.Now().UnixNano()),
+					ActionType: "notify",
+					Parameters: payload,
+				})
+			}
 		},
 	})
 	if err != nil {
@@ -277,6 +365,9 @@ func main() {
 	if threatFoxClient != nil {
 		go refreshThreatFoxIOCs(threatIntelCtx, threatFoxClient, cfg.ThreatFoxRefresh)
 	}
+	if hashReputation != nil {
+		go hashReputation.Start(threatIntelCtx)
+	}
 
 	// Start gRPC server
 	go func() {
@@ -304,6 +395,9 @@ func main() {
 
 	// Threat response endpoints (quarantine, allowlist, actions)
 	responseServer := NewResponseServer(chClient, "data", streamManager, actionManager)
+	responseServer.knownHashes = knownHashes
+	responseServer.wsHub = wsHub
+	server.onActionRes = responseServer.HandleActionResult
 
 	// Agent deployment endpoints (install scripts, binaries, certs)
 	deployServer := NewDeployServer(cfg.DeployDir, cfg.MTLSCertDir, cfg.GRPCPort, tlsEnabled)

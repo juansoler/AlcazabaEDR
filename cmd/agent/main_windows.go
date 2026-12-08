@@ -14,6 +14,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unsafe"
 
 	"github.com/getlantern/systray"
 	"golang.org/x/sys/windows"
@@ -275,4 +276,68 @@ func unisolateHost() actionResult {
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name).Run()
 	}
 	return actionOK("host isolation removed")
+}
+
+var (
+	procMessageBoxW                = windows.NewLazySystemDLL("user32.dll").NewProc("MessageBoxW")
+	procWTSGetActiveConsoleSession = windows.NewLazySystemDLL("kernel32.dll").NewProc("WTSGetActiveConsoleSessionId")
+	procWTSSendMessageW            = windows.NewLazySystemDLL("wtsapi32.dll").NewProc("WTSSendMessageW")
+)
+
+// platformNotifyThreat shows an interactive alert dialog on the active user
+// desktop session (works both when running interactively and as SYSTEM/Task Scheduler).
+func platformNotifyThreat(title, description, severity, processName, pid string) {
+	if title == "" {
+		title = "Amenaza detectada"
+	}
+	header := fmt.Sprintf("Sentinel EDR - Alerta %s", strings.ToUpper(severity))
+	body := fmt.Sprintf("%s\n\n%s", title, description)
+	if processName != "" || pid != "" {
+		body += fmt.Sprintf("\n\nProceso: %s (PID: %s)", processName, pid)
+	}
+
+	const (
+		mbOK          = 0x00000000
+		mbYesNo       = 0x00000004
+		mbIconWarning = 0x00000030
+		mbSystemModal = 0x00001000
+		mbSetFg       = 0x00010000
+		mbTopMost     = 0x00040000
+		idYes         = 6
+	)
+
+	flags := uintptr(mbIconWarning | mbSystemModal | mbSetFg | mbTopMost)
+	if pid != "" {
+		body += "\n\n¿Deseas TERMINAR este proceso ahora mismo?"
+		flags |= mbYesNo
+	} else {
+		flags |= mbOK
+	}
+
+	titlePtr, _ := windows.UTF16PtrFromString(header)
+	bodyPtr, _ := windows.UTF16PtrFromString(body)
+
+	var response uint32
+	sessionID, _, _ := procWTSGetActiveConsoleSession.Call()
+	ok, _, _ := procWTSSendMessageW.Call(
+		0, // WTS_CURRENT_SERVER_HANDLE
+		sessionID,
+		uintptr(unsafe.Pointer(titlePtr)),
+		uintptr(len(header)*2),
+		uintptr(unsafe.Pointer(bodyPtr)),
+		uintptr(len(body)*2),
+		flags,
+		0, // wait indefinitely for user response
+		uintptr(unsafe.Pointer(&response)),
+		1, // bWait = TRUE
+	)
+	if ok == 0 {
+		ret, _, _ := procMessageBoxW.Call(0, uintptr(unsafe.Pointer(bodyPtr)), uintptr(unsafe.Pointer(titlePtr)), flags)
+		response = uint32(ret)
+	}
+
+	if pid != "" && response == idYes {
+		res := terminateTree(ActionParameters{TargetID: pid, TargetType: "process"})
+		log.Printf("user-triggered termination for PID %s: success=%v msg=%s", pid, res.Success, res.Message)
+	}
 }

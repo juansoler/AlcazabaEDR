@@ -71,6 +71,19 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 				Timestamp:     now,
 			}},
 		}, true
+	case *collectors.HashData:
+		return &pb.Event{
+			EventId:   eventID("hash"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:  d.FilePath,
+				Sha256:    d.SHA256,
+				FileSize:  d.FileSize,
+				Timestamp: d.Timestamp,
+			}},
+		}, true
 	}
 
 	return nil, false
@@ -85,9 +98,11 @@ func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
 	processes := collectors.NewProcessCollector()
 	connections := collectors.NewNetworkCollector()
 	connections.SetProcessLookup(processes)
+	files := collectors.NewFileWatcher()
 
 	go processes.Start(ctx, items)
 	go connections.Start(ctx, items)
+	go files.Start(ctx, items)
 
 	pumpEvents(ctx, items, hostID, buffer)
 }

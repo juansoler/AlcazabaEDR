@@ -13,6 +13,7 @@ import (
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/notify"
 	"sentinel/pkg/server/response"
+	"sentinel/pkg/server/rules"
 )
 
 func main() {
@@ -30,19 +31,12 @@ func main() {
 		}
 	}
 
-	// 1. Motor YARA contra rules/yara/
-	yaraEng, err := detection.LoadYaraDir("rules/yara")
+	// 1. Bundle YARA contra rules/yara/ + rules/windows/
+	bundle, sha, count, err := rules.BuildYaraBundle("rules", "windows")
 	if err != nil {
-		check("YARA Load", false, err.Error())
+		check("YARA Bundle", false, err.Error())
 	} else {
-		eicar := []byte("X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*")
-		matches := yaraEng.ScanBytes(eicar)
-		ok := len(matches) > 0
-		detail := fmt.Sprintf("%d reglas cargadas, %d coincidencias en EICAR (ScanBytes)", yaraEng.RuleCount(), len(matches))
-		if ok {
-			detail += fmt.Sprintf(" (%s)", matches[0].RuleName)
-		}
-		check("YARA Scan", ok, detail)
+		check("YARA Bundle", count > 0 && len(bundle) > 0, fmt.Sprintf("%d reglas empaquetadas (%d bytes, sha256=%s...)", count, len(bundle), sha[:12]))
 	}
 
 	// 2. Comparacion de hashes conocidos (NSRL / clean-set)

@@ -25,6 +25,12 @@ type ActionParameters struct {
 	NotAfter int64 `json:"not_after,omitempty"`
 	// QuarantineImage quarantines the executable after a kill.
 	QuarantineImage bool `json:"quarantine_image,omitempty"`
+	// Notification fields for endpoint user alerts.
+	Title       string `json:"title,omitempty"`
+	Description string `json:"description,omitempty"`
+	Severity    string `json:"severity,omitempty"`
+	ProcessName string `json:"process_name,omitempty"`
+	PID         string `json:"pid,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -52,6 +58,7 @@ var supportedActions = map[string]bool{
 	"allow":      true,
 	"isolate":    true,
 	"unisolate":  true,
+	"notify":     true,
 }
 
 // parseAction validates an action and decodes its parameters.
@@ -101,6 +108,8 @@ func executeAction(action *pb.Action) actionResult {
 		return isolateHost(params.TargetID)
 	case "unisolate":
 		return unisolateHost()
+	case "notify":
+		return notifyThreatUser(params)
 	}
 	return actionFail("unsupported action type %q", action.ActionType)
 }
@@ -210,6 +219,17 @@ func appendAllowlist(allowlistDir, value string) (bool, error) {
 	defer f.Close()
 	_, err = f.WriteString(value + "\n")
 	return true, err
+}
+
+// notifyThreatUser displays a native alert prompt on the endpoint so the user
+// can react immediately (e.g. terminate the offending process).
+func notifyThreatUser(params ActionParameters) actionResult {
+	pid := strings.TrimSpace(params.PID)
+	if pid == "" && params.TargetType == "process" {
+		pid = params.TargetID
+	}
+	go platformNotifyThreat(params.Title, params.Description, params.Severity, params.ProcessName, pid)
+	return actionOK("notification displayed on endpoint")
 }
 
 // isWithin reports whether path is located inside dir.

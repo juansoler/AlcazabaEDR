@@ -132,8 +132,8 @@ function ProcessEventDetails({
           Terminar Proceso
         </button>
         <button
-          onClick={() => onAction('test', 'quarantine', process.hash || '', 'file', hostId)}
-          disabled={actionInProgress === `quarantine-${process.hash}` || !process.hash}
+          onClick={() => onAction('test', 'quarantine', process.path || '', 'file', hostId)}
+          disabled={actionInProgress === `quarantine-${process.path}` || !process.path}
           className="flex-1 flex items-center justify-center gap-2 px-4 py-2 bg-orange-600 hover:bg-orange-700 rounded-lg font-medium transition-colors disabled:opacity-50"
         >
           <FileLock className="w-4 h-4" />

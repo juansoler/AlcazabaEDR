@@ -27,6 +27,7 @@ export interface Agent {
   status: string;
   lastHeartbeat: number;
   registeredAt: number;
+  streamConnected?: boolean;
   metadata?: Record<string, string>;
 }
 
@@ -34,7 +35,7 @@ export interface Alert {
   id: string;
   ruleId: string;
   ruleTitle: string;
-  severity: 'critical' | 'high' | 'medium' | 'low';
+  severity: 'critical' | 'high' | 'medium' | 'low' | 'informational';
   description: string;
   hostId: string;
   timestamp: number;
@@ -42,7 +43,8 @@ export interface Alert {
   category?: string;
   tags?: string[];
   score?: number;
-  status?: string;
+  status?: 'new' | 'mitigated' | 'resolved' | 'dismissed' | string;
+  resolution?: string;
   detectionType?: string;
   detectionRule?: string;
   detectionMethod?: string;
@@ -196,10 +198,32 @@ export interface AllowlistEntry {
   enabled: boolean;
 }
 
+export type ActionBackendStatus =
+  | 'completed'
+  | 'sent'
+  | 'dry_run'
+  | 'pending_approval'
+  | 'no_agent'
+  | 'disabled'
+  | 'failed'
+  | 'error';
+
 export interface ActionResult {
-  status: 'success' | 'error' | 'queued';
+  status: ActionBackendStatus;
   message: string;
   actionId?: string;
+  hostId?: string;
+}
+
+export interface PendingActionRequest {
+  alertId: string;
+  actionType: 'terminate' | 'quarantine' | 'block' | 'allow';
+  targetId: string;
+  targetType: 'process' | 'file' | 'network';
+  hostId?: string;
+  processName?: string;
+  ruleTitle?: string;
+  allowQuarantineImage?: boolean;
 }
 
 export interface Notification {

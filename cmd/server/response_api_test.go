@@ -120,3 +120,32 @@ func TestExecuteAction_RejectsUnsupportedAction(t *testing.T) {
 		t.Fatalf("status = %d, want 400", w.Code)
 	}
 }
+
+func TestExecuteAction_ConfirmedBypassesDryRunAndWaitsForAgentResult(t *testing.T) {
+	rs, _ := newTestResponseServer(t)
+	stream := &fakeAgentStream{}
+	rs.streamManager = NewAgentStreamManager()
+	rs.streamManager.RegisterStream("host-1", stream)
+
+	go func() {
+		for len(stream.sent) == 0 {
+			// wait briefly for SendAction
+		}
+		rs.HandleActionResult(&pb.ActionResult{
+			ActionId: stream.sent[0].ActionId,
+			Success:  true,
+			Result:   []byte("terminated 1 process(es): malware.exe(1234)"),
+		})
+	}()
+
+	_, w := postAction(t, rs, `{"action_type":"terminate","target_id":"1234","target_type":"process","confirmed":true}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"completed"`) {
+		t.Errorf("expected status completed, got %s", w.Body.String())
+	}
+	if len(stream.sent) != 1 || stream.sent[0].DryRun {
+		t.Fatalf("expected non-dry-run action sent to agent, got %+v", stream.sent)
+	}
+}

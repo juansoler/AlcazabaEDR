@@ -18,7 +18,57 @@ export const COLORS = {
   border: '#334155',
 };
 
-export const SEVERITY_ORDER: Record<string, number> = { critical: 0, high: 1, medium: 2, low: 3 };
+export const SEVERITY_ORDER: Record<string, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+  informational: 4,
+  info: 4,
+};
+
+export function formatActionFeedback(status: string, message?: string): string {
+  const raw = (message || '').trim();
+  const lower = raw.toLowerCase();
+
+  if (status === 'completed') {
+    if (lower.includes('terminated')) {
+      return `Proceso terminado en el endpoint (${raw})`;
+    }
+    if (lower.includes('quarantined')) {
+      return `Archivo puesto en cuarentena (${raw})`;
+    }
+    if (lower.includes('blocked')) {
+      return `Conexión/IP bloqueada en el firewall (${raw})`;
+    }
+    return raw || 'Acción completada en el endpoint';
+  }
+  if (status === 'sent') {
+    return 'Orden enviada al agente; esperando confirmación del endpoint.';
+  }
+  if (status === 'dry_run') {
+    return `Modo simulación (Dry-Run): no se ejecutó ningún cambio real. ${raw}`;
+  }
+  if (status === 'pending_approval') {
+    return 'La acción requiere aprobación manual del operador.';
+  }
+  if (status === 'no_agent') {
+    return 'El agente no tiene un stream gRPC activo en este momento (verifica que esté conectado).';
+  }
+  if (status === 'disabled') {
+    return 'El gestor de acciones está deshabilitado en el servidor.';
+  }
+  if (lower.includes('not running')) {
+    return 'El proceso ya no está en ejecución en el endpoint.';
+  }
+  if (lower.includes('protected system process')) {
+    return 'Operación denegada: el proceso es un proceso protegido del sistema.';
+  }
+  if (lower.includes('pid reused')) {
+    return 'Operación denegada por seguridad: el PID fue reutilizado por otro proceso más reciente.';
+  }
+  return raw || 'Error al ejecutar la acción';
+}
 
 export function formatTimestamp(timestamp: number): string {
   return new Date(timestamp).toLocaleString('es-ES', {

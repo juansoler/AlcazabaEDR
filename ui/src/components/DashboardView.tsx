@@ -1,12 +1,12 @@
 import {
   Server, Activity, AlertTriangle, Shield, TrendingUp,
-  AlertCircle, ChevronRight
+  Flame, ChevronRight, CheckCircle2
 } from 'lucide-react';
 import {
   PieChart, Pie, AreaChart, Area, XAxis, YAxis, CartesianGrid,
   Tooltip, Legend, ResponsiveContainer, Cell
 } from 'recharts';
-import type { Agent, Alert, DashboardStats } from '@/lib/types';
+import type { Agent, Alert, DashboardStats, PendingActionRequest } from '@/lib/types';
 import { StatCard } from './StatCard';
 import { AlertRow } from './AlertRow';
 
@@ -16,6 +16,7 @@ export function DashboardView({
   alerts,
   pieData,
   onAlertClick,
+  onQuickAction,
   onViewAll
 }: {
   stats: DashboardStats | null;
@@ -23,8 +24,15 @@ export function DashboardView({
   alerts: Alert[];
   pieData: { name: string; value: number; color: string }[];
   onAlertClick: (alert: Alert) => void;
+  onQuickAction: (req: PendingActionRequest) => void;
   onViewAll: () => void;
 }) {
+  const urgentActive = alerts.filter(
+    a => (a.severity === 'critical' || a.severity === 'high') && (!a.status || a.status === 'new')
+  );
+  const minorActiveCount = alerts.filter(
+    a => a.severity !== 'critical' && a.severity !== 'high' && (!a.status || a.status === 'new')
+  ).length;
   // Prepare data for charts
   const severityDistribution = pieData;
 
@@ -122,24 +130,45 @@ export function DashboardView({
         </div>
       </div>
 
-      {/* Recent Alerts */}
-      <div className="bg-slate-900 rounded-xl border border-slate-700">
-        <div className="p-4 border-b border-slate-700 flex items-center justify-between">
-          <h3 className="text-lg font-semibold flex items-center gap-2">
-            <AlertCircle className="w-5 h-5 text-red-500" />
-            Alertas Recientes
-          </h3>
+      {/* Urgent Threats Requiring Action */}
+      <div className="bg-slate-900 rounded-xl border border-slate-800 overflow-hidden">
+        <div className="p-4 border-b border-slate-800 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <Flame className="w-5 h-5 text-red-500" />
+            <h3 className="text-lg font-semibold">Amenazas Activas que Requieren Atención</h3>
+            {urgentActive.length > 0 && (
+              <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-red-600 text-white">
+                {urgentActive.length}
+              </span>
+            )}
+          </div>
           <button
             onClick={onViewAll}
             className="text-sm text-emerald-400 hover:text-emerald-300 flex items-center gap-1"
           >
-            Ver todas <ChevronRight className="w-4 h-4" />
+            Ir a triaje <ChevronRight className="w-4 h-4" />
           </button>
         </div>
         <div className="divide-y divide-slate-800">
-          {alerts.slice(0, 5).map(alert => (
-            <AlertRow key={alert.id} alert={alert} onClick={() => onAlertClick(alert)} compact />
+          {urgentActive.slice(0, 6).map(alert => (
+            <AlertRow
+              key={alert.id}
+              alert={alert}
+              onClick={() => onAlertClick(alert)}
+              onQuickAction={onQuickAction}
+            />
           ))}
+          {urgentActive.length === 0 && (
+            <div className="p-8 text-center text-slate-400">
+              <CheckCircle2 className="w-9 h-9 text-emerald-500 mx-auto mb-2 opacity-80" />
+              <p className="font-medium text-slate-200">Sin amenazas críticas ni altas pendientes</p>
+              {minorActiveCount > 0 && (
+                <p className="text-xs text-slate-500 mt-1">
+                  {minorActiveCount} alertas leves en segundo plano (visibles en la pestaña Alertas → Actividad Leve).
+                </p>
+              )}
+            </div>
+          )}
         </div>
       </div>
 

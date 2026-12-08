@@ -214,7 +214,7 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 				}
 				return
 			}
-			go handleAction(action)
+			go handleAction(ctx, client, action)
 		}
 	}()
 
@@ -254,16 +254,34 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 	return cause
 }
 
-// handleAction executes one action and logs its outcome. The result is not
-// reported back to the server yet: the protocol has no RPC for it.
-func handleAction(action *pb.Action) {
+// handleAction executes one action, logs its outcome and reports the result
+// back to the server so operators see whether containment actually succeeded.
+func handleAction(ctx context.Context, client pb.AgentServiceClient, action *pb.Action) {
 	if action == nil {
 		return
 	}
 	result := executeAction(action)
 	if result.Success {
 		log.Printf("action %s (%s) completed: %s", action.ActionId, action.ActionType, result.Message)
+	} else {
+		log.Printf("action %s (%s) failed: %s", action.ActionId, action.ActionType, result.Message)
+	}
+
+	if client == nil || action.ActionId == "" {
 		return
 	}
-	log.Printf("action %s (%s) failed: %s", action.ActionId, action.ActionType, result.Message)
+	reportCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req := &pb.ActionResult{
+		ActionId:  action.ActionId,
+		Success:   result.Success,
+		Result:    []byte(result.Message),
+		Timestamp: time.Now().Unix(),
+	}
+	if !result.Success {
+		req.ErrorMessage = result.Message
+	}
+	if _, err := client.ReportActionResult(reportCtx, req); err != nil {
+		log.Printf("failed to report action %s result: %v", action.ActionId, err)
+	}
 }

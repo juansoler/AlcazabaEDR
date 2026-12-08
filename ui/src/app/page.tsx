@@ -6,11 +6,15 @@ import {
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket
 } from 'lucide-react';
 import type {
-  ActionResult, Agent, Alert, AllowlistEntry, DashboardStats,
-  Notification, QuarantineRecord, SecurityEvent
+  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats,
+  Notification, PendingActionRequest, QuarantineRecord, SecurityEvent
 } from '@/lib/types';
-import { apiFetch } from '@/lib/api';
-import { COLORS, SEVERITY_ORDER } from '@/lib/utils';
+import {
+  apiFetch, normalizeAgent, normalizeAllowlist, normalizeEvent,
+  normalizeQuarantine, normalizeStats
+} from '@/lib/api';
+import { COLORS, SEVERITY_ORDER, formatActionFeedback } from '@/lib/utils';
+import { ConfirmActionModal } from '@/components/modals/ConfirmActionModal';
 import { DashboardView } from '@/components/DashboardView';
 import { AlertsView } from '@/components/AlertsView';
 import { AgentsView } from '@/components/AgentsView';
@@ -39,6 +43,7 @@ export default function SentinelDashboard() {
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<SecurityEvent | null>(null);
   const [consoleAgent, setConsoleAgent] = useState<Agent | null>(null);
+  const [pendingAction, setPendingAction] = useState<PendingActionRequest | null>(null);
 
   // Estado de filtros
   const [severityFilter, setSeverityFilter] = useState<string>('all');
@@ -100,7 +105,7 @@ export default function SentinelDashboard() {
       const response = await apiFetch('/stats');
       if (response.ok) {
         const data = await response.json();
-        setStats(data);
+        setStats(normalizeStats(data));
       }
     } catch (error) {
       console.error('Error fetching stats:', error);
@@ -112,7 +117,7 @@ export default function SentinelDashboard() {
       const response = await apiFetch('/agents');
       if (response.ok) {
         const data = await response.json();
-        setAgents(data.agents || []);
+        setAgents((data.agents || []).map(normalizeAgent));
       }
     } catch (error) {
       console.error('Error fetching agents:', error);
@@ -121,10 +126,12 @@ export default function SentinelDashboard() {
 
   const fetchAlerts = async () => {
     try {
-      const response = await apiFetch('/alerts?limit=100');
+      const response = await apiFetch('/alerts?limit=250');
       if (response.ok) {
         const data = await response.json();
-        setAlerts(data.alerts || []);
+        const nextAlerts: Alert[] = data.alerts || [];
+        setAlerts(nextAlerts);
+        setSelectedAlert(prev => prev ? nextAlerts.find(a => a.id === prev.id) || prev : null);
       }
     } catch (error) {
       console.error('Error fetching alerts:', error);
@@ -136,7 +143,7 @@ export default function SentinelDashboard() {
       const response = await apiFetch('/events?limit=50');
       if (response.ok) {
         const data = await response.json();
-        setEvents(data.events || []);
+        setEvents((data.events || []).map(normalizeEvent));
       }
     } catch (error) {
       console.error('Error fetching events:', error);
@@ -148,7 +155,7 @@ export default function SentinelDashboard() {
       const response = await apiFetch('/quarantine');
       if (response.ok) {
         const data = await response.json();
-        setQuarantine(data.quarantine || []);
+        setQuarantine((data.quarantine || []).map(normalizeQuarantine));
       }
     } catch (error) {
       console.error('Error fetching quarantine:', error);
@@ -160,7 +167,7 @@ export default function SentinelDashboard() {
       const response = await apiFetch('/allowlist');
       if (response.ok) {
         const data = await response.json();
-        setAllowlist(data.allowlist || []);
+        setAllowlist((data.allowlist || []).map(normalizeAllowlist));
       }
     } catch (error) {
       console.error('Error fetching allowlist:', error);
@@ -176,12 +183,15 @@ export default function SentinelDashboard() {
     actionType: string,
     targetId: string,
     targetType: string,
-    hostId?: string
+    hostId?: string,
+    opts?: { confirmed?: boolean; dryRun?: boolean; quarantineImage?: boolean }
   ): Promise<ActionResult> => {
+    const key = `${actionType}-${targetId}`;
+    setActionInProgress(key);
     try {
       let path = `/alerts/${alertId}/action`;
       if (hostId) {
-        path += `?host_id=${hostId}`;
+        path += `?host_id=${encodeURIComponent(hostId)}`;
       }
 
       const response = await apiFetch(path, {
@@ -191,23 +201,78 @@ export default function SentinelDashboard() {
           action_type: actionType,
           target_id: targetId,
           target_type: targetType,
-          reason: `Manual action by operator`
+          reason: 'Manual action by operator',
+          confirmed: opts?.confirmed ?? true,
+          dry_run: opts?.dryRun ?? false,
+          quarantine_image: opts?.quarantineImage ?? false,
         })
       });
 
-      if (response.ok) {
-        const data = await response.json();
-        addNotification(`Acción "${actionType}" ejecutada correctamente`, 'success');
-        return { status: 'success', message: data.message || 'Acción ejecutada', actionId: data.action_id };
-      } else {
-        const error = await response.json();
-        addNotification(`Error: ${error.message || 'Error ejecutando acción'}`, 'error');
-        return { status: 'error', message: error.message || 'Error ejecutando acción' };
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        const errMsg = data.error || data.message || 'Error ejecutando acción';
+        addNotification(errMsg, 'error');
+        return { status: 'error', message: errMsg };
       }
+
+      const backendStatus = (data.status || 'failed') as ActionBackendStatus;
+      const friendlyMsg = formatActionFeedback(backendStatus, data.message);
+
+      if (backendStatus === 'completed') {
+        addNotification(friendlyMsg, 'success');
+        await fetchAlerts();
+      } else if (backendStatus === 'sent') {
+        addNotification(friendlyMsg, 'info');
+      } else if (backendStatus === 'dry_run' || backendStatus === 'pending_approval') {
+        addNotification(friendlyMsg, 'warning');
+      } else {
+        addNotification(friendlyMsg, 'error');
+      }
+
+      return {
+        status: backendStatus,
+        message: friendlyMsg,
+        actionId: data.action_id,
+        hostId: data.host_id,
+      };
     } catch (error) {
-      const errorMessage = `Error ejecutando acción: ${error}`;
+      const errorMessage = `Error de red al ejecutar acción: ${error}`;
       addNotification(errorMessage, 'error');
       return { status: 'error', message: errorMessage };
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const updateAlertStatus = async (
+    alertIds: string[],
+    status: 'resolved' | 'dismissed' | 'new',
+    resolution = ''
+  ) => {
+    if (alertIds.length === 0) return;
+    try {
+      const response = alertIds.length === 1
+        ? await apiFetch(`/alerts/${alertIds[0]}/status`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ status, resolution }),
+          })
+        : await apiFetch('/alerts/bulk-status', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ alert_ids: alertIds, status, resolution }),
+          });
+      if (response.ok) {
+        addNotification(
+          alertIds.length === 1 ? 'Estado de alerta actualizado' : `${alertIds.length} alertas actualizadas`,
+          'success'
+        );
+        await fetchAlerts();
+      } else {
+        addNotification('No se pudo actualizar el estado de la alerta', 'error');
+      }
+    } catch (error) {
+      addNotification(`Error actualizando alerta: ${error}`, 'error');
     }
   };
 
@@ -215,7 +280,7 @@ export default function SentinelDashboard() {
     setActionInProgress(`isolate-${hostId}`);
     try {
       const result = await executeResponseAction('test', 'isolate', hostId, 'host', hostId);
-      if (result.status === 'success') {
+      if (result.status === 'completed') {
         addNotification(`Host ${hostId} aislado`, 'success');
       }
     } finally {
@@ -325,6 +390,10 @@ export default function SentinelDashboard() {
     low: alerts.filter(a => a.severity === 'low').length,
   };
 
+  const urgentActiveCount = alerts.filter(
+    a => (a.severity === 'critical' || a.severity === 'high') && (!a.status || a.status === 'new')
+  ).length;
+
   const pieData = [
     { name: 'Critical', value: alertStats.critical, color: COLORS.critical },
     { name: 'High', value: alertStats.high, color: COLORS.high },
@@ -346,7 +415,7 @@ export default function SentinelDashboard() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Sentinel EDR</h1>
               <span className="px-2 py-0.5 text-xs font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded">
-                {process.env.NEXT_PUBLIC_UI_VERSION || 'v1.1.0'}
+                {process.env.NEXT_PUBLIC_UI_VERSION || 'v1.1.1'}
               </span>
             </div>
             <p className="text-xs text-slate-400">Endpoint Detection & Response</p>
@@ -424,7 +493,12 @@ export default function SentinelDashboard() {
                 }`}
               >
                 <item.icon className="w-5 h-5" />
-                {sidebarOpen && <span className="text-sm font-medium">{item.label}</span>}
+                {sidebarOpen && <span className="text-sm font-medium flex-1 text-left">{item.label}</span>}
+                {sidebarOpen && item.id === 'alerts' && urgentActiveCount > 0 && (
+                  <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-red-600 text-white">
+                    {urgentActiveCount}
+                  </span>
+                )}
               </button>
             ))}
           </nav>
@@ -468,6 +542,7 @@ export default function SentinelDashboard() {
               alerts={alerts}
               pieData={pieData}
               onAlertClick={setSelectedAlert}
+              onQuickAction={setPendingAction}
               onViewAll={() => setActiveTab('alerts')}
             />
           )}
@@ -478,6 +553,8 @@ export default function SentinelDashboard() {
               alerts={sortedAlerts}
               agents={agents}
               onAlertClick={setSelectedAlert}
+              onQuickAction={setPendingAction}
+              onUpdateStatus={updateAlertStatus}
               severityFilter={severityFilter}
               setSeverityFilter={setSeverityFilter}
               hostFilter={hostFilter}
@@ -538,8 +615,28 @@ export default function SentinelDashboard() {
         <AlertDetailModal
           alert={selectedAlert}
           onClose={() => setSelectedAlert(null)}
-          onAction={executeResponseAction}
+          onRequestAction={setPendingAction}
+          onUpdateStatus={updateAlertStatus}
           actionInProgress={actionInProgress}
+        />
+      )}
+
+      {/* Confirm Action Modal */}
+      {pendingAction && (
+        <ConfirmActionModal
+          request={pendingAction}
+          agent={agents.find(a => a.hostId === pendingAction.hostId)}
+          onClose={() => setPendingAction(null)}
+          onConfirm={(opts) =>
+            executeResponseAction(
+              pendingAction.alertId,
+              pendingAction.actionType,
+              pendingAction.targetId,
+              pendingAction.targetType,
+              pendingAction.hostId,
+              opts
+            )
+          }
         />
       )}
 

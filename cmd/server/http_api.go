@@ -6,10 +6,14 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
+	"strconv"
 	"time"
 
 	"github.com/gin-gonic/gin"
 
+	"sentinel/pkg/common"
+	"sentinel/pkg/server/rules"
 	"sentinel/pkg/server/storage"
 )
 
@@ -27,6 +31,7 @@ type AlertResponse struct {
 	Tags               []string               `json:"tags,omitempty"`
 	Score              int                    `json:"score,omitempty"`
 	Status             string                 `json:"status,omitempty"`
+	Resolution         string                 `json:"resolution,omitempty"`
 	DetectionType      string                 `json:"detectionType,omitempty"`
 	DetectionMethod    string                 `json:"detectionMethod,omitempty"`
 	Source             string                 `json:"source,omitempty"`
@@ -57,6 +62,7 @@ func toAlertResponse(a storage.AlertRecord) AlertResponse {
 		EventData:       a.EventData,
 		Score:           int(a.Score),
 		Status:          a.Status,
+		Resolution:      a.Resolution,
 		DetectionType:   a.DetectionType,
 		DetectionMethod: a.DetectionMethod,
 		Source:          a.Source,
@@ -137,6 +143,22 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 	api := router.Group("/api/v1")
 	api.Use(apiKeyAuth(apiKey))
 	{
+		api.GET("/rules/yara/bundle", func(c *gin.Context) {
+			platform := c.Query("platform")
+			data, sha, count, err := rules.BuildYaraBundle("rules", platform)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.Header("X-Bundle-SHA256", sha)
+			c.Header("X-Rule-Count", fmt.Sprintf("%d", count))
+			if privKey := os.Getenv("SENTINEL_SIGNING_KEY"); privKey != "" {
+				if sig, err := common.SignEd25519(privKey, data); err == nil {
+					c.Header("X-Bundle-Signature", sig)
+				}
+			}
+			c.Data(http.StatusOK, "application/gzip", data)
+		})
 		api.GET("/stats", func(c *gin.Context) {
 			ctx := c.Request.Context()
 
@@ -256,7 +278,12 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		api.GET("/alerts", func(c *gin.Context) {
 			ctx := c.Request.Context()
 			hostID := c.Query("host_id")
-			limit := 50
+			limit := 200
+			if lStr := c.Query("limit"); lStr != "" {
+				if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 && parsed <= 500 {
+					limit = parsed
+				}
+			}
 
 			alerts, err := chClient.GetRecentAlerts(ctx, hostID, limit)
 			if err != nil {
@@ -306,9 +333,22 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 
 		api.GET("/agents", func(c *gin.Context) {
 			server.agentsMu.RLock()
-			agents := make([]*AgentInfo, 0, len(server.agents))
+			agents := make([]gin.H, 0, len(server.agents))
 			for _, agent := range server.agents {
-				agents = append(agents, agent)
+				_, streamConnected := streamManager.GetStream(agent.HostID)
+				agents = append(agents, gin.H{
+					"host_id":          agent.HostID,
+					"hostname":         agent.Hostname,
+					"os":               agent.OS,
+					"arch":             agent.Arch,
+					"version":          agent.Version,
+					"ip":               agent.IP,
+					"status":           agent.Status,
+					"last_heartbeat":   agent.LastHeartbeat,
+					"registered_at":    agent.RegisteredAt,
+					"metadata":         agent.Metadata,
+					"stream_connected": streamConnected,
+				})
 			}
 			server.agentsMu.RUnlock()
 

@@ -97,3 +97,7 @@ func neutralizeQuarantined(path string) {
 func blockNetworkTarget(target string) actionResult {
 	return actionFail("network blocking is not implemented by the Linux agent yet")
 }
+
+func platformNotifyThreat(title, description, severity, processName, pid string) {
+	log.Printf("THREAT ALERT [%s]: %s (%s PID=%s) - %s", severity, title, processName, pid, description)
+}

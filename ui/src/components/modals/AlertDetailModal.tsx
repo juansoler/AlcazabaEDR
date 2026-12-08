@@ -1,23 +1,28 @@
 import { useState } from 'react';
 import {
   Bell, AlertTriangle, Info, Shield, Radar as RadarIcon, X,
-  Skull, FileLock, Ban, ShieldX, RefreshCw
+  Skull, FileLock, Ban, ShieldCheck, CheckCircle2, RefreshCw
 } from 'lucide-react';
-import type { ActionResult, Alert } from '@/lib/types';
+import type { Alert, PendingActionRequest } from '@/lib/types';
 import { formatTimestamp } from '@/lib/utils';
+import { extractAlertTargets } from '../AlertRow';
 
 export function AlertDetailModal({
   alert,
   onClose,
-  onAction,
+  onRequestAction,
+  onUpdateStatus,
   actionInProgress
 }: {
   alert: Alert;
   onClose: () => void;
-  onAction: (alertId: string, actionType: string, targetId: string, targetType: string, hostId?: string) => Promise<ActionResult>;
+  onRequestAction: (req: PendingActionRequest) => void;
+  onUpdateStatus: (alertIds: string[], status: 'resolved' | 'dismissed' | 'new', resolution?: string) => void;
   actionInProgress: string | null;
 }) {
   const [activeTab, setActiveTab] = useState<'details' | 'actions' | 'mitre'>('details');
+  const { pid, processName, filePath, remoteIp } = extractAlertTargets(alert);
+  const isResolved = alert.status && alert.status !== 'new';
 
   return (
     <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
@@ -47,12 +52,93 @@ export function AlertDetailModal({
                 <span className="text-sm text-slate-400">ID: {alert.id}</span>
                 <span className="text-sm text-slate-400">•</span>
                 <span className="text-sm text-slate-400">{alert.hostId}</span>
+                {isResolved && (
+                  <span className="px-2 py-0.5 rounded text-xs font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
+                    {alert.status === 'mitigated' ? 'Mitigada' : alert.status === 'dismissed' ? 'Descartada' : 'Resuelta'}
+                  </span>
+                )}
               </div>
             </div>
           </div>
           <button onClick={onClose} className="p-2 hover:bg-slate-800 rounded-lg transition-colors">
             <X className="w-5 h-5" />
           </button>
+        </div>
+
+        {/* Quick Response Bar */}
+        <div className="px-4 py-2.5 bg-slate-950/60 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {pid && (
+              <button
+                onClick={() =>
+                  onRequestAction({
+                    alertId: alert.id,
+                    actionType: 'terminate',
+                    targetId: pid,
+                    targetType: 'process',
+                    hostId: alert.hostId,
+                    processName,
+                    ruleTitle: alert.ruleTitle,
+                    allowQuarantineImage: true,
+                  })
+                }
+                disabled={actionInProgress !== null}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-red-600 hover:bg-red-700 text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Skull className="w-3.5 h-3.5" />
+                Terminar Proceso (PID {pid})
+              </button>
+            )}
+            {filePath && (
+              <button
+                onClick={() =>
+                  onRequestAction({
+                    alertId: alert.id,
+                    actionType: 'quarantine',
+                    targetId: filePath,
+                    targetType: 'file',
+                    hostId: alert.hostId,
+                    processName,
+                    ruleTitle: alert.ruleTitle,
+                  })
+                }
+                disabled={actionInProgress !== null}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-orange-600 hover:bg-orange-700 text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <FileLock className="w-3.5 h-3.5" />
+                Cuarentena
+              </button>
+            )}
+            {remoteIp && (
+              <button
+                onClick={() =>
+                  onRequestAction({
+                    alertId: alert.id,
+                    actionType: 'block',
+                    targetId: remoteIp,
+                    targetType: 'network',
+                    hostId: alert.hostId,
+                    processName,
+                    ruleTitle: alert.ruleTitle,
+                  })
+                }
+                disabled={actionInProgress !== null}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-purple-600 hover:bg-purple-700 text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                Bloquear IP {remoteIp}
+              </button>
+            )}
+          </div>
+          {!isResolved && (
+            <button
+              onClick={() => onUpdateStatus([alert.id], 'resolved', 'Resuelta manualmente por operador')}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5"
+            >
+              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+              Marcar resuelta
+            </button>
+          )}
         </div>
 
         {/* Tabs */}
@@ -86,7 +172,7 @@ export function AlertDetailModal({
           {activeTab === 'actions' && (
             <ResponseActionsContent
               alert={alert}
-              onAction={onAction}
+              onRequestAction={onRequestAction}
               actionInProgress={actionInProgress}
             />
           )}
@@ -218,72 +304,71 @@ function AlertDetailsContent({ alert }: { alert: Alert }) {
 
 function ResponseActionsContent({
   alert,
-  onAction,
+  onRequestAction,
   actionInProgress
 }: {
   alert: Alert;
-  onAction: (alertId: string, actionType: string, targetId: string, targetType: string, hostId?: string) => Promise<ActionResult>;
+  onRequestAction: (req: PendingActionRequest) => void;
   actionInProgress: string | null;
 }) {
-  const getTargetId = () => {
-    if (alert.eventData) {
-      const ed = alert.eventData as Record<string, unknown>;
-      if (ed['pid']) return String(ed['pid']);
-      if (ed['sha256']) return String(ed['sha256']);
-    }
-    return '';
-  };
+  const { pid, processName, filePath, remoteIp } = extractAlertTargets(alert);
 
-  const targetId = getTargetId();
-  const targetType: 'process' | 'file' | 'network' = alert.eventData?.['pid']
-    ? 'process'
-    : alert.eventData?.['remote_address']
-    ? 'network'
-    : 'file';
-
-  const actions = [
+  const actions: Array<{
+    type: PendingActionRequest['actionType'];
+    label: string;
+    icon: typeof Skull;
+    color: string;
+    description: string;
+    targetId: string;
+    targetType: PendingActionRequest['targetType'];
+    enabled: boolean;
+  }> = [
     {
       type: 'terminate',
       label: 'Terminar Proceso',
       icon: Skull,
       color: 'red',
-      description: 'Finaliza el proceso malicioso en el endpoint',
-      enabled: targetType === 'process' && targetId
+      description: 'Finaliza el proceso malicioso y sus procesos hijos en el endpoint',
+      targetId: pid,
+      targetType: 'process',
+      enabled: Boolean(pid)
     },
     {
       type: 'quarantine',
       label: 'Poner en Cuarentena',
       icon: FileLock,
       color: 'orange',
-      description: 'Aísla el archivo malicioso de forma segura',
-      enabled: targetType === 'file' && targetId
+      description: 'Mueve el archivo ejecutable a la cuarentena segura del agente',
+      targetId: filePath,
+      targetType: 'file',
+      enabled: Boolean(filePath)
     },
     {
       type: 'block',
       label: 'Bloquear Red',
       icon: Ban,
       color: 'purple',
-      description: 'Bloquea la conexión de red maliciosa',
-      enabled: targetType === 'network'
+      description: 'Bloquea la IP remota en el firewall del endpoint',
+      targetId: remoteIp,
+      targetType: 'network',
+      enabled: Boolean(remoteIp)
     },
     {
-      type: 'isolate',
-      label: 'Aislar Host',
-      icon: ShieldX,
-      color: 'red',
-      description: 'Aísla el endpoint de la red para contener la amenaza',
-      enabled: true,
-      requiresConfirmation: true
+      type: 'allow',
+      label: 'Permitir (Lista Blanca)',
+      icon: ShieldCheck,
+      color: 'emerald',
+      description: 'Añade el archivo o proceso a la lista blanca del agente (falso positivo)',
+      targetId: filePath || processName,
+      targetType: 'file',
+      enabled: Boolean(filePath || processName)
     }
   ];
 
   return (
     <div className="space-y-4">
-      <div className="bg-yellow-900/20 border border-yellow-800 rounded-lg p-4">
-        <p className="text-sm text-yellow-400">
-          ⚠️ Las acciones de respuesta se ejecutarán en el endpoint <strong>{alert.hostId}</strong>.
-          Asegúrate de que el agente está conectado antes de ejecutar acciones.
-        </p>
+      <div className="bg-slate-800/60 border border-slate-700 rounded-lg p-3.5 text-sm text-slate-300">
+        Las acciones se enviarán directamente al agente en <strong>{alert.hostId}</strong> y mostrarán la confirmación real del endpoint.
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -299,7 +384,7 @@ function ResponseActionsContent({
                 action.color === 'red' ? 'bg-red-900/50 text-red-400' :
                 action.color === 'orange' ? 'bg-orange-900/50 text-orange-400' :
                 action.color === 'purple' ? 'bg-purple-900/50 text-purple-400' :
-                'bg-blue-900/50 text-blue-400'
+                'bg-emerald-900/50 text-emerald-400'
               }`}>
                 <action.icon className="w-5 h-5" />
               </div>
@@ -310,21 +395,24 @@ function ResponseActionsContent({
             </div>
             {action.enabled ? (
               <button
-                onClick={() => {
-                  if (action.requiresConfirmation) {
-                    if (confirm(`¿Estás seguro de aislar ${alert.hostId}? Esta acción desconectará el host de la red.`)) {
-                      onAction(alert.id, action.type, alert.hostId, 'host', alert.hostId);
-                    }
-                  } else {
-                    onAction(alert.id, action.type, targetId, targetType, alert.hostId);
-                  }
-                }}
+                onClick={() =>
+                  onRequestAction({
+                    alertId: alert.id,
+                    actionType: action.type,
+                    targetId: action.targetId,
+                    targetType: action.targetType,
+                    hostId: alert.hostId,
+                    processName,
+                    ruleTitle: alert.ruleTitle,
+                    allowQuarantineImage: action.type === 'terminate',
+                  })
+                }
                 disabled={actionInProgress !== null}
                 className={`w-full mt-3 px-4 py-2 rounded-lg font-medium transition-colors ${
                   action.color === 'red' ? 'bg-red-600 hover:bg-red-700' :
                   action.color === 'orange' ? 'bg-orange-600 hover:bg-orange-700' :
                   action.color === 'purple' ? 'bg-purple-600 hover:bg-purple-700' :
-                  'bg-blue-600 hover:bg-blue-700'
+                  'bg-emerald-600 hover:bg-emerald-700'
                 } disabled:opacity-50`}
               >
                 {actionInProgress ? (

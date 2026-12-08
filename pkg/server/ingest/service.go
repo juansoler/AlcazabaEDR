@@ -363,6 +363,13 @@ func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.
 		description = fmt.Sprintf("%s (%s)", event.Process.Name, description)
 	}
 
+	eventData := map[string]interface{}{"factors": details, "correlation_id": event.CorrelationID}
+	if event.Process != nil {
+		eventData["pid"] = event.Process.PID
+		eventData["name"] = event.Process.Name
+		eventData["path"] = event.Process.Path
+	}
+
 	return detection.Alert{
 		ID:              fmt.Sprintf("heuristic_%s_%s", event.HostID, event.ID),
 		RuleID:          HeuristicRuleID,
@@ -372,7 +379,7 @@ func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.
 		HostID:          event.HostID,
 		EventID:         event.ID,
 		Timestamp:       event.Timestamp,
-		EventData:       map[string]interface{}{"factors": details, "correlation_id": event.CorrelationID},
+		EventData:       eventData,
 		Category:        string(event.Type),
 		Tags:            factors,
 		Status:          "new",

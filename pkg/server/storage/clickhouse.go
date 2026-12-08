@@ -549,6 +549,53 @@ func (c *ClickHouseClient) GetRecentAlerts(ctx context.Context, hostID string, l
 	return alerts, rows.Err()
 }
 
+// GetAlertByID fetches a single alert by its ID.
+func (c *ClickHouseClient) GetAlertByID(ctx context.Context, alertID string) (*AlertRecord, error) {
+	query := `
+		SELECT 
+			alert_id, host_id, severity, title, description,
+			detection_type, rule_id, score, timestamp, status,
+			assigned_to, resolution, resolved_at,
+			event_id, detection_method, rules_version, source, engine,
+			engine_version, ioc_type, ioc_value, metadata_json, event_data
+		FROM alerts
+		WHERE alert_id = ?
+		LIMIT 1
+	`
+	var alert AlertRecord
+	err := c.db.QueryRowContext(ctx, query, alertID).Scan(
+		&alert.AlertID, &alert.HostID, &alert.Severity, &alert.Title, &alert.Description,
+		&alert.DetectionType, &alert.RuleID, &alert.Score, &alert.Timestamp, &alert.Status,
+		&alert.AssignedTo, &alert.Resolution, &alert.ResolvedAt,
+		&alert.EventID, &alert.DetectionMethod, &alert.RulesVersion, &alert.Source, &alert.Engine,
+		&alert.EngineVersion, &alert.IOCType, &alert.IOCValue, &alert.MetadataJSON, &alert.EventDataJSON,
+	)
+	if err != nil {
+		return nil, err
+	}
+	alert.EventData = unmarshalJSONMap(alert.EventDataJSON)
+	return &alert, nil
+}
+
+// UpdateAlertStatus updates an alert's lifecycle status and resolution note synchronously.
+func (c *ClickHouseClient) UpdateAlertStatus(ctx context.Context, alertID, status, resolution string) error {
+	var resolvedAt interface{}
+	if status == "mitigated" || status == "resolved" || status == "dismissed" {
+		now := time.Now().UTC()
+		resolvedAt = &now
+	}
+	query := `
+		ALTER TABLE alerts
+		UPDATE status = ?, resolution = ?, resolved_at = ?
+		WHERE alert_id = ?
+		SETTINGS mutations_sync = 1
+	`
+	if _, err := c.db.ExecContext(ctx, query, status, resolution, resolvedAt, alertID); err != nil {
+		return fmt.Errorf("failed to update alert %s: %w", alertID, err)
+	}
+	return nil
+}
+
 func (c *ClickHouseClient) GetAlertStats(ctx context.Context) (map[string]int64, error) {
 	query := `
 		SELECT 

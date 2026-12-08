@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -160,6 +161,7 @@ type ResponseManager struct {
 	quarantineDir string
 	allowlistPath string
 	actionsPath   string
+	actionsMu     sync.Mutex
 }
 
 // NewResponseManager crea un nuevo manager de respuesta
@@ -242,16 +244,45 @@ func (rm *ResponseManager) SaveAllowlist(entries []AllowlistEntry) error {
 
 // SaveResponseAction guarda un registro de acción de respuesta.
 func (rm *ResponseManager) SaveResponseAction(action ResponseAction) error {
-	actions, err := rm.LoadResponseActions()
+	rm.actionsMu.Lock()
+	defer rm.actionsMu.Unlock()
+	actions, err := rm.loadResponseActionsUnlocked()
 	if err != nil {
 		return err
 	}
 	actions = append(actions, action)
-	return rm.SaveResponseActions(actions)
+	return rm.saveResponseActionsUnlocked(actions)
+}
+
+// UpdateResponseAction actualiza el estado y resultado de una acción existente.
+func (rm *ResponseManager) UpdateResponseAction(actionID, status, result, errorMessage string) error {
+	rm.actionsMu.Lock()
+	defer rm.actionsMu.Unlock()
+	actions, err := rm.loadResponseActionsUnlocked()
+	if err != nil {
+		return err
+	}
+	for i := range actions {
+		if actions[i].ActionID == actionID {
+			actions[i].Status = status
+			actions[i].Result = result
+			actions[i].ErrorMessage = errorMessage
+			now := time.Now()
+			actions[i].ExecutedAt = &now
+			return rm.saveResponseActionsUnlocked(actions)
+		}
+	}
+	return fmt.Errorf("response action %s not found", actionID)
 }
 
 // LoadResponseActions carga todos los registros de acciones de respuesta.
 func (rm *ResponseManager) LoadResponseActions() ([]ResponseAction, error) {
+	rm.actionsMu.Lock()
+	defer rm.actionsMu.Unlock()
+	return rm.loadResponseActionsUnlocked()
+}
+
+func (rm *ResponseManager) loadResponseActionsUnlocked() ([]ResponseAction, error) {
 	data, err := os.ReadFile(rm.actionsPath)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -269,6 +300,12 @@ func (rm *ResponseManager) LoadResponseActions() ([]ResponseAction, error) {
 
 // SaveResponseActions persiste la lista completa de acciones de respuesta.
 func (rm *ResponseManager) SaveResponseActions(actions []ResponseAction) error {
+	rm.actionsMu.Lock()
+	defer rm.actionsMu.Unlock()
+	return rm.saveResponseActionsUnlocked(actions)
+}
+
+func (rm *ResponseManager) saveResponseActionsUnlocked(actions []ResponseAction) error {
 	data, err := json.MarshalIndent(actions, "", "  ")
 	if err != nil {
 		return err

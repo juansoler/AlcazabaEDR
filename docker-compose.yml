@@ -35,7 +35,12 @@ services:
       SIGMA_RULES_PATH: "/rules/sigma"
       THREATFOX_ENABLED: ${THREATFOX_ENABLED:-false}
       THREATFOX_REFRESH: ${THREATFOX_REFRESH:-1h}
-      THREATFOX_URL: ${THREATFOX_URL:-https://threatfox-api.abuse.ch/v1/threatfox/}
+      THREATFOX_URL: ${THREATFOX_URL:-https://threatfox-api.abuse.ch/api/v1/}
+      ABUSECH_AUTH_KEY: ${ABUSECH_AUTH_KEY:-}
+      HASH_REPUTATION_ENABLED: ${HASH_REPUTATION_ENABLED:-false}
+      CIRCL_HASHLOOKUP_ENABLED: ${CIRCL_HASHLOOKUP_ENABLED:-true}
+      VIRUSTOTAL_API_KEY: ${VIRUSTOTAL_API_KEY:-}
+      KNOWN_GOOD_HASHES_FILE: ${KNOWN_GOOD_HASHES_FILE:-}
       ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
       GREYNOISE_API_KEY: ${GREYNOISE_API_KEY:-}
       # Required metadata store (agent registry, threat intel cache, rule

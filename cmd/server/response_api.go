@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -20,21 +21,26 @@ import (
 
 // ResponseServer maneja los endpoints de respuesta a amenazas
 type ResponseServer struct {
-	responseMgr   *response.ResponseManager
-	chClient      *storage.ClickHouseClient
-	streamManager *AgentStreamManager
-	actionManager *actions.ActionManager
-	yaraEngine    *detection.YaraEngine
-	knownHashes   *detection.KnownHashStore
+	responseMgr       *response.ResponseManager
+	chClient          *storage.ClickHouseClient
+	streamManager     *AgentStreamManager
+	actionManager     *actions.ActionManager
+	knownHashes       *detection.KnownHashStore
+	wsHub             *WebSocketHub
+	waitersMu         sync.Mutex
+	pendingWaiters    map[string]chan *pb.ActionResult
+	resultWaitTimeout time.Duration
 }
 
 // NewResponseServer crea un nuevo servidor de respuesta
 func NewResponseServer(chClient *storage.ClickHouseClient, dataDir string, streamManager *AgentStreamManager, actionManager *actions.ActionManager) *ResponseServer {
 	return &ResponseServer{
-		responseMgr:   response.NewResponseManager(dataDir),
-		chClient:      chClient,
-		streamManager: streamManager,
-		actionManager: actionManager,
+		responseMgr:       response.NewResponseManager(dataDir),
+		chClient:          chClient,
+		streamManager:     streamManager,
+		actionManager:     actionManager,
+		pendingWaiters:    make(map[string]chan *pb.ActionResult),
+		resultWaitTimeout: 5 * time.Second,
 	}
 }
 
@@ -53,6 +59,8 @@ func (rs *ResponseServer) SetupRoutes(router *gin.RouterGroup) {
 	// Endpoints de acciones de respuesta
 	router.POST("/alerts/:alertId/action", rs.ExecuteAction)
 	router.GET("/alerts/:alertId/details", rs.GetAlertDetails)
+	router.PATCH("/alerts/:alertId/status", rs.UpdateAlertStatus)
+	router.POST("/alerts/bulk-status", rs.BulkUpdateAlertStatus)
 
 	// Endpoint de evaluación de archivo
 	router.POST("/evaluate/file", rs.EvaluateFile)
@@ -235,6 +243,8 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		TargetType      string `json:"target_type"` // "process", "file", "network"
 		Reason          string `json:"reason"`
 		QuarantineImage bool   `json:"quarantine_image"`
+		Confirmed       bool   `json:"confirmed"`
+		DryRun          bool   `json:"dry_run"`
 	}
 
 	if err := c.ShouldBindJSON(&req); err != nil {
@@ -252,17 +262,14 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	// y evitar matar un PID reciclado tras la detección.
 	hostID := c.DefaultQuery("host_id", "")
 	var notAfter int64
-	if rs.chClient != nil && (hostID == "" || alertID != "") {
-		alerts, _ := rs.chClient.GetRecentAlerts(c.Request.Context(), "", 100)
-		for _, a := range alerts {
-			if a.AlertID == alertID {
-				if hostID == "" {
-					hostID = a.HostID
-				}
-				if !a.Timestamp.IsZero() {
-					notAfter = a.Timestamp.Unix()
-				}
-				break
+	if rs.chClient != nil && alertID != "" && alertID != "test" {
+		if alert, err := rs.chClient.GetAlertByID(c.Request.Context(), alertID); err == nil && alert != nil {
+			if hostID == "" {
+				hostID = alert.HostID
+			}
+			if !alert.Timestamp.IsZero() {
+				// 10s tolerance absorbs minor clock skew between endpoint and server.
+				notAfter = alert.Timestamp.Unix() + 10
 			}
 		}
 	}
@@ -279,16 +286,24 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		QuarantineImage: req.QuarantineImage,
 	}
 
+	actionID := fmt.Sprintf("action_%d", time.Now().UnixNano())
 	ctx := c.Request.Context()
-	status, message := rs.dispatchAction(ctx, hostID, actionType, params, req.Reason)
 
-	// Persistir el registro de la acción para la traza.
+	var waiterCh chan *pb.ActionResult
+	if req.Confirmed && !req.DryRun {
+		waiterCh = rs.registerWaiter(actionID)
+		defer rs.unregisterWaiter(actionID)
+	}
+
+	status, message := rs.dispatchAction(ctx, actionID, hostID, actionType, params, req.Reason, req.Confirmed, req.DryRun)
+
+	// Persistir el registro inicial de la acción para la traza.
 	responseAction := response.ResponseAction{
-		ActionID:   fmt.Sprintf("action_%d", time.Now().UnixNano()),
+		ActionID:   actionID,
 		AlertID:    alertID,
 		ActionType: response.ResponseActionType(actionType),
 		TargetID:   req.TargetID,
-		TargetType: req.TargetType,
+		TargetType: targetType,
 		Status:     status,
 		Result:     "pending",
 		ExecutedAt: func() *time.Time { t := time.Now(); return &t }(),
@@ -300,6 +315,40 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	}
 	if err := rs.responseMgr.SaveResponseAction(responseAction); err != nil {
 		log.Printf("Failed to save response action %s: %v", responseAction.ActionID, err)
+	}
+
+	// Si se envió al agente con confirmación del operador, esperar brevemente el
+	// resultado real del endpoint para devolver feedback verídico a la UI.
+	if status == "sent" && waiterCh != nil {
+		waitTimeout := rs.resultWaitTimeout
+		if waitTimeout <= 0 {
+			waitTimeout = 5 * time.Second
+		}
+		select {
+		case res := <-waiterCh:
+			if res != nil {
+				if res.Success {
+					status = "completed"
+					if len(res.Result) > 0 {
+						message = string(res.Result)
+					} else {
+						message = "Action completed on endpoint"
+					}
+				} else {
+					status = "failed"
+					if res.ErrorMessage != "" {
+						message = res.ErrorMessage
+					} else if len(res.Result) > 0 {
+						message = string(res.Result)
+					} else {
+						message = "Action failed on endpoint"
+					}
+				}
+			}
+		case <-time.After(waitTimeout):
+			message = "Acción enviada al agente; esperando confirmación del endpoint"
+		case <-ctx.Done():
+		}
 	}
 
 	log.Printf("RESPONSE ACTION: alert=%s type=%s target=%s host=%s status=%s action_id=%s",
@@ -320,23 +369,27 @@ type actionDispatchParams struct {
 	TargetID        string `json:"target_id"`
 	TargetType      string `json:"target_type"`
 	AlertID         string `json:"alert_id"`
+	FilePath        string `json:"file_path,omitempty"`
 	NotAfter        int64  `json:"not_after,omitempty"`
 	QuarantineImage bool   `json:"quarantine_image,omitempty"`
 }
 
 // dispatchAction applies the action safety policy and forwards the action to
-// the connected agent. It returns the resulting status and a human readable
-// message. Destructive actions run in dry-run first; sensitive actions beyond
-// that wait for operator approval.
-func (rs *ResponseServer) dispatchAction(ctx context.Context, hostID, actionType string, params actionDispatchParams, reason string) (string, string) {
+// the connected agent. When confirmed is true (explicit operator confirmation)
+// and dryRun is false, the action is dispatched directly to the endpoint.
+func (rs *ResponseServer) dispatchAction(ctx context.Context, actionID, hostID, actionType string, params actionDispatchParams, reason string, confirmed, dryRun bool) (string, string) {
+	if (actionType == "quarantine" || params.TargetType == "file") && params.FilePath == "" {
+		params.FilePath = params.TargetID
+	}
 	rawParams, err := json.Marshal(params)
 	if err != nil {
 		return "failed", fmt.Sprintf("invalid action parameters: %v", err)
 	}
 	action := &pb.Action{
-		ActionId:   fmt.Sprintf("action_%d", time.Now().UnixNano()),
+		ActionId:   actionID,
 		ActionType: actionType,
 		Parameters: rawParams,
+		DryRun:     dryRun,
 		Reason:     reason,
 	}
 
@@ -344,15 +397,18 @@ func (rs *ResponseServer) dispatchAction(ctx context.Context, hostID, actionType
 		return "disabled", "Action manager disabled"
 	}
 
-	if action.DryRun || rs.actionManager.DryRun() {
-		result, err := rs.actionManager.ExecuteAction(ctx, action, hostID)
-		if err != nil {
-			return "failed", err.Error()
+	effectiveDryRun := dryRun || (!confirmed && rs.actionManager.DryRun())
+	if effectiveDryRun {
+		streamStatus := "agent not connected"
+		if rs.streamManager != nil && hostID != "" {
+			if _, ok := rs.streamManager.GetStream(hostID); ok {
+				streamStatus = "agent stream connected"
+			}
 		}
-		return "dry_run", result.Message
+		return "dry_run", fmt.Sprintf("DRY RUN - Would %s %s (%s) on host %s (%s)", actionType, params.TargetID, params.TargetType, hostID, streamStatus)
 	}
 
-	if rs.actionManager.RequiresApproval() && response.ActionRequiresApproval(actionType) {
+	if !confirmed && rs.actionManager.RequiresApproval() && response.ActionRequiresApproval(actionType) {
 		return "pending_approval", "Action requires operator approval"
 	}
 
@@ -361,9 +417,157 @@ func (rs *ResponseServer) dispatchAction(ctx context.Context, hostID, actionType
 	}
 
 	if err := rs.streamManager.SendAction(hostID, action); err != nil {
-		return "failed", err.Error()
+		return "no_agent", err.Error()
 	}
 	return "sent", "Action sent to agent"
+}
+
+func (rs *ResponseServer) registerWaiter(actionID string) chan *pb.ActionResult {
+	ch := make(chan *pb.ActionResult, 1)
+	rs.waitersMu.Lock()
+	if rs.pendingWaiters == nil {
+		rs.pendingWaiters = make(map[string]chan *pb.ActionResult)
+	}
+	rs.pendingWaiters[actionID] = ch
+	rs.waitersMu.Unlock()
+	return ch
+}
+
+func (rs *ResponseServer) unregisterWaiter(actionID string) {
+	rs.waitersMu.Lock()
+	delete(rs.pendingWaiters, actionID)
+	rs.waitersMu.Unlock()
+}
+
+// HandleActionResult processes an execution result reported by an agent,
+// wakes up any waiting HTTP request, updates action history and marks the
+// associated alert as mitigated when containment succeeded.
+func (rs *ResponseServer) HandleActionResult(res *pb.ActionResult) {
+	if res == nil || res.ActionId == "" {
+		return
+	}
+
+	rs.waitersMu.Lock()
+	ch := rs.pendingWaiters[res.ActionId]
+	rs.waitersMu.Unlock()
+	if ch != nil {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
+
+	status := "completed"
+	resultStr := "success"
+	errMsg := ""
+	msgText := string(res.Result)
+	if !res.Success {
+		status = "failed"
+		resultStr = "error"
+		errMsg = res.ErrorMessage
+		if errMsg == "" {
+			errMsg = msgText
+		}
+	}
+
+	if err := rs.responseMgr.UpdateResponseAction(res.ActionId, status, resultStr, errMsg); err != nil {
+		log.Printf("Could not update response action %s: %v", res.ActionId, err)
+	}
+
+	if res.Success && rs.chClient != nil {
+		if actionRecord, err := rs.responseMgr.GetResponseAction(res.ActionId); err == nil &&
+			actionRecord.AlertID != "" && actionRecord.AlertID != "test" {
+			resolution := fmt.Sprintf("%s: %s", actionRecord.ActionType, msgText)
+			if err := rs.chClient.UpdateAlertStatus(context.Background(), actionRecord.AlertID, "mitigated", resolution); err != nil {
+				log.Printf("Failed to mark alert %s as mitigated: %v", actionRecord.AlertID, err)
+			} else if rs.wsHub != nil {
+				rs.wsHub.BroadcastEvent(map[string]interface{}{
+					"kind":       "alert_updated",
+					"alert_id":   actionRecord.AlertID,
+					"status":     "mitigated",
+					"resolution": resolution,
+				})
+			}
+		}
+	}
+}
+
+// UpdateAlertStatus updates the status of a single alert (resolved, dismissed, new).
+func (rs *ResponseServer) UpdateAlertStatus(c *gin.Context) {
+	alertID := c.Param("alertId")
+	var req struct {
+		Status     string `json:"status" binding:"required"`
+		Resolution string `json:"resolution"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	switch status {
+	case "new", "mitigated", "resolved", "dismissed":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid alert status %q", req.Status)})
+		return
+	}
+	if rs.chClient == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ClickHouse unavailable"})
+		return
+	}
+	if err := rs.chClient.UpdateAlertStatus(c.Request.Context(), alertID, status, req.Resolution); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	if rs.wsHub != nil {
+		rs.wsHub.BroadcastEvent(map[string]interface{}{
+			"kind":       "alert_updated",
+			"alert_id":   alertID,
+			"status":     status,
+			"resolution": req.Resolution,
+		})
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"alert_id":   alertID,
+		"status":     status,
+		"resolution": req.Resolution,
+	})
+}
+
+// BulkUpdateAlertStatus updates the status of multiple alerts at once (e.g. dismissing a noisy group).
+func (rs *ResponseServer) BulkUpdateAlertStatus(c *gin.Context) {
+	var req struct {
+		AlertIDs   []string `json:"alert_ids" binding:"required"`
+		Status     string   `json:"status" binding:"required"`
+		Resolution string   `json:"resolution"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	status := strings.ToLower(strings.TrimSpace(req.Status))
+	switch status {
+	case "new", "mitigated", "resolved", "dismissed":
+	default:
+		c.JSON(http.StatusBadRequest, gin.H{"error": fmt.Sprintf("invalid alert status %q", req.Status)})
+		return
+	}
+	if rs.chClient == nil {
+		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ClickHouse unavailable"})
+		return
+	}
+	updated := 0
+	for _, id := range req.AlertIDs {
+		if id == "" {
+			continue
+		}
+		if err := rs.chClient.UpdateAlertStatus(c.Request.Context(), id, status, req.Resolution); err == nil {
+			updated++
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"updated": updated,
+		"status":  status,
+	})
 }
 
 // GetAlertDetails devuelve detalles extendidos de una alerta
@@ -450,19 +654,6 @@ func (rs *ResponseServer) EvaluateFile(c *gin.Context) {
 		return
 	}
 
-	if rs.yaraEngine != nil && req.FilePath != "" {
-		if matches, err := rs.yaraEngine.ScanFile(req.FilePath); err == nil && len(matches) > 0 {
-			c.JSON(http.StatusOK, gin.H{
-				"status":    "malicious",
-				"score":     95,
-				"detection": "YARA rule match",
-				"matches":   matches,
-				"actions":   []string{"Quarantine file", "Terminate process"},
-			})
-			return
-		}
-	}
-
 	result := gin.H{
 		"status":    "pending_analysis",
 		"score":     0,
@@ -508,7 +699,7 @@ func (rs *ResponseServer) TestAction(c *gin.Context) {
 		TargetType: targetType,
 		AlertID:    "test",
 	}
-	status, message := rs.dispatchAction(c.Request.Context(), req.HostID, actionType, params, req.Reason)
+	status, message := rs.dispatchAction(c.Request.Context(), actionID, req.HostID, actionType, params, req.Reason, true, false)
 
 	c.JSON(http.StatusOK, gin.H{
 		"status":    status,
