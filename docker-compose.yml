@@ -43,8 +43,25 @@ services:
       KNOWN_GOOD_HASHES_FILE: ${KNOWN_GOOD_HASHES_FILE:-}
       ABUSEIPDB_API_KEY: ${ABUSEIPDB_API_KEY:-}
       GREYNOISE_API_KEY: ${GREYNOISE_API_KEY:-}
-      # Required metadata store (agent registry, threat intel cache, rule
-      # bundles). Without it the server runs in development mode.
+      ALIENVAULT_OTX_ENABLED: ${ALIENVAULT_OTX_ENABLED:-false}
+      ALIENVAULT_OTX_API_KEY: ${ALIENVAULT_OTX_API_KEY:-}
+      # Email notifications for high and critical alerts: off until
+      # SMTP_HOST, SMTP_FROM and SMTP_TO are all set.
+      SMTP_HOST: ${SMTP_HOST:-}
+      SMTP_PORT: ${SMTP_PORT:-587}
+      SMTP_FROM: ${SMTP_FROM:-}
+      SMTP_TO: ${SMTP_TO:-}
+      SMTP_USER: ${SMTP_USER:-}
+      SMTP_PASS: ${SMTP_PASS:-}
+      SMTP_TLS: ${SMTP_TLS:-true}
+      # Optional. The policy file and the known-good hashes file have to be
+      # inside a mounted directory, such as /rules.
+      SENTINEL_POLICY_FILE: ${SENTINEL_POLICY_FILE:-}
+      SENTINEL_SIGNING_KEY: ${SENTINEL_SIGNING_KEY:-}
+      SENTINEL_EVENT_TIMEOUT: ${SENTINEL_EVENT_TIMEOUT:-5s}
+      SENTINEL_ENABLE_TEST_API: ${SENTINEL_ENABLE_TEST_API:-false}
+      # Required metadata store (agent registry and file hash verdicts).
+      # Without it the server runs in development mode.
       POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://${POSTGRES_USER:-sentinel}:${POSTGRES_PASSWORD:-sentinel}@postgres:5432/${POSTGRES_DB:-sentinel}}
       POSTGRES_MAX_CONNS: ${POSTGRES_MAX_CONNS:-10}
     ports:

@@ -38,20 +38,35 @@ make run-ui             # Run UI development server
 make run-docker         # Start all services with Docker Compose
 make stop-docker        # Stop Docker services
 make generate-certs     # Generate mTLS certificates
+make generate-proto     # Regenerate pkg/common/*.pb.go from agent.proto (needs buf)
 make deps               # Install dependencies
 ```
 
 ### Single Test Execution
 ```bash
-# Go single test
+# Go single package
 go test ./pkg/agent/collectors -v
 
 # Run specific test function
-go test ./pkg/server/detection -run TestSigmaEngine -v
+go test ./pkg/server/detection -run TestSigma_BuiltinRulesMatch -v
 
 # Test with coverage for specific package
-go test ./pkg/agent/normalizer -coverprofile coverage.out
+go test ./pkg/server/pipeline -coverprofile coverage.out
+
+# The PostgreSQL integration tests are skipped unless a database is given
+SENTINEL_TEST_POSTGRES_DSN="postgres://user:pass@host:5432/db" go test ./pkg/server/storage/postgres -v
 ```
+
+### Generated Code (protobuf)
+- `pkg/common/agent.proto` is the only source of `agent.pb.go` and
+  `agent_grpc.pb.go`. Never edit the generated files by hand: they were
+  edited once and the embedded descriptor drifted from the service.
+- After changing the proto run `make generate-proto`. It needs `buf`,
+  `protoc-gen-go` and `protoc-gen-go-grpc` (`buf.gen.yaml`); use the versions
+  in the file headers (protoc-gen-go v1.36.11, protoc-gen-go-grpc v1.6.0) so
+  the diff stays limited to the change.
+- `TestAgentServiceDescriptorMatchesHandlers` (`pkg/common`) fails when the
+  descriptor and the gRPC handlers describe different method sets.
 
 ### Docker Commands
 ```bash
@@ -203,31 +218,41 @@ func TestProcessCollector_DetectChanges(t *testing.T) {
 sentinel/
 ├── cmd/
 │   ├── agent/            # Agent entrypoint (cross-platform)
-│   │   ├── agent_common.go  # Shared: version, env config, TLS loader
+│   │   ├── agent_common.go  # Shared: version, env config, TLS loader, identity
+│   │   ├── agent_events.go  # Collectors -> events
+│   │   ├── agent_actions.go # Endpoint side of the response actions
+│   │   ├── agent_update.go  # Optional self-update loop
 │   │   ├── main_windows.go  # Windows agent (systray UI)
 │   │   └── main_linux.go    # Linux agent (headless, systemd)
 │   ├── server/           # Server entrypoint, split by concern:
 │   │   ├── main.go          # Startup/wiring only
-│   │   ├── grpc_service.go  # AgentService gRPC (Stream, Register, Heartbeat)
+│   │   ├── grpc_service.go  # AgentService gRPC (Stream, Register, Heartbeat, ReportActionResult)
 │   │   ├── http_api.go      # REST routes (gin)
 │   │   ├── ws_hub.go        # WebSocket hub + origin-checked upgrader
 │   │   ├── auth.go          # X-API-Key middleware
 │   │   ├── deploy_api.go    # Agent deployment (scripts, binaries, certs)
-│   │   └── response_api.go  # Threat response endpoints
+│   │   ├── response_api.go  # Threat response endpoints
+│   │   ├── threat_intel.go  # IP reputation lookups behind alerts
+│   │   └── hash_reputation.go # File hash verdicts kept in PostgreSQL
 │   ├── attack_simulator/ # Test event generator (HTTP API)
 │   └── test/             # Manual test scripts (//go:build ignore)
 ├── pkg/
 │   ├── agent/
-│   │   ├── collectors/    # Process, network (native APIs + /proc)
+│   │   ├── collectors/    # Process, network (native APIs + /proc), drop-folder watcher
+│   │   ├── scanner/       # YARA scanner interface + no-op stub (not wired in yet)
 │   │   └── platform/      # Platform helpers
 │   ├── server/
-│   │   ├── actions/       # Action execution + safety (dry-run, approval, audit)
-│   │   ├── detection/     # Sigma engine + alert service
+│   │   ├── actions/       # Action manager: enabled/dry-run/approval flags, safety policy, audit
+│   │   ├── detection/     # Sigma engine, ThreatFox IOC engine, alert service, known-good hashes
+│   │   ├── enrichment/    # IP reputation (AbuseIPDB, GreyNoise, OTX) and ThreatFox feed client
 │   │   ├── ingest/        # Normalize -> pipeline -> detect -> persist
+│   │   ├── notify/        # SMTP notifications
 │   │   ├── pipeline/      # Dedup, baseline, scoring, correlation
-│   │   ├── response/      # Response orchestration (quarantine, allowlist)
+│   │   ├── reputation/    # File hash reputation (CIRCL, MalwareBazaar, VirusTotal)
+│   │   ├── response/      # Response orchestration (quarantine, allowlist), policy engine
+│   │   ├── rules/         # YARA rule bundle served to agents
 │   │   └── storage/       # ClickHouse client + event writer, PostgreSQL client + migrations
-│   └── common/            # Shared types, proto
+│   └── common/            # Shared types, proto and generated code, Ed25519 helpers
 ├── ui/                    # Next.js application
 │   └── src/
 │       ├── app/           # page.tsx (orchestration only)
@@ -235,7 +260,8 @@ sentinel/
 │       └── lib/           # api.ts (apiFetch + X-API-Key), types.ts, utils.ts
 ├── rules/
 │   ├── sigma/            # Sigma detection rules
-│   └── yara/             # YARA file-content rules (not evaluated yet)
+│   ├── yara/             # YARA rules, all platforms
+│   ├── windows/, linux/  # Platform YARA rules (served in the bundle, not scanned yet)
 ├── scripts/              # Build/utility scripts
 ├── tests/                # Integration tests
 └── docs/                 # Documentation
@@ -252,8 +278,12 @@ sentinel/
 ### PostgreSQL (Metadata)
 - Required when `POSTGRES_DSN` is set; server refuses to start without it
 - Migrations are embedded (`//go:embed migrations/*.sql`) and applied once at
-  startup with a checksum + advisory-lock guard
-- Tables: `agents` (agent registry), `schema_migrations`
+  startup with a checksum + advisory-lock guard. Never change a migration
+  that was applied: the checksum mismatch makes the server refuse to start.
+  Add the next numbered file instead.
+- Tables: `agents` (agent registry), `hash_verdicts` (file hash reputation
+  verdicts, valid until `expires_at`; pruned every six hours while the
+  reputation service runs), `schema_migrations`
 - Events and alerts live in ClickHouse; PostgreSQL holds metadata only
 
 ### Development mode
@@ -270,13 +300,23 @@ sentinel/
 - The UI reads `NEXT_PUBLIC_API_KEY`; all fetches go through `src/lib/api.ts`
 
 ### REST Endpoints
-- `GET /api/v1/alerts` - List alerts
+- `GET /api/v1/alerts` - List alerts (`limit` 1..500, 200 by default)
+- `PATCH /api/v1/alerts/:id/status` - Alert lifecycle: `new`, `mitigated`,
+  `resolved`, `dismissed`
+- `POST /api/v1/alerts/bulk-status` - Same, for several alerts at once
 - `POST /api/v1/alerts/:id/action` - Execute response action on alert
 - `GET /api/v1/quarantine` - List quarantined files
 - `GET /api/v1/allowlist` - List allowlist entries
 - `DELETE /api/v1/data/clear` - Clear all data (requires `?confirm=CLEAR_ALL_DATA`)
 - `POST /api/v1/events` - Ingest an event through the single ingestion path
-- `GET /api/v1/agents` - Agent registry (PostgreSQL) + connected agents (gRPC)
+- `GET /api/v1/agents` - Agent registry (PostgreSQL) + connected agents (gRPC),
+  including `stream_connected`
+- `GET /api/v1/rules/yara/bundle?platform=windows|linux` - `tar.gz` with the
+  YARA rules. Headers `X-Bundle-SHA256`, `X-Rule-Count` and, when
+  `SENTINEL_SIGNING_KEY` is set, `X-Bundle-Signature` (Ed25519). No agent
+  downloads it yet.
+- `POST /api/v1/test/action` - Only registered with `SENTINEL_ENABLE_TEST_API=true`.
+  Sends a REAL action to an agent.
 
 ### Agent Deployment (one-liner installs)
 - `GET /api/v1/deploy/agent.ps1` - Templated PowerShell installer (Windows)
@@ -295,6 +335,8 @@ sentinel/
 - `SendEvents` - Stream events from agent (one-way)
 - `Register` - Agent registration
 - `SendHeartbeat` - Health check
+- `ReportActionResult` - Agent reports the outcome of an action; the server
+  updates the action record and marks the alert `mitigated` on success
 - `GetActions` - Deprecated (returns Unimplemented; use Stream)
 - mTLS required by default; `GRPC_INSECURE=true` for local dev only
 
@@ -314,6 +356,10 @@ Raw Event (proto) → Normalize → Pipeline (dedup/scoring/baseline/correlation
   evaluates the detection engine and persists/broadcasts the alerts.
 - Consumed by the gRPC bidirectional `Stream`, the one-way `SendEvents` and the
   HTTP `POST /api/v1/events` alike; all three produce the same result.
+- An alert that repeats a (host, rule, process) alert published inside the
+  dedup window is dropped, so a benign process relaunched with a new PID does
+  not alert on every run. `Stats().Suppressed` counts them. A redelivered
+  event (same ID) is still matched by the rules.
 
 ### Detection Pipeline
 ```
@@ -322,16 +368,29 @@ Event → Sigma Rules → Pipeline Scoring → Correlation → Alert
 
 ### Response Flow
 ```
-Action Request → Validation → Dry-run → Execute → Audit → Notify
+Action Request → Validation → (dry-run | confirmed) → Agent → ActionResult → Record
 ```
 
 ### Response Actions (server)
-- Destructive actions (terminate/kill, quarantine, block) run in dry-run first
-  and require operator approval before execution.
-- Only action types the agent implements are accepted (`kill`, `terminate`,
-  `quarantine`, `block`, `allow`); anything else is rejected.
-- Approved actions are forwarded to the agent through the gRPC bidirectional
-  stream (`AgentStreamManager`).
+- Accepted types are the ones `response.AgentActionSupported` lists: `kill`,
+  `terminate`, `quarantine`, `block`, `allow`. Anything else is rejected with
+  400, including `isolate`, although both agents implement it.
+- A request without `confirmed` is answered as `dry_run` (the action manager
+  is in dry-run mode by default) and never reaches an endpoint.
+- `"confirmed": true` in the body is the operator's approval: the action is
+  sent to the agent through the gRPC stream and the request waits up to 5s
+  for its result. It bypasses both the dry-run default and the approval flag.
+- A request that is not about an alert (`id` = `test`) should carry
+  `not_after`, the Unix time its target was observed. The endpoint refuses to
+  terminate a process created after it; without it a recycled PID is killed.
+  The dashboard sends it from the event's timestamp.
+- The agent re-validates the action, honours its `dry_run` flag and reports
+  the outcome with `ReportActionResult`.
+- The `SafetyConfig` of `pkg/server/actions` is not applied to a dispatched
+  action: the action manager is only asked for its flags.
+- The agents also implement `unisolate` and `notify`. The server pushes
+  `notify` itself for high and critical alerts: a dialog on Windows that lets
+  the user terminate the process, a log line on Linux.
 
 ### Threat Intelligence (server)
 - Off by default: enabled only when `ABUSEIPDB_API_KEY`, `GREYNOISE_API_KEY` or
@@ -345,16 +404,49 @@ Action Request → Validation → Dry-run → Execute → Audit → Notify
   loop keeps the cache fresh; no data leaves the server and no destructive action
   follows an IOC hit alone — it goes through the same human approval path as other
   actions.
+- **File hash reputation**: off by default (`HASH_REPUTATION_ENABLED=true`).
+  The SHA-256 of process images and of dropped files is looked up, outside the
+  ingestion path, only for hashes that are not in `KNOWN_GOOD_HASHES_FILE`.
+  Providers are asked in this order: CIRCL hashlookup (unless
+  `CIRCL_HASHLOOKUP_ENABLED=false`), MalwareBazaar (needs `ABUSECH_AUTH_KEY`)
+  and VirusTotal (needs `VIRUSTOTAL_API_KEY`); the first `malicious` or
+  `known_good` answer ends the lookup. A malicious verdict raises a
+  `reputation/<source>` alert. Known and malicious verdicts are kept for 6h,
+  in memory and in `hash_verdicts` when PostgreSQL is configured; an unknown
+  hash is asked again next time. Only hashes are sent, never file contents.
+- **Where these alerts are published matters**: the IP reputation and file
+  reputation findings bypass the ingest service, so the notifications and the
+  policy engine below never see them.
+
+### Notifications and Policies (server)
+- With `SMTP_HOST`, `SMTP_FROM` and `SMTP_TO` set, high and critical alerts
+  are emailed (`pkg/server/notify`).
+- `SENTINEL_POLICY_FILE` holds a YAML list of policy rules (`pkg/server/response`).
+  A match is only logged today: no action is dispatched, and the action names
+  of its schema (`kill_tree`, `quarantine_image`, `isolate_host`) do not exist.
+- Both run from the ingest service's `OnAlert` hook, so they only see alerts
+  published through the ingestion path.
 
 ## Important Notes
 
 ### Safety Features
-- All destructive actions disabled by default (dry-run mode)
-- `require_approval` flag for sensitive operations
-- Complete audit trail
+- A response action only reaches an endpoint when the request says
+  `"confirmed": true`; otherwise it is answered as a dry run. The
+  confirmation is a client-supplied flag (the UI asks in `ConfirmActionModal`):
+  the server has no approval step of its own.
+- The agent re-validates every action and honours its `dry_run` flag
+- `ResponseManager` records every action, and the outcome reported by the
+  agent updates that record and the alert
+- `POST /api/v1/test/action` dispatches real actions; it exists only with
+  `SENTINEL_ENABLE_TEST_API=true`
 
 ### Content Signing
-- Not implemented: detection rules are not signed or verified
+- Not implemented end to end. The YARA bundle can be signed with Ed25519
+  (`SENTINEL_SIGNING_KEY`), but nothing verifies that signature and Sigma
+  rules are not signed at all.
+- The agent self-update compares the SHA-256 of the downloaded binary with
+  `/api/v1/deploy/checksums`, served by the same server: it protects against a
+  corrupted download, not against a compromised server.
 - The agent keeps its own identity on disk (stable across restarts)
 
 ### Performance Targets

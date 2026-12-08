@@ -136,8 +136,7 @@ Phase 0 (base of events, detection and persistence) is implemented:
   digest of a stable file.
 
 Phase 1 (ThreatFox IOC feeds, YARA file scanning, ransomware detection,
-additional Sigma governance) builds on top of this base. The first increment is
-implemented:
+additional Sigma governance) builds on top of this base. This is implemented:
 
 - **ThreatFox IOC matching by file hash**: a background refresh loop keeps the
   ThreatFox indicator cache fresh; the detection path only reads the cache, so
@@ -149,6 +148,22 @@ implemented:
 - **Configuration**: set `THREATFOX_ENABLED=true` (default off),
   `THREATFOX_REFRESH` (default `1h`), `THREATFOX_URL` for a mirror. See
   `.env.example`.
+- **IP reputation**: AbuseIPDB, GreyNoise and AlienVault OTX are asked about
+  the public addresses behind alerts.
+- **File hash reputation**: CIRCL hashlookup, MalwareBazaar and VirusTotal are
+  asked about the SHA-256 of executables and of the files that appear in the
+  agent's watched drop folders.
+- **Closed-loop response**: the agent reports the outcome of every action, the
+  dashboard shows it, and the alert is marked `mitigated` when containment
+  succeeded. Alerts can be resolved or dismissed, also in bulk.
+- **Notifications**: a dialog on the endpoint and an email for high and
+  critical alerts.
+
+Still open from Phase 1:
+
+- **YARA file scanning**: the server builds a bundle with the rules in
+  `rules/yara`, `rules/windows` and `rules/linux` and serves it, optionally
+  signed, but no agent downloads or scans it yet.
 
 ## Technology Stack
 
@@ -234,7 +249,7 @@ Agent (mTLS) → Server → Sigma Engine → Pipeline → Alerts → Dashboard
 | GRPC_INSECURE | false | Set `true` to run gRPC without mTLS (dev only) |
 | SENTINEL_INSECURE | false | Set `true` to run the agent without TLS (dev only) |
 | CLICKHOUSE_DSN | tcp://clickhouse:9000?... | ClickHouse connection |
-| POSTGRES_DSN | - | PostgreSQL DSN (agent registry, threat intel cache, rule bundles). Empty = explicit development mode without persistence |
+| POSTGRES_DSN | - | PostgreSQL DSN (agent registry and file hash verdicts). Empty = explicit development mode without persistence |
 | POSTGRES_MAX_CONNS | 10 | PostgreSQL pool size |
 | SENTINEL_EVENT_TIMEOUT | 5s | Event processing timeout |
 | SENTINEL_MAX_HASH_BYTES | 134217728 | Max executable image size to hash (128 MB) |
@@ -248,12 +263,38 @@ Agent (mTLS) → Server → Sigma Engine → Pipeline → Alerts → Dashboard
 | GREYNOISE_API_KEY | - | Threat intel: enables GreyNoise (free tier: 50 lookups a week) |
 | ALIENVAULT_OTX_ENABLED | false | Threat intel: `true` enables AlienVault OTX |
 | ALIENVAULT_OTX_API_KEY | - | Optional, raises the OTX rate limit |
+| THREATFOX_ENABLED | false | File-hash IOC feed from ThreatFox. No data leaves the server |
+| THREATFOX_REFRESH | 1h | How often the ThreatFox feed is refreshed |
+| THREATFOX_URL | https://threatfox-api.abuse.ch/api/v1/ | Feed endpoint, for mirrors |
+| ABUSECH_AUTH_KEY | - | abuse.ch Auth-Key: raises the ThreatFox rate limit and enables MalwareBazaar |
+| HASH_REPUTATION_ENABLED | false | File hash reputation: asks about the SHA-256 of executables and dropped files |
+| CIRCL_HASHLOOKUP_ENABLED | true | Ask CIRCL hashlookup (no key needed) |
+| VIRUSTOTAL_API_KEY | - | Enables VirusTotal as a reputation provider |
+| KNOWN_GOOD_HASHES_FILE | - | File with known-good SHA-256 hashes that are never looked up |
+| SMTP_HOST, SMTP_FROM, SMTP_TO | - | All three enable email notifications for high and critical alerts |
+| SENTINEL_POLICY_FILE | - | YAML response policies. A match is only logged; no action is dispatched |
+| SENTINEL_SIGNING_KEY | - | Ed25519 private key (hex) that signs the YARA rule bundle. Nothing verifies it yet |
+| SENTINEL_ENABLE_TEST_API | false | Exposes `POST /api/v1/test/action`, which sends real actions to agents |
+
+`.env.example` lists every variable, including the optional ones.
 
 Threat intelligence is off by default. When a source is configured, the server
 asks that third party about the public addresses behind **alerts only**, never
 about every connection, because each lookup sends the address to the source and
 spends its quota. A confirmed malicious address raises a
 `threat-intel/ip-reputation` alert, once per host and address per hour.
+
+File hash reputation is off by default as well. With
+`HASH_REPUTATION_ENABLED=true` the server asks CIRCL hashlookup, MalwareBazaar
+and VirusTotal, in that order, about the SHA-256 of the executables that start
+and of the files that appear in the agent's watched drop folders. The first
+`malicious` or `known_good` answer ends the lookup. Only hashes are sent, never
+file contents. A malicious verdict raises a `reputation/<source>` alert.
+Verdicts are kept for six hours, also in PostgreSQL when it is configured.
+
+Response actions reach an endpoint only when the request carries
+`"confirmed": true`; anything else is answered as a dry run. The dashboard asks
+for that confirmation before sending it.
 
 Copy `.env.example` to `.env` and set strong values for `SENTINEL_API_KEY` and
 `CLICKHOUSE_PASSWORD` before running Docker Compose.
@@ -269,6 +310,20 @@ persist them):
 | SENTINEL_CERT_DIR | certs | Directory with agent mTLS certs |
 | SENTINEL_INSECURE | false | Explicit opt-in to run without TLS (dev only) |
 | SENTINEL_AGENT_ID | (generated) | Optional stable identity override |
+| SENTINEL_AGENT_ID_FILE | agent.id in the state directory | File where the generated ID is kept |
+| SENTINEL_PROCESS_INTERVAL | 2s | Process collection interval |
+| SENTINEL_NETWORK_INTERVAL | 5s | Network connection collection interval |
+| SENTINEL_FILE_WATCH_INTERVAL | 5s | Drop-folder scan interval |
+| SENTINEL_MAX_HASH_BYTES | 134217728 | Largest file the agent hashes (128 MB) |
+| SENTINEL_HASH_CACHE_ENTRIES | 4096 | Bounded in-memory hash cache |
+| SENTINEL_DISABLE_ETW | false | `true` disables the real-time process trace on Windows (polling only) |
+| SENTINEL_HTTP_URL | - | Base URL of the server HTTP API. Setting it enables the self-update loop |
+| SENTINEL_UPDATE_INTERVAL | 15m | How often the agent checks for a new version |
+| SENTINEL_AUTO_UPDATE | true | `false` disables the self-update loop |
+
+The self-update loop replaces the agent binary when the server publishes a
+different version. It checks the download against the SHA-256 that the same
+server publishes; there is no signature.
 
 ## Security Notes
 
