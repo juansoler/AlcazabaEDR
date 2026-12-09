@@ -1,6 +1,7 @@
 package main
 
 import (
+	"runtime"
 	"strings"
 	"testing"
 
@@ -25,6 +26,11 @@ func useFakeContainment(t *testing.T, procs []collectors.ProcessEntry) *fakeCont
 }
 
 func TestTerminateTree(t *testing.T) {
+	// A name the platform's protection list really contains.
+	protectedName := "lsass.exe"
+	if runtime.GOOS != "windows" {
+		protectedName = "sshd"
+	}
 	procs := []collectors.ProcessEntry{
 		{ProcessID: 1000, ParentProcessID: 1, Name: "explorer.exe", CreateTime: 100},
 		{ProcessID: 2000, ParentProcessID: 1000, Name: "malware.exe", CreateTime: 200},
@@ -32,7 +38,7 @@ func TestTerminateTree(t *testing.T) {
 		{ProcessID: 2002, ParentProcessID: 2001, Name: "powershell.exe", CreateTime: 220},
 		// PID 2000 was recycled: this "child" is older than its supposed parent.
 		{ProcessID: 3000, ParentProcessID: 2000, Name: "unrelated.exe", CreateTime: 150},
-		{ProcessID: 2003, ParentProcessID: 2000, Name: "lsass.exe", CreateTime: 230},
+		{ProcessID: 2003, ParentProcessID: 2000, Name: protectedName, CreateTime: 230},
 	}
 
 	tests := []struct {
@@ -43,7 +49,7 @@ func TestTerminateTree(t *testing.T) {
 		wantMsg    string
 	}{
 		{name: "kills tree children first", params: ActionParameters{TargetID: "2000", CreateTime: 200},
-			wantOK: true, wantKilled: []uint32{2002, 2001, 2000}, wantMsg: "lsass.exe(2003)"},
+			wantOK: true, wantKilled: []uint32{2002, 2001, 2000}, wantMsg: protectedName + "(2003)"},
 		{name: "refuses recycled PID by create time", params: ActionParameters{TargetID: "2000", CreateTime: 199},
 			wantMsg: "PID reused"},
 		{name: "refuses PID created after detection", params: ActionParameters{TargetID: "2000", NotAfter: 199},

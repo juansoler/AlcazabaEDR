@@ -41,7 +41,9 @@ Gid:	1000	1000	1000	1000`
 	}
 
 	// ...and an unknown UID is reported numerically instead of invented.
-	if got := parseProcUser(status); got != "1000" && !strings.Contains(got, "1") {
+	// UID 1000 may be a real account on the machine (CI runners have one), so
+	// the result is either its name or the number: never empty or "unknown".
+	if got := parseProcUser(status); got == "" || got == unknownUser {
 		t.Fatalf("parseProcUser = %q", got)
 	}
 	if got := parseProcUser("Name: x\n"); got != unknownUser {

@@ -192,6 +192,9 @@ func TestQuarantineFile_MovesFileAndKeepsContent(t *testing.T) {
 	if !strings.HasSuffix(entries[0].Name(), "payload.exe.quarantine") {
 		t.Errorf("quarantined name = %q, want the .quarantine suffix", entries[0].Name())
 	}
+	// Quarantined files are made unreadable on purpose (chmod 0 on Linux);
+	// restoring read access is what a restore does before moving them back.
+	_ = os.Chmod(filepath.Join(dir, "quarantine", entries[0].Name()), 0o600)
 	data, err := os.ReadFile(filepath.Join(dir, "quarantine", entries[0].Name()))
 	if err != nil || string(data) != "malicious bytes" {
 		t.Errorf("quarantined content = %q %v", data, err)
