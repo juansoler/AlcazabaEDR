@@ -16,6 +16,21 @@ Sistema de detección y respuesta en endpoints (EDR) y telemetría extendida (XD
 
 ## Despliegue con Docker (Recomendado para el Servidor + UI)
 
+### Instalación automática del Servidor en un comando (One-Liner)
+
+**Linux** (Docker + Docker Compose v2):
+```bash
+curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/scripts/install-server.sh | bash
+```
+
+**Windows** (PowerShell + Docker Desktop):
+```powershell
+irm "https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/scripts/install-server.ps1" | iex
+```
+Ambos scripts clonan el repositorio, generan automáticamente `.env` con claves aleatorias y certificados mTLS en `certs/`, y levantan ClickHouse, PostgreSQL, Sentinel Server y Sentinel UI.
+
+### Instalación manual con Docker Compose
+
 ### Requisitos previos
 - Docker y Docker Compose v2 (`docker compose`).
 - Certificados mTLS en `certs/` y variables en `.env`.
@@ -63,8 +78,15 @@ docker compose up -d --build server
 
 #### Opción A: Despliegue automático del agente (one-liner)
 Desde PowerShell **como Administrador** (necesario para ETW, Event Log y FIM en rutas del sistema):
+
+**Directo desde tu servidor Sentinel** (incluye certificados mTLS y auto-registro):
 ```powershell
 irm "http://<IP_SERVIDOR>:8080/api/v1/deploy/agent.ps1?api_key=<TU_API_KEY>" | iex
+```
+
+**O vía script de GitHub** (apuntando al servidor o descargando desde GitHub Releases):
+```powershell
+$env:SENTINEL_SERVER_URL="http://<IP_SERVIDOR>:8080"; $env:SENTINEL_API_KEY="<TU_API_KEY>"; irm "https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/scripts/install-agent.ps1" | iex
 ```
 El instalador descarga `sentinel-agent-windows-amd64.exe`, verifica su SHA-256 contra `/api/v1/deploy/checksums`, instala los certificados mTLS y registra la tarea programada/servicio con auto-actualización habilitada.
 
@@ -88,8 +110,15 @@ $env:SENTINEL_API_KEY = "<TU_API_KEY>"
 ### Linux (Agente y Servidor)
 
 #### Opción A: Despliegue automático del agente (`systemd` one-liner)
+
+**Directo desde tu servidor Sentinel** (incluye certificados mTLS y auto-registro):
 ```bash
 curl -fsSL "http://<IP_SERVIDOR>:8080/api/v1/deploy/agent.sh?api_key=<TU_API_KEY>" | sudo bash
+```
+
+**O vía script de GitHub** (apuntando al servidor o descargando desde GitHub Releases):
+```bash
+curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/scripts/install-agent.sh | sudo SENTINEL_SERVER_URL="http://<IP_SERVIDOR>:8080" SENTINEL_API_KEY="<TU_API_KEY>" bash
 ```
 El script descarga `sentinel-agent-linux-amd64`, verifica su SHA-256, configura los certificados mTLS y crea el servicio `systemd` `sentinel-agent`.
 
