@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  Skull, FileLock, Ban, ShieldCheck, X, RefreshCw, CheckCircle2, AlertCircle, Wifi, WifiOff
+  Skull, FileLock, Ban, ShieldCheck, ShieldAlert, ShieldOff, X, RefreshCw, CheckCircle2, AlertCircle, Wifi, WifiOff
 } from 'lucide-react';
 import type { ActionResult, Agent, PendingActionRequest } from '@/lib/types';
 
@@ -47,6 +47,20 @@ export function ConfirmActionModal({
       color: 'text-emerald-400 bg-emerald-500/15 border-emerald-500/30',
       btn: 'bg-emerald-600 hover:bg-emerald-700',
       summary: 'Permitirá este indicador en el agente para evitar falsos positivos.',
+    },
+    isolate: {
+      title: 'Aislar Endpoint de la Red',
+      icon: ShieldAlert,
+      color: 'text-red-400 bg-red-500/15 border-red-500/30',
+      btn: 'bg-red-600 hover:bg-red-700',
+      summary: 'Bloqueará todo el tráfico de red del equipo excepto la comunicación con Sentinel EDR.',
+    },
+    unisolate: {
+      title: 'Quitar Aislamiento de Red',
+      icon: ShieldOff,
+      color: 'text-emerald-400 bg-emerald-500/15 border-emerald-500/30',
+      btn: 'bg-emerald-600 hover:bg-emerald-700',
+      summary: 'Restaurará la conectividad de red normal en el endpoint.',
     },
   }[request.actionType];
 

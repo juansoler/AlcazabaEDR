@@ -4,14 +4,21 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"time"
 
 	"sentinel/pkg/agent/collectors"
+	"sentinel/pkg/agent/scanner"
 	pb "sentinel/pkg/common"
 )
 
-var eventSequence atomic.Uint64
+var (
+	eventSequence   atomic.Uint64
+	agentEventsChan atomic.Pointer[chan *pb.Event]
+)
 
 // eventID returns a unique event identifier. The nanosecond timestamp plus a
 // per-process sequence is unique within an agent, and the agent ID in the
@@ -84,6 +91,60 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 				Timestamp: d.Timestamp,
 			}},
 		}, true
+	case *collectors.DNSQueryData:
+		proc := d.ProcessPath
+		if proc == "" {
+			proc = d.ProcessName
+		}
+		return &pb.Event{
+			EventId:   eventID("dns"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_NETWORK,
+			Timestamp: now,
+			EventData: &pb.Event_Network{Network: &pb.NetworkEvent{
+				Protocol:      "dns",
+				RemoteAddress: d.QueryName,
+				State:         "QUERY",
+				Pid:           int32(d.PID),
+				ProcessName:   proc,
+				Timestamp:     d.Timestamp,
+			}},
+		}, true
+	case *collectors.RegistryData:
+		details := strings.ReplaceAll(d.Details, "|", " ")
+		if len(details) > 256 {
+			details = details[:256]
+		}
+		return &pb.Event{
+			EventId:   eventID("reg"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    d.TargetObject,
+				ProcessName: fmt.Sprintf("reg:%s|%s|%s", d.Operation, d.Severity, details),
+				Pid:         int32(d.PID),
+				Timestamp:   d.Timestamp,
+			}},
+		}, true
+	case *collectors.FIMEventData:
+		oldShort := d.OldSHA256
+		if len(oldShort) > 12 {
+			oldShort = oldShort[:12]
+		}
+		return &pb.Event{
+			EventId:   eventID("fim"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    d.FilePath,
+				Sha256:      d.NewSHA256,
+				FileSize:    d.FileSize,
+				ProcessName: fmt.Sprintf("fim:%s|%s|%s", d.Operation, d.Severity, oldShort),
+				Timestamp:   d.Timestamp,
+			}},
+		}, true
 	}
 
 	return nil, false
@@ -93,18 +154,121 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 // Collectors keep running while the server is unreachable, so nothing that
 // happens on the endpoint is missed during an outage.
 func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
+	agentEventsChan.Store(&buffer)
 	items := make(chan interface{}, 1024)
 
 	processes := collectors.NewProcessCollector()
 	connections := collectors.NewNetworkCollector()
 	connections.SetProcessLookup(processes)
 	files := collectors.NewFileWatcher()
+	winlog := collectors.NewWinlogCollector(stateDirectory())
+	fim := collectors.NewFIMCollector(nil)
 
 	go processes.Start(ctx, items)
 	go connections.Start(ctx, items)
 	go files.Start(ctx, items)
+	go winlog.Start(ctx, items)
+	go fim.Start(ctx, items)
 
 	pumpEvents(ctx, items, hostID, buffer)
+}
+
+func scanAndEmitYARA(ctx context.Context, hostID, filePath, sha string, size int64, pid int32, buffer chan *pb.Event) {
+	matches := scanFileWithYARA(ctx, filePath, sha)
+	if len(matches) == 0 {
+		return
+	}
+	recordAndPublishYARA(hostID, filePath, sha, size, pid, matches, buffer)
+}
+
+func recordAndPublishYARA(hostID, filePath, sha string, size int64, pid int32, matches []scanner.Match, buffer chan *pb.Event) []LocalDetection {
+	if sha == "" {
+		sha = computeFileSHA256(filePath)
+	}
+	if size == 0 {
+		if info, err := os.Stat(filePath); err == nil {
+			size = info.Size()
+		}
+	}
+	if hostID == "" {
+		hostID = globalState.HostID()
+	}
+	if buffer == nil {
+		if ptr := agentEventsChan.Load(); ptr != nil {
+			buffer = *ptr
+		}
+	}
+	dets := recordYARAMatches(filePath, sha, pid, matches)
+	for i, m := range matches {
+		sev := yaraMatchSeverity(m)
+		threat := m.Meta["threat_name"]
+		if threat == "" {
+			threat = m.Rule
+		}
+		if entry := m.Meta["archive_entry"]; entry != "" {
+			threat = fmt.Sprintf("%s (%s)", threat, entry)
+		}
+		if i < len(dets) {
+			log.Printf("YARA MATCH [%s] rule=%s file=%s", sev, m.Rule, filePath)
+		}
+		if buffer != nil && hostID != "" {
+			ev := &pb.Event{
+				EventId:   eventID("yara"),
+				HostId:    hostID,
+				EventType: pb.EventType_EVENT_TYPE_HASH,
+				Timestamp: time.Now().Unix(),
+				EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+					FilePath:    filePath,
+					Sha256:      sha,
+					FileSize:    size,
+					ProcessName: fmt.Sprintf("yara:%s|%s|%s", m.Rule, sev, threat),
+					Pid:         pid,
+					Timestamp:   time.Now().Unix(),
+				}},
+			}
+			select {
+			case buffer <- ev:
+			default:
+			}
+		}
+	}
+
+	// Offline fallback: when genuinely disconnected from the server (after the
+	// initial 15s startup connection window) and auto-quarantine policy is
+	// active, contain non-system YARA hits locally right away.
+	snap := globalState.Snapshot()
+	if !snap.Connected && time.Since(agentStartedAt) > 15*time.Second && snap.PreventionMode != "detect_only" && filePath != "" && !isProtectedOfflineAutoPath(filePath) && !isAllowlistedLocally(filePath, sha) {
+		res := quarantineFileWithMeta(filePath, "Auto-cuarentena local (modo offline) por firma YARA", "")
+		if res.Success {
+			log.Printf("OFFLINE AUTO-QUARANTINE: %s", filePath)
+		}
+	}
+	return dets
+}
+
+func isProtectedOfflineAutoPath(filePath string) bool {
+	winNorm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), "/", `\`))
+	for _, p := range []string{`c:\windows\`, `c:\program files\`, `c:\program files (x86)\`, `c:\programdata\sentinel\`} {
+		if strings.HasPrefix(winNorm, p) {
+			return true
+		}
+	}
+	unixNorm := strings.ToLower(filepath.ToSlash(strings.TrimSpace(filePath)))
+	for _, p := range []string{"/bin/", "/sbin/", "/usr/", "/lib/", "/lib64/", "/boot/", "/etc/", "/opt/sentinel/", "/var/lib/sentinel/"} {
+		if strings.HasPrefix(unixNorm, p) {
+			return true
+		}
+	}
+	return false
+}
+
+func isAllowlistedLocally(filePath, sha string) bool {
+	for _, entry := range loadAllowlistEntries() {
+		if strings.EqualFold(entry, filePath) || (sha != "" && strings.EqualFold(entry, sha)) {
+			return true
+		}
+	}
+	return false
 }
 
 // pumpEvents converts what the collectors produce into events and queues
@@ -124,6 +288,18 @@ func pumpEvents(ctx context.Context, items <-chan interface{}, hostID string, bu
 			event, ok := buildEvent(hostID, item)
 			if !ok {
 				continue
+			}
+			switch d := item.(type) {
+			case *collectors.HashData:
+				go scanAndEmitYARA(ctx, hostID, d.FilePath, d.SHA256, d.FileSize, 0, buffer)
+			case *collectors.FIMEventData:
+				if (d.Operation == "created" || d.Operation == "modified") && d.NewSHA256 != "" {
+					go scanAndEmitYARA(ctx, hostID, d.FilePath, d.NewSHA256, d.FileSize, 0, buffer)
+				}
+			case *collectors.ProcessData:
+				if d.Path != "" {
+					go scanAndEmitYARA(ctx, hostID, d.Path, d.Hash, 0, int32(d.ID), buffer)
+				}
 			}
 			select {
 			case buffer <- event:

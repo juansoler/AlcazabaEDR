@@ -51,6 +51,8 @@ type Options struct {
 	// OnAlert is invoked asynchronously for each published alert (e.g. for
 	// SMTP notifications or automatic response policy evaluation).
 	OnAlert func(alert detection.Alert)
+	// SequenceCorrelator optionally detects multi-event attack chains across a host.
+	SequenceCorrelator *pipeline.SequenceCorrelator
 }
 
 // DefaultEventTimeout is the processing budget of one event.
@@ -122,11 +124,12 @@ func (r Result) Alerted() bool { return len(r.Alerts) > 0 }
 // recorded and the event is still stored; an alert produced by a rule is
 // persisted whatever the heuristic score of the event is.
 type Service struct {
-	pipeline *pipeline.Pipeline
-	engine   Engine
-	alerts   AlertPublisher
-	events   EventSink
-	options  Options
+	pipeline  *pipeline.Pipeline
+	sequences *pipeline.SequenceCorrelator
+	engine    Engine
+	alerts    AlertPublisher
+	events    EventSink
+	options   Options
 
 	stats struct {
 		processed, invalid, engineErrors, storeFailed, suppressed atomic.Int64
@@ -169,6 +172,7 @@ func New(eventPipeline *pipeline.Pipeline, engine Engine, alerts AlertPublisher,
 	}
 	return &Service{
 		pipeline:   eventPipeline,
+		sequences:  options.SequenceCorrelator,
 		engine:     engine,
 		alerts:     alerts,
 		events:     events,
@@ -223,6 +227,31 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 		// different facts and neither hides the other.
 		if !result.Duplicate && s.pipeline.ShouldAlert(result.Normalized) {
 			alerts = append(alerts, HeuristicAlert(result.Normalized, s.options.SeverityFor(result.Normalized.Score)))
+		}
+
+		if !result.Duplicate && s.sequences != nil {
+			for _, sm := range s.sequences.Evaluate(result.Normalized) {
+				alerts = append(alerts, detection.Alert{
+					ID:              fmt.Sprintf("seq_%s_%s_%d", sm.RuleID, event.GetHostId(), time.Now().UnixNano()),
+					RuleID:          sm.RuleID,
+					RuleTitle:       sm.Title,
+					Severity:        sm.Severity,
+					Description:     sm.Description,
+					HostID:          event.GetHostId(),
+					EventID:         event.GetEventId(),
+					Timestamp:       time.Now(),
+					EventData:       sm.EventData,
+					Category:        "correlation",
+					Tags:            sm.MitreTags,
+					Status:          "new",
+					Score:           sm.Score,
+					DetectionMethod: "sequence",
+					DetectionType:   "correlation",
+					Engine:          "sequence_correlator",
+					EngineVersion:   "1",
+					Source:          "pipeline",
+				})
+			}
 		}
 
 		// Drop repeated benign alerts from the same process inside the

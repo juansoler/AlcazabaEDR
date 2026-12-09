@@ -26,7 +26,7 @@ func startAutoUpdateLoop(ctx context.Context) {
 	if os.Getenv("SENTINEL_AUTO_UPDATE") == "false" {
 		return
 	}
-	baseURL := strings.TrimRight(os.Getenv("SENTINEL_HTTP_URL"), "/")
+	baseURL := resolvedHTTPURL()
 	if baseURL == "" {
 		return
 	}
@@ -39,6 +39,10 @@ func startAutoUpdateLoop(ctx context.Context) {
 		}
 	}
 
+	// Run an initial check shortly after startup so outdated agents update quickly.
+	initTimer := time.NewTimer(15 * time.Second)
+	defer initTimer.Stop()
+
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
@@ -46,8 +50,20 @@ func startAutoUpdateLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
+		case <-initTimer.C:
+			if apiKey == "" {
+				continue
+			}
+			if updated, _, err := checkAndApplyUpdate(ctx, &http.Client{Timeout: 60 * time.Second}, baseURL, apiKey, version, false, false); err != nil {
+				log.Printf("auto-update: %v", err)
+			} else if updated {
+				return
+			}
 		case <-ticker.C:
-			if updated, err := checkAndApplyUpdate(ctx, &http.Client{Timeout: 30 * time.Second}, baseURL, apiKey, version); err != nil {
+			if apiKey == "" {
+				continue
+			}
+			if updated, _, err := checkAndApplyUpdate(ctx, &http.Client{Timeout: 60 * time.Second}, baseURL, apiKey, version, false, false); err != nil {
 				log.Printf("auto-update: %v", err)
 			} else if updated {
 				return
@@ -56,40 +72,83 @@ func startAutoUpdateLoop(ctx context.Context) {
 	}
 }
 
-func checkAndApplyUpdate(ctx context.Context, client *http.Client, baseURL, apiKey, currentVersion string) (bool, error) {
+func checkAndApplyUpdate(ctx context.Context, client *http.Client, baseURL, apiKey, currentVersion string, force bool, deferRestart bool) (bool, string, error) {
+	baseURL = strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if baseURL == "" {
+		baseURL = resolvedHTTPURL()
+	}
+	if apiKey == "" {
+		apiKey = os.Getenv("SENTINEL_API_KEY")
+	}
+
+	globalState.SetUpdateInfo("checking", "", "", "", false)
+
 	info, err := fetchDeployInfo(ctx, client, baseURL, apiKey)
 	if err != nil {
-		return false, err
-	}
-	if info.Version == "" || info.Version == currentVersion {
-		return false, nil
+		globalState.SetUpdateInfo("error", "", "", err.Error(), false)
+		return false, "", err
 	}
 
 	platform := runtime.GOOS
 	if platform != "windows" && platform != "linux" {
-		return false, nil
+		globalState.SetUpdateInfo("up_to_date", info.Version, "", "", false)
+		return false, "unsupported platform for auto-update", nil
 	}
 
 	expectedSHA, err := fetchExpectedChecksum(ctx, client, baseURL, apiKey, platform)
 	if err != nil {
-		return false, err
+		globalState.SetUpdateInfo("error", info.Version, "", err.Error(), false)
+		return false, "", err
 	}
+
+	currentSHA := globalState.Snapshot().BinarySHA256
+	if currentSHA == "" {
+		currentSHA = computeSelfSHA256()
+	}
+
+	versionDiff := info.Version != "" && info.Version != currentVersion
+	hashDiff := expectedSHA != "" && currentSHA != "" && !strings.EqualFold(expectedSHA, currentSHA)
+	needsUpdate := force || versionDiff || hashDiff
+
+	if !needsUpdate {
+		globalState.SetUpdateInfo("up_to_date", info.Version, expectedSHA, "", false)
+		return false, fmt.Sprintf("agente actualizado (%s)", currentVersion), nil
+	}
+
+	globalState.SetUpdateInfo("downloading", info.Version, expectedSHA, "", true)
 
 	exePath, err := os.Executable()
 	if err != nil {
-		return false, err
+		globalState.SetUpdateInfo("error", info.Version, expectedSHA, err.Error(), true)
+		return false, "", err
 	}
 	tmpPath := exePath + ".new"
 	if err := downloadAndVerify(ctx, client, baseURL+"/api/v1/deploy/download/"+platform, apiKey, tmpPath, expectedSHA); err != nil {
 		_ = os.Remove(tmpPath)
-		return false, err
+		globalState.SetUpdateInfo("error", info.Version, expectedSHA, err.Error(), true)
+		return false, "", err
+	}
+
+	globalState.SetUpdateInfo("restarting", info.Version, expectedSHA, "", false)
+	msg := fmt.Sprintf("actualización aplicada a %s (SHA-256 %s); reiniciando agente", info.Version, expectedSHA[:12])
+
+	if deferRestart {
+		go func() {
+			time.Sleep(1500 * time.Millisecond)
+			if err := replaceAndRestart(exePath, tmpPath); err != nil {
+				_ = os.Remove(tmpPath)
+				log.Printf("auto-update restart failed: %v", err)
+			}
+		}()
+		return true, msg, nil
 	}
 
 	if err := replaceAndRestart(exePath, tmpPath); err != nil {
 		_ = os.Remove(tmpPath)
-		return false, err
+		globalState.SetUpdateInfo("error", info.Version, expectedSHA, err.Error(), true)
+		return false, "", err
 	}
-	return true, nil
+	return true, msg, nil
 }
 
 func fetchDeployInfo(ctx context.Context, client *http.Client, baseURL, apiKey string) (deployInfoResponse, error) {
@@ -115,6 +174,9 @@ func fetchDeployInfo(ctx context.Context, client *http.Client, baseURL, apiKey s
 	return info, nil
 }
 
+// fetchExpectedChecksum supports both the nested server Checksums payload
+// ({"version":"...","binaries":{"windows":{"sha256":"..."},"linux":{"sha256":"..."}}})
+// and legacy flat {"windows":"...","linux":"..."} responses.
 func fetchExpectedChecksum(ctx context.Context, client *http.Client, baseURL, apiKey, platform string) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/api/v1/deploy/checksums", nil)
 	if err != nil {
@@ -131,15 +193,33 @@ func fetchExpectedChecksum(ctx context.Context, client *http.Client, baseURL, ap
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("deploy/checksums status %d", resp.StatusCode)
 	}
-	var sums map[string]string
-	if err := json.NewDecoder(resp.Body).Decode(&sums); err != nil {
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
 		return "", err
 	}
-	sum := strings.TrimSpace(sums[platform])
-	if sum == "" {
-		return "", fmt.Errorf("no checksum available for %s", platform)
+
+	var nested struct {
+		Version  string `json:"version"`
+		Binaries map[string]struct {
+			File   string `json:"file"`
+			SHA256 string `json:"sha256"`
+		} `json:"binaries"`
 	}
-	return strings.ToLower(sum), nil
+	var sum string
+	if json.Unmarshal(raw, &nested) == nil && len(nested.Binaries) > 0 {
+		sum = strings.TrimSpace(nested.Binaries[platform].SHA256)
+	}
+	if sum == "" {
+		var flat map[string]string
+		if json.Unmarshal(raw, &flat) == nil {
+			sum = strings.TrimSpace(flat[platform])
+		}
+	}
+	sum = strings.ToLower(sum)
+	if sum == "" || strings.Trim(sum, "0") == "" {
+		return "", fmt.Errorf("no valid checksum available for %s", platform)
+	}
+	return sum, nil
 }
 
 func downloadAndVerify(ctx context.Context, client *http.Client, url, apiKey, destPath, expectedSHA string) error {

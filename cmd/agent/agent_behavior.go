@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -40,6 +41,16 @@ func startBehaviorContainmentLoop(ctx context.Context) {
 				if anomaly := monitor.RecordDiskBytes(p.ProcessID, p.Name, p.ExePath, written, now); anomaly != nil {
 					log.Printf("BEHAVIOR ANOMALY: %s pid=%d (%s) rate=%.1f MB/s baseline=%.1f MB/s",
 						anomaly.Kind, anomaly.PID, anomaly.ProcessName, anomaly.RateBps/(1<<20), anomaly.BaselineBps/(1<<20))
+					globalState.AddDetection(LocalDetection{
+						Severity:    "high",
+						Source:      "behavior",
+						RuleID:      "behavior/disk-write-anomaly",
+						Title:       "Anomalía de escritura en disco",
+						Description: fmt.Sprintf("Tasa de escritura inusual: %.1f MB/s (baseline %.1f MB/s)", anomaly.RateBps/(1<<20), anomaly.BaselineBps/(1<<20)),
+						FilePath:    p.ExePath,
+						ProcessName: anomaly.ProcessName,
+						PID:         fmt.Sprintf("%d", anomaly.PID),
+					})
 				}
 			}
 		}

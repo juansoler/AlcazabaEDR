@@ -80,9 +80,10 @@ type AllowlistEntry struct {
 type ResponseAction struct {
 	ActionID     string             `json:"action_id"`
 	AlertID      string             `json:"alert_id"`
+	HostID       string             `json:"host_id,omitempty"`
 	ActionType   ResponseActionType `json:"action_type"`
 	TargetID     string             `json:"target_id"`   // PID, hash, path
-	TargetType   string             `json:"target_type"` // "process", "file", "network"
+	TargetType   string             `json:"target_type"` // "process", "file", "network", "host"
 	Status       string             `json:"status"`      // "pending", "executed", "failed"
 	ExecutedAt   *time.Time         `json:"executed_at,omitempty"`
 	ExecutedBy   string             `json:"executed_by"` // "auto", "user"
@@ -162,6 +163,7 @@ type ResponseManager struct {
 	allowlistPath string
 	actionsPath   string
 	actionsMu     sync.Mutex
+	recordsMu     sync.Mutex
 }
 
 // NewResponseManager crea un nuevo manager de respuesta
@@ -391,6 +393,12 @@ func (rm *ResponseManager) GetQuarantineRecord(quarantineID string) (*Quarantine
 
 // LoadQuarantineRecords carga todos los registros de cuarentena
 func (rm *ResponseManager) LoadQuarantineRecords() ([]QuarantineRecord, error) {
+	rm.recordsMu.Lock()
+	defer rm.recordsMu.Unlock()
+	return rm.loadQuarantineRecordsUnlocked()
+}
+
+func (rm *ResponseManager) loadQuarantineRecordsUnlocked() ([]QuarantineRecord, error) {
 	recordPath := filepath.Join(rm.quarantineDir, "records.json")
 	data, err := os.ReadFile(recordPath)
 	if err != nil {
@@ -409,7 +417,14 @@ func (rm *ResponseManager) LoadQuarantineRecords() ([]QuarantineRecord, error) {
 
 // SaveQuarantineRecord guarda un registro de cuarentena
 func (rm *ResponseManager) SaveQuarantineRecord(record QuarantineRecord) error {
-	records, _ := rm.LoadQuarantineRecords()
+	rm.recordsMu.Lock()
+	defer rm.recordsMu.Unlock()
+	records, _ := rm.loadQuarantineRecordsUnlocked()
+	for _, existing := range records {
+		if existing.QuarantineID == record.QuarantineID {
+			return nil
+		}
+	}
 	records = append(records, record)
 
 	recordPath := filepath.Join(rm.quarantineDir, "records.json")
@@ -422,15 +437,21 @@ func (rm *ResponseManager) SaveQuarantineRecord(record QuarantineRecord) error {
 
 // DeleteQuarantineRecord elimina un registro de cuarentena
 func (rm *ResponseManager) DeleteQuarantineRecord(quarantineID string) error {
-	records, _ := rm.LoadQuarantineRecords()
+	rm.recordsMu.Lock()
+	defer rm.recordsMu.Unlock()
+	records, _ := rm.loadQuarantineRecordsUnlocked()
 	for i, record := range records {
 		if record.QuarantineID == quarantineID {
 			records = append(records[:i], records[i+1:]...)
 			recordPath := filepath.Join(rm.quarantineDir, "records.json")
 			data, _ := json.MarshalIndent(records, "", "  ")
-			os.WriteFile(recordPath, data, 0644)
-			// Eliminar archivo físico
-			os.Remove(record.QuarantinePath)
+			if err := os.WriteFile(recordPath, data, 0644); err != nil {
+				return err
+			}
+			// Only remove local server file when the record is not endpoint-hosted.
+			if record.HostID == "" && record.QuarantinePath != "" {
+				os.Remove(record.QuarantinePath)
+			}
 			return nil
 		}
 	}
@@ -439,11 +460,11 @@ func (rm *ResponseManager) DeleteQuarantineRecord(quarantineID string) error {
 
 // ActionRequiresApproval reports whether an operator approval is required
 // before the action is executed on the endpoint. Destructive actions
-// (terminate/kill, quarantine, block) require approval; advisory ones (allow,
-// investigate) do not.
+// (terminate/kill, quarantine, block, isolate) require approval; advisory ones
+// (allow, investigate) do not.
 func ActionRequiresApproval(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "quarantine", "block":
+	case "kill", "terminate", "quarantine", "block", "isolate":
 		return true
 	default:
 		return false
@@ -451,11 +472,11 @@ func ActionRequiresApproval(actionType string) bool {
 }
 
 // AgentActionSupported reports whether the agent implements the action type.
-// Anything else (for example "isolate", not implemented yet) is refused before
-// an action is ever sent to an endpoint.
 func AgentActionSupported(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "quarantine", "block", "allow":
+	case "kill", "terminate", "quarantine", "block", "allow",
+		"isolate", "unisolate", "update", "update_rules",
+		"restore_quarantine", "delete_quarantine", "set_policy":
 		return true
 	default:
 		return false

@@ -10,7 +10,7 @@ export function extractAlertTargets(alert: Alert) {
   const pid = ed['pid'] ? String(ed['pid']) : '';
   const processName = ed['name'] ? String(ed['name']) : ed['process_name'] ? String(ed['process_name']) : '';
   const filePath = ed['path'] ? String(ed['path']) : ed['file_path'] ? String(ed['file_path']) : '';
-  const remoteIp = ed['remote_address'] ? String(ed['remote_address']) : '';
+  const remoteIp = ed['remote_address'] ? String(ed['remote_address']) : ed['ip'] ? String(ed['ip']) : '';
   const commandLine = ed['command_line'] ? String(ed['command_line']) : '';
   return { pid, processName, filePath, remoteIp, commandLine };
 }
@@ -63,6 +63,11 @@ export function AlertRow({
               {alert.severity}
             </span>
             <span className="font-semibold text-slate-100 truncate">{alert.ruleTitle}</span>
+            {(alert.detectionMethod || alert.source) && (
+              <span className="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-slate-800 text-slate-300 border border-slate-700">
+                {alert.source || alert.detectionMethod}
+              </span>
+            )}
             {isResolved && (
               <span className="px-2 py-0.5 rounded text-[11px] font-medium bg-emerald-500/15 text-emerald-400 border border-emerald-500/30">
                 {alert.status === 'mitigated' ? 'Mitigada' : alert.status === 'dismissed' ? 'Descartada' : 'Resuelta'}

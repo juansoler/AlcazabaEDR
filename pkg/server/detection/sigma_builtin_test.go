@@ -115,6 +115,54 @@ func TestSigma_CredentialDumpingExcludesKnownCredentialTools(t *testing.T) {
 	}
 }
 
+func TestSigma_CredentialDumpingExcludesLegitLSASS(t *testing.T) {
+	engine := loadedBuiltinEngine(t)
+
+	legit := processEvent("lsass.exe", `C:\Windows\System32\lsass.exe`, "", `C:\Windows\System32\wininit.exe`)
+	alerts, err := engine.EvaluateEvent(context.Background(), legit, "windows")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, alert := range alerts {
+		if alert.RuleID == "edr-007" {
+			t.Errorf("legitimate lsass.exe triggered edr-007: %v", alertIDs(alerts))
+		}
+	}
+
+	suspicious := []struct {
+		name  string
+		event *pb.Event
+	}{
+		{
+			name:  "masqueraded lsass outside System32",
+			event: processEvent("lsass.exe", `C:\Temp\lsass.exe`, "", `C:\Windows\explorer.exe`),
+		},
+		{
+			name:  "procdump targeting lsass",
+			event: processEvent("procdump.exe", `C:\Tools\procdump.exe`, `procdump.exe -ma lsass.exe C:\Temp\lsass.dmp`, `C:\Windows\System32\cmd.exe`),
+		},
+		{
+			name:  "System32 lsass with non-wininit parent",
+			event: processEvent("lsass.exe", `C:\Windows\System32\lsass.exe`, "", `C:\Windows\System32\cmd.exe`),
+		},
+	}
+	for _, tt := range suspicious {
+		alerts, err := engine.EvaluateEvent(context.Background(), tt.event, "windows")
+		if err != nil {
+			t.Fatalf("%s: %v", tt.name, err)
+		}
+		found := false
+		for _, alert := range alerts {
+			if alert.RuleID == "edr-007" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("%s did not trigger edr-007: %v", tt.name, alertIDs(alerts))
+		}
+	}
+}
+
 // Common Node.js usage must not trigger the NodeJS JavaScript-execution rule.
 func TestSigma_NodeJSExcludesKnownUsage(t *testing.T) {
 	rule := parseRule(t, `

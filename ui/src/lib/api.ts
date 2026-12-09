@@ -5,7 +5,14 @@
 // ============================================
 
 export const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080/api/v1';
+export const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:8080/api/v1/ws';
 export const API_KEY = process.env.NEXT_PUBLIC_API_KEY || '';
+
+export function getAlertsWebSocketUrl(): string {
+  const base = WS_URL.replace(/\/$/, '');
+  const path = base.endsWith('/alerts') ? base : `${base}/alerts`;
+  return API_KEY ? `${path}?api_key=${encodeURIComponent(API_KEY)}` : path;
+}
 
 /** Fetch con autenticación: añade el header X-API-Key a todas las peticiones. */
 export async function apiFetch(path: string, options: RequestInit = {}): Promise<Response> {
@@ -25,12 +32,13 @@ export async function apiFetchRelative(path: string, options: RequestInit = {}):
   return fetch(`/api/v1${path}`, { ...options, headers });
 }
 
-import type { Agent, AllowlistEntry, DashboardStats, QuarantineRecord, SecurityEvent } from './types';
+import type { Agent, AllowlistEntry, DashboardStats, IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus } from './types';
 
 export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
   const engines = (raw.detection_engines || raw.detectionEngines) as Record<string, unknown> | undefined;
   return {
     agentsConnected: Number(raw.agentsConnected ?? raw.agents_connected ?? 0),
+    serverVersion: raw.server_version ? String(raw.server_version) : undefined,
     eventsProcessed: Number(raw.eventsProcessed ?? raw.events_processed ?? 0),
     alertsGenerated: Number(raw.alertsGenerated ?? raw.alerts_generated ?? 0),
     criticalAlerts: Number(raw.criticalAlerts ?? raw.critical_alerts ?? 0),
@@ -44,6 +52,52 @@ export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
   };
 }
 
+export function normalizeSystemStatus(raw: Record<string, unknown>): SystemStatus {
+  const dbs = (raw.databases || {}) as Record<string, unknown>;
+  const sigs = (raw.signatures || {}) as Record<string, unknown>;
+  const pStats = (raw.prevention_stats || {}) as Record<string, unknown>;
+  const rawInt = Array.isArray(raw.integrations) ? raw.integrations : [];
+  return {
+    serverVersion: String(raw.server_version ?? 'dev'),
+    uptimeSeconds: Number(raw.uptime_seconds ?? 0),
+    tlsEnabled: Boolean(raw.tls_enabled ?? false),
+    preventionMode: (raw.prevention_mode ? String(raw.prevention_mode) : 'smart_quarantine') as PreventionMode,
+    preventionStats: {
+      autoQuarantined: Number(pStats.auto_quarantined ?? 0),
+      autoTerminated: Number(pStats.auto_terminated ?? 0),
+    },
+    databases: {
+      clickhouse: String(dbs.clickhouse ?? 'unknown'),
+      postgres: String(dbs.postgres ?? 'unknown'),
+    },
+    signatures: {
+      sigmaTotal: Number(sigs.sigma_total ?? 0),
+      sigmaBuiltin: Number(sigs.sigma_builtin ?? 0),
+      sigmaLocal: Number(sigs.sigma_local ?? 0),
+      yaraWindowsCount: Number(sigs.yara_windows_count ?? 0),
+      yaraWindowsSha256: String(sigs.yara_windows_sha256 ?? ''),
+      yaraLinuxCount: Number(sigs.yara_linux_count ?? 0),
+      yaraLinuxSha256: String(sigs.yara_linux_sha256 ?? ''),
+      yaraSigned: Boolean(sigs.yara_signed ?? false),
+      knownGoodHashes: Number(sigs.known_good_hashes ?? 0),
+      threatfoxIocs: Number(sigs.threatfox_iocs ?? 0),
+    },
+    integrations: rawInt.map((item) => {
+      const i = item as Record<string, unknown>;
+      return {
+        id: String(i.id ?? ''),
+        name: String(i.name ?? ''),
+        category: String(i.category ?? ''),
+        tier: String(i.tier ?? 'free'),
+        enabled: Boolean(i.enabled),
+        configured: Boolean(i.configured),
+        description: String(i.description ?? ''),
+        items: i.items !== undefined ? Number(i.items) : undefined,
+      } as IntegrationStatus;
+    }),
+  };
+}
+
 export function normalizeAgent(raw: Record<string, unknown>): Agent {
   return {
     hostId: String(raw.hostId ?? raw.host_id ?? ''),
@@ -51,11 +105,26 @@ export function normalizeAgent(raw: Record<string, unknown>): Agent {
     os: String(raw.os ?? ''),
     arch: String(raw.arch ?? ''),
     version: String(raw.version ?? ''),
+    serverVersion: raw.server_version ? String(raw.server_version) : undefined,
+    latestSha256: raw.latest_sha256 ? String(raw.latest_sha256) : undefined,
+    binarySha256: raw.binary_sha256 ? String(raw.binary_sha256) : undefined,
+    updateAvailable: Boolean(raw.updateAvailable ?? raw.update_available ?? false),
     ip: String(raw.ip ?? ''),
     status: String(raw.status ?? 'offline'),
     lastHeartbeat: Number(raw.lastHeartbeat ?? raw.last_heartbeat ?? 0),
     registeredAt: Number(raw.registeredAt ?? raw.registered_at ?? 0),
     streamConnected: Boolean(raw.streamConnected ?? raw.stream_connected ?? false),
+    isolated: Boolean(raw.isolated ?? false),
+    signaturesCount: Number(raw.signatures_count ?? 0),
+    signaturesSha256: raw.signatures_sha256 ? String(raw.signatures_sha256) : undefined,
+    signaturesUpdatedAt: raw.signatures_updated_at ? String(raw.signatures_updated_at) : undefined,
+    signaturesStatus: raw.signatures_status ? String(raw.signatures_status) : undefined,
+    updateStatus: raw.update_status ? String(raw.update_status) : undefined,
+    updateError: raw.update_error ? String(raw.update_error) : undefined,
+    uptime: raw.uptime ? String(raw.uptime) : undefined,
+    eventsSent: raw.events_sent ? String(raw.events_sent) : undefined,
+    quarantineCount: Number(raw.quarantine_count ?? 0),
+    detectionsCount: Number(raw.detections_count ?? 0),
     metadata: (raw.metadata as Record<string, string> | undefined) ?? undefined,
   };
 }

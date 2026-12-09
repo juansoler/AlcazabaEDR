@@ -21,7 +21,16 @@ func redirectState(t *testing.T) string {
 	dir := t.TempDir()
 	previous := stateDirectory
 	stateDirectory = func() string { return dir }
-	t.Cleanup(func() { stateDirectory = previous })
+	globalState.mu.Lock()
+	prevQuarantine := globalState.quarantine
+	globalState.quarantine = nil
+	globalState.mu.Unlock()
+	t.Cleanup(func() {
+		stateDirectory = previous
+		globalState.mu.Lock()
+		globalState.quarantine = prevQuarantine
+		globalState.mu.Unlock()
+	})
 	t.Setenv("SENTINEL_AGENT_ID_FILE", filepath.Join(dir, "agent.id"))
 	return dir
 }
@@ -188,7 +197,13 @@ func TestQuarantineFile_MovesFileAndKeepsContent(t *testing.T) {
 		t.Errorf("quarantined content = %q %v", data, err)
 	}
 
-	// A directory and a missing file are refused, never "quarantined".
+	// Re-quarantining an already-quarantined path is idempotent and returns its metadata.
+	again := quarantineFile(src)
+	if !again.Success || !strings.Contains(again.Message, "already quarantined") {
+		t.Fatalf("repeat quarantine of %s = %+v, want idempotent success", src, again)
+	}
+
+	// A directory and a genuinely missing file are refused, never "quarantined".
 	if got := quarantineFile(t.TempDir()); got.Success {
 		t.Error("a directory must not be quarantined")
 	}

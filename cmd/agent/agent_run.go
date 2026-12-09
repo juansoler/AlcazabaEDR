@@ -7,7 +7,6 @@ import (
 	"os"
 	"os/signal"
 	"runtime"
-	"strconv"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -42,6 +41,7 @@ type agentHooks struct {
 	onStatus    func(status string)
 	onAgentID   func(id string)
 	onEventSent func()
+	onRefresh   func()
 }
 
 func (h agentHooks) connected(connected bool) {
@@ -78,6 +78,8 @@ func runAgent(hooks agentHooks) {
 	defer stop()
 
 	hostID := loadAgentID()
+	initAgentState(hostID)
+	initLocalSignatures()
 	hooks.agentID(hostID)
 
 	creds, err := loadTransportCredentials()
@@ -91,6 +93,8 @@ func runAgent(hooks agentHooks) {
 	go runCollectors(ctx, hostID, events)
 	go startBehaviorContainmentLoop(ctx)
 	go startAutoUpdateLoop(ctx)
+	go startSignatureSyncLoop(ctx)
+	go startLocalUIServer(ctx)
 
 	backoff := minBackoff
 	for {
@@ -103,6 +107,7 @@ func runAgent(hooks agentHooks) {
 
 		hooks.connected(false)
 		hooks.status("Reconnecting")
+		globalState.SetConnected(false, "Reconnecting")
 		log.Printf("connection to the server lost: %v - retrying in %s", err, backoff)
 
 		timer := time.NewTimer(backoff)
@@ -144,6 +149,7 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 	defer conn.Close()
 	client := pb.NewAgentServiceClient(conn)
 
+	snap := globalState.Snapshot()
 	hostname, _ := os.Hostname()
 	regCtx, regCancel := context.WithTimeout(ctx, registerLimit)
 	_, err = client.Register(regCtx, &pb.AgentRegistration{
@@ -152,7 +158,11 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 		Os:       runtime.GOOS,
 		Arch:     runtime.GOARCH,
 		Version:  version,
-		Metadata: map[string]string{"platform": runtime.GOOS},
+		Metadata: map[string]string{
+			"platform":      runtime.GOOS,
+			"binary_sha256": snap.BinarySHA256,
+			"local_ip":      snap.LocalIP,
+		},
 	})
 	regCancel()
 	if err != nil {
@@ -165,6 +175,7 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 	}
 
 	log.Printf("connected to server %s (agent %s)", serverAddress(), hostID)
+	globalState.SetConnected(true, "Running")
 	hooks.connected(true)
 	hooks.status("Running")
 
@@ -218,10 +229,32 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 		}
 	}()
 
-	// Heartbeats let the server tell "agent running" from "agent gone".
+	// Heartbeats let the server tell "agent running" from "agent gone" and
+	// carry live signature, version, quarantine, and detection telemetry.
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		sendHB := func() error {
+			hbStart := time.Now()
+			hbCtx, hbCancel := context.WithTimeout(ctx, heartbeatLimit)
+			_, err := client.SendHeartbeat(hbCtx, &pb.Heartbeat{
+				HostId:    hostID,
+				Timestamp: time.Now().Unix(),
+				Status:    globalState.HeartbeatStatus(),
+			})
+			hbCancel()
+			if err == nil {
+				globalState.SetHeartbeat(time.Since(hbStart))
+				if hooks.onRefresh != nil {
+					hooks.onRefresh()
+				}
+			}
+			return err
+		}
+		if err := sendHB(); err != nil {
+			fail(fmt.Errorf("heartbeat: %w", err))
+			return
+		}
 		ticker := time.NewTicker(heartbeatPeriod)
 		defer ticker.Stop()
 		for {
@@ -229,19 +262,7 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				hbCtx, hbCancel := context.WithTimeout(ctx, heartbeatLimit)
-				_, err := client.SendHeartbeat(hbCtx, &pb.Heartbeat{
-					HostId:    hostID,
-					Timestamp: time.Now().Unix(),
-					Status: map[string]string{
-						"status":      "running",
-						"version":     version,
-						"uptime":      time.Since(agentStartedAt).Round(time.Second).String(),
-						"events_sent": strconv.FormatInt(eventCount.Load(), 10),
-					},
-				})
-				hbCancel()
-				if err != nil {
+				if err := sendHB(); err != nil {
 					fail(fmt.Errorf("heartbeat: %w", err))
 					return
 				}

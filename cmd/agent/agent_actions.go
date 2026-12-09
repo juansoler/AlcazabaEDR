@@ -1,14 +1,22 @@
 package main
 
 import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
+	"sentinel/pkg/agent/livequery"
+	"sentinel/pkg/agent/posture"
 	pb "sentinel/pkg/common"
 )
 
@@ -31,6 +39,17 @@ type ActionParameters struct {
 	Severity    string `json:"severity,omitempty"`
 	ProcessName string `json:"process_name,omitempty"`
 	PID         string `json:"pid,omitempty"`
+	FilePath    string `json:"file_path,omitempty"`
+	// Remote management & quarantine fields.
+	Force          bool   `json:"force,omitempty"`
+	ServerURL      string `json:"server_url,omitempty"`
+	APIKey         string `json:"api_key,omitempty"`
+	QuarantineID   string `json:"quarantine_id,omitempty"`
+	QuarantinePath string `json:"quarantine_path,omitempty"`
+	TargetPath     string `json:"target_path,omitempty"`
+	Mode           string `json:"mode,omitempty"`
+	Query          string `json:"query,omitempty"`
+	Engine         string `json:"engine,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -51,14 +70,22 @@ func actionFail(format string, args ...interface{}) actionResult {
 // (including "isolate", which no agent implements yet) is refused rather than
 // acknowledged.
 var supportedActions = map[string]bool{
-	"kill":       true,
-	"terminate":  true,
-	"quarantine": true,
-	"block":      true,
-	"allow":      true,
-	"isolate":    true,
-	"unisolate":  true,
-	"notify":     true,
+	"kill":               true,
+	"terminate":          true,
+	"quarantine":         true,
+	"block":              true,
+	"allow":              true,
+	"isolate":            true,
+	"unisolate":          true,
+	"notify":             true,
+	"update":             true,
+	"update_rules":       true,
+	"restore_quarantine": true,
+	"delete_quarantine":  true,
+	"set_policy":         true,
+	"live_query":         true,
+	"posture_scan":       true,
+	"software_inventory": true,
 }
 
 // parseAction validates an action and decodes its parameters.
@@ -67,7 +94,8 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 	if action == nil {
 		return params, errors.New("empty action")
 	}
-	if !supportedActions[strings.ToLower(action.ActionType)] {
+	kind := strings.ToLower(action.ActionType)
+	if !supportedActions[kind] {
 		return params, fmt.Errorf("unsupported action type %q", action.ActionType)
 	}
 	if len(action.Parameters) > 0 {
@@ -76,6 +104,18 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 		}
 	}
 	params.TargetID = strings.TrimSpace(params.TargetID)
+	if params.TargetID == "" {
+		switch kind {
+		case "update", "update_rules", "unisolate", "isolate", "set_policy", "live_query", "posture_scan", "software_inventory":
+			params.TargetID = globalState.HostID()
+		case "restore_quarantine", "delete_quarantine":
+			if params.QuarantineID != "" {
+				params.TargetID = params.QuarantineID
+			} else if params.QuarantinePath != "" {
+				params.TargetID = params.QuarantinePath
+			}
+		}
+	}
 	if params.TargetID == "" {
 		return params, errors.New("missing target_id in the action parameters")
 	}
@@ -99,17 +139,75 @@ func executeAction(action *pb.Action) actionResult {
 	case "kill", "terminate":
 		return terminateTree(params)
 	case "quarantine":
-		return quarantineFile(params.TargetID)
+		return quarantineFileWithMeta(params.TargetID, action.Reason, params.AlertID)
 	case "block":
 		return blockNetworkTarget(params.TargetID)
 	case "allow":
 		return addToAllowlist(params.TargetID)
 	case "isolate":
-		return isolateHost(params.TargetID)
+		target := params.TargetID
+		if target == "" || target == globalState.HostID() {
+			target = serverAddress()
+		}
+		res := isolateHost(target)
+		if res.Success {
+			globalState.SetIsolated(true)
+		}
+		return res
 	case "unisolate":
-		return unisolateHost()
+		res := unisolateHost()
+		if res.Success {
+			globalState.SetIsolated(false)
+		}
+		return res
 	case "notify":
 		return notifyThreatUser(params)
+	case "update":
+		return forceUpdateAction(params)
+	case "update_rules":
+		return syncRulesAction(params)
+	case "restore_quarantine":
+		return restoreQuarantineLocal(params.QuarantineID, params.QuarantinePath, params.TargetPath)
+	case "delete_quarantine":
+		return deleteQuarantineLocal(params.QuarantineID, params.QuarantinePath)
+	case "set_policy":
+		if params.Mode != "" {
+			globalState.SetPreventionMode(params.Mode)
+			return actionOK("prevention policy set to %s", params.Mode)
+		}
+		return actionFail("missing mode in set_policy")
+	case "live_query":
+		qCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		res, err := livequery.Execute(qCtx, params.Query, params.Engine)
+		if err != nil {
+			return actionFail("live_query failed: %v", err)
+		}
+		raw, err := json.Marshal(res)
+		if err != nil {
+			return actionFail("live_query encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
+	case "posture_scan":
+		rep := posture.RunScan(globalState.HostID())
+		raw, err := json.Marshal(rep)
+		if err != nil {
+			return actionFail("posture_scan encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
+	case "software_inventory":
+		pkgs := posture.CollectInventory()
+		raw, err := json.Marshal(map[string]interface{}{
+			"host_id":      globalState.HostID(),
+			"os":           runtime.GOOS,
+			"packages":     pkgs,
+			"count":        len(pkgs),
+			"collected_at": time.Now().Unix(),
+		})
+		if err != nil {
+			return actionFail("software_inventory encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
 	}
 	return actionFail("unsupported action type %q", action.ActionType)
 }
@@ -118,9 +216,12 @@ func executeAction(action *pb.Action) actionResult {
 // allowlist. Each platform provides defaultStateDirectory; tests redirect it.
 var stateDirectory = defaultStateDirectory
 
-// quarantineFile moves a file out of reach on the endpoint. It only succeeds
-// if the file really ended up in the quarantine directory.
+// quarantineFile moves a file out of reach on the endpoint.
 func quarantineFile(filePath string) actionResult {
+	return quarantineFileWithMeta(filePath, "Quarantined on endpoint", "")
+}
+
+func quarantineFileWithMeta(filePath, reason, alertID string) actionResult {
 	filePath = filepath.Clean(strings.TrimSpace(filePath))
 	if filePath == "" || !filepath.IsAbs(filePath) || strings.HasPrefix(filePath, `\\`) {
 		return actionFail("quarantine needs an absolute local path, got %q", filePath)
@@ -129,12 +230,169 @@ func quarantineFile(filePath string) actionResult {
 		return actionFail("refusing to quarantine %s: %s", filePath, reason)
 	}
 
+	var fileSize int64
+	if info, err := os.Stat(filePath); err == nil {
+		fileSize = info.Size()
+	} else if os.IsNotExist(err) {
+		for _, item := range globalState.GetQuarantine() {
+			if strings.EqualFold(filepath.Clean(item.OriginalPath), filePath) {
+				if _, qErr := os.Stat(item.QuarantinePath); qErr == nil {
+					payload, _ := json.Marshal(map[string]interface{}{
+						"message":         fmt.Sprintf("file %s already quarantined at %s", filePath, item.QuarantinePath),
+						"quarantine_id":   item.ID,
+						"original_path":   item.OriginalPath,
+						"quarantine_path": item.QuarantinePath,
+						"file_name":       item.FileName,
+						"sha256":          item.SHA256,
+						"file_size":       item.FileSize,
+					})
+					return actionResult{Success: true, Message: string(payload)}
+				}
+			}
+		}
+	}
+	sha := computeFileSHA256(filePath)
+
 	dest, err := moveFileToQuarantine(filePath, filepath.Join(stateDirectory(), "quarantine"))
 	if err != nil {
 		return actionFail("quarantine failed: %v", err)
 	}
 	neutralizeQuarantined(dest)
-	return actionOK("file %s quarantined to %s", filePath, dest)
+
+	qid := fmt.Sprintf("quar_%d", time.Now().UnixNano())
+	globalState.AddQuarantine(LocalQuarantineItem{
+		ID:             qid,
+		OriginalPath:   filePath,
+		QuarantinePath: dest,
+		FileName:       filepath.Base(filePath),
+		SHA256:         sha,
+		FileSize:       fileSize,
+		Reason:         reason,
+		AlertID:        alertID,
+		QuarantinedAt:  time.Now().Unix(),
+	})
+
+	payload, _ := json.Marshal(map[string]interface{}{
+		"message":         fmt.Sprintf("file %s quarantined to %s", filePath, dest),
+		"quarantine_id":   qid,
+		"original_path":   filePath,
+		"quarantine_path": dest,
+		"file_name":       filepath.Base(filePath),
+		"sha256":          sha,
+		"file_size":       fileSize,
+	})
+	return actionResult{Success: true, Message: string(payload)}
+}
+
+func computeFileSHA256(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, io.LimitReader(f, maxQuarantineCopy)); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func restoreQuarantineLocal(qid, qPath, targetPath string) actionResult {
+	item, found := globalState.FindAndRemoveQuarantine(qid, qPath)
+	src := qPath
+	if found && item.QuarantinePath != "" {
+		src = item.QuarantinePath
+	}
+	if src == "" {
+		return actionFail("quarantine item %q not found on endpoint", qid)
+	}
+	if targetPath == "" && found {
+		targetPath = item.OriginalPath
+	}
+	if targetPath == "" {
+		return actionFail("missing target_path for restore")
+	}
+	if _, err := os.Stat(targetPath); err == nil {
+		if found {
+			globalState.AddQuarantine(item)
+		}
+		return actionFail("destination %s already exists", targetPath)
+	}
+	_ = os.Chmod(src, 0o600)
+	if err := os.MkdirAll(filepath.Dir(targetPath), 0o755); err != nil {
+		if found {
+			globalState.AddQuarantine(item)
+		}
+		return actionFail("cannot create parent directory: %v", err)
+	}
+	if err := os.Rename(src, targetPath); err != nil {
+		data, rErr := os.ReadFile(src)
+		if rErr != nil {
+			if found {
+				globalState.AddQuarantine(item)
+			}
+			return actionFail("restore failed: %v", err)
+		}
+		if wErr := os.WriteFile(targetPath, data, 0o644); wErr != nil {
+			if found {
+				globalState.AddQuarantine(item)
+			}
+			return actionFail("restore write failed: %v", wErr)
+		}
+		_ = os.Remove(src)
+	}
+	return actionOK("restored %s to %s", filepath.Base(src), targetPath)
+}
+
+func deleteQuarantineLocal(qid, qPath string) actionResult {
+	item, found := globalState.FindAndRemoveQuarantine(qid, qPath)
+	src := qPath
+	if found && item.QuarantinePath != "" {
+		src = item.QuarantinePath
+	}
+	if src != "" {
+		_ = os.Chmod(src, 0o600)
+		if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
+			return actionFail("failed to delete quarantined file: %v", err)
+		}
+	}
+	return actionOK("quarantined file %s permanently deleted", qid)
+}
+
+func forceUpdateAction(params ActionParameters) actionResult {
+	baseURL := params.ServerURL
+	if baseURL == "" {
+		baseURL = resolvedHTTPURL()
+	}
+	apiKey := params.APIKey
+	if apiKey == "" {
+		apiKey = os.Getenv("SENTINEL_API_KEY")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	_, msg, err := checkAndApplyUpdate(ctx, &http.Client{Timeout: 60 * time.Second}, baseURL, apiKey, version, params.Force, true)
+	if err != nil {
+		return actionFail("update failed: %v", err)
+	}
+	return actionOK("%s", msg)
+}
+
+func syncRulesAction(params ActionParameters) actionResult {
+	baseURL := params.ServerURL
+	if baseURL == "" {
+		baseURL = resolvedHTTPURL()
+	}
+	apiKey := params.APIKey
+	if apiKey == "" {
+		apiKey = os.Getenv("SENTINEL_API_KEY")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+	count, sha, err := syncSignaturesNow(ctx, baseURL, apiKey)
+	if err != nil {
+		return actionFail("rules sync failed: %v", err)
+	}
+	return actionOK("synced %d YARA rules (%s)", count, sha[:min(12, len(sha))])
 }
 
 // maxQuarantineCopy bounds the size of a file that is copied into quarantine
@@ -228,6 +486,19 @@ func notifyThreatUser(params ActionParameters) actionResult {
 	if pid == "" && params.TargetType == "process" {
 		pid = params.TargetID
 	}
+	globalState.AddDetection(LocalDetection{
+		ID:          params.AlertID,
+		Timestamp:   time.Now().Unix(),
+		Severity:    params.Severity,
+		Source:      "server_alert",
+		RuleID:      params.AlertID,
+		Title:       params.Title,
+		Description: params.Description,
+		FilePath:    params.FilePath,
+		ProcessName: params.ProcessName,
+		PID:         pid,
+		Status:      "active",
+	})
 	go platformNotifyThreat(params.Title, params.Description, params.Severity, params.ProcessName, pid)
 	return actionOK("notification displayed on endpoint")
 }

@@ -117,7 +117,7 @@ func threatIntelAlert(lookup enrichment.Lookup, reputation *enrichment.IPReputat
 		HostID:          lookup.HostID,
 		EventID:         lookup.EventID,
 		Timestamp:       time.Now(),
-		EventData:       map[string]interface{}{"ip": lookup.IP, "reputation": reputation},
+		EventData:       map[string]interface{}{"ip": lookup.IP, "remote_address": lookup.IP, "reputation": reputation},
 		Category:        "network",
 		Tags:            tags,
 		Status:          "new",

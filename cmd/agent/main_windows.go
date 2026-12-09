@@ -3,9 +3,11 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,11 +30,16 @@ var (
 )
 
 type AgentTrayUI struct {
-	ConnectedItem *systray.MenuItem
-	StatusItem    *systray.MenuItem
-	AgentIDItem   *systray.MenuItem
-	EventsItem    *systray.MenuItem
-	VersionItem   *systray.MenuItem
+	OpenPanelItem  *systray.MenuItem
+	ConnectedItem  *systray.MenuItem
+	StatusItem     *systray.MenuItem
+	SignaturesItem *systray.MenuItem
+	DetectionsItem *systray.MenuItem
+	AgentIDItem    *systray.MenuItem
+	EventsItem     *systray.MenuItem
+	VersionItem    *systray.MenuItem
+	SyncRulesItem  *systray.MenuItem
+	CheckUpdItem   *systray.MenuItem
 }
 
 func main() {
@@ -47,6 +54,7 @@ func main() {
 		onStatus:    updateTrayStatus,
 		onAgentID:   updateTrayAgentID,
 		onEventSent: updateTrayEventCount,
+		onRefresh:   refreshTraySummary,
 	})
 	systray.Quit()
 }
@@ -66,29 +74,57 @@ func onSystrayReady() {
 	}
 
 	tray := &AgentTrayUI{
-		ConnectedItem: systray.AddMenuItem("Disconnected", "Connection status"),
-		StatusItem:    systray.AddMenuItem("Status: Starting...", "Agent status"),
-		AgentIDItem:   systray.AddMenuItem("Agent ID: ...", "Agent identifier"),
-		EventsItem:    systray.AddMenuItem("Events sent: 0", "Event counter"),
-		VersionItem:   systray.AddMenuItem("Version: "+version, "Agent version"),
+		OpenPanelItem:  systray.AddMenuItem("Abrir Panel Sentinel EDR", "Abrir consola local de estado, firmas y cuarentena"),
+		ConnectedItem:  systray.AddMenuItem("Desconectado", "Estado de conexión"),
+		StatusItem:     systray.AddMenuItem("Estado: Iniciando...", "Estado del agente"),
+		SignaturesItem: systray.AddMenuItem("Firmas YARA: 0 reglas", "Estado del fichero de firmas"),
+		DetectionsItem: systray.AddMenuItem("Detecciones: 0 | Cuarentena: 0", "Resumen local"),
+		AgentIDItem:    systray.AddMenuItem("Agent ID: ...", "Identificador del agente"),
+		EventsItem:     systray.AddMenuItem("Eventos enviados: 0", "Contador de eventos"),
+		VersionItem:    systray.AddMenuItem("Versión: "+version, "Versión del agente"),
 	}
 	tray.ConnectedItem.Disable()
 	tray.StatusItem.Disable()
+	tray.SignaturesItem.Disable()
+	tray.DetectionsItem.Disable()
 	tray.AgentIDItem.Disable()
 	tray.EventsItem.Disable()
 	tray.VersionItem.Disable()
 
 	systray.AddSeparator()
-	quitItem := systray.AddMenuItem("Quit", "Exit agent")
+	tray.SyncRulesItem = systray.AddMenuItem("Sincronizar Firmas YARA", "Descargar últimas firmas del servidor")
+	tray.CheckUpdItem = systray.AddMenuItem("Buscar Actualización", "Comprobar nueva versión del agente")
+	systray.AddSeparator()
+	quitItem := systray.AddMenuItem("Salir", "Cerrar agente")
 
 	trayMu.Lock()
 	agentTray = tray
 	trayMu.Unlock()
 
 	go func() {
-		<-quitItem.ClickedCh
-		systray.Quit()
-		os.Exit(0)
+		for {
+			select {
+			case <-tray.OpenPanelItem.ClickedCh:
+				uiURL := globalState.Snapshot().LocalUIURL
+				if uiURL == "" {
+					uiURL = "http://" + defaultLocalUIAddr
+				}
+				_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", uiURL).Start()
+			case <-tray.SyncRulesItem.ClickedCh:
+				go func() {
+					_, _, _ = syncSignaturesNow(context.Background(), resolvedHTTPURL(), os.Getenv("SENTINEL_API_KEY"))
+					refreshTraySummary()
+				}()
+			case <-tray.CheckUpdItem.ClickedCh:
+				go func() {
+					_, _, _ = checkAndApplyUpdate(context.Background(), &http.Client{Timeout: 60 * time.Second}, resolvedHTTPURL(), os.Getenv("SENTINEL_API_KEY"), version, false, true)
+					refreshTraySummary()
+				}()
+			case <-quitItem.ClickedCh:
+				systray.Quit()
+				os.Exit(0)
+			}
+		}
 	}()
 	log.Println("Systray initialized")
 }
@@ -110,11 +146,25 @@ func withTray(f func(tray *AgentTrayUI)) {
 func updateTrayConnected(connected bool) {
 	withTray(func(tray *AgentTrayUI) {
 		if connected {
-			tray.ConnectedItem.SetTitle("Connected")
-			systray.SetTooltip("Sentinel EDR Agent - Connected")
+			tray.ConnectedItem.SetTitle("Conectado (gRPC)")
+			systray.SetTooltip("Sentinel EDR Agent - Protegido y Conectado")
 		} else {
-			tray.ConnectedItem.SetTitle("Disconnected")
-			systray.SetTooltip("Sentinel EDR Agent - Disconnected")
+			tray.ConnectedItem.SetTitle("Desconectado")
+			systray.SetTooltip("Sentinel EDR Agent - Desconectado")
+		}
+	})
+	refreshTraySummary()
+}
+
+func refreshTraySummary() {
+	snap := globalState.Snapshot()
+	withTray(func(tray *AgentTrayUI) {
+		tray.SignaturesItem.SetTitle(fmt.Sprintf("Firmas YARA: %d reglas", snap.YARARuleCount))
+		tray.DetectionsItem.SetTitle(fmt.Sprintf("Detecciones: %d | Cuarentena: %d", snap.DetectionsCount, snap.QuarantineCount))
+		if snap.UpdateAvailable && snap.LatestVersion != "" {
+			tray.VersionItem.SetTitle(fmt.Sprintf("Versión: %s (Nueva: %s)", version, snap.LatestVersion))
+		} else {
+			tray.VersionItem.SetTitle("Versión: " + version)
 		}
 	})
 }

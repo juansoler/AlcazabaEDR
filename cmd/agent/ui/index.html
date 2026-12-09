@@ -1,0 +1,512 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Sentinel EDR — Panel del Agente</title>
+  <style>
+    :root {
+      --bg: #020617;
+      --surface: #0f172a;
+      --surface-2: #1e293b;
+      --border: #334155;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --emerald: #10b981;
+      --red: #ef4444;
+      --amber: #f59e0b;
+      --blue: #3b82f6;
+      --purple: #8b5cf6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    header {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 14px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      position: sticky;
+      top: 0;
+      z-index: 20;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .shield {
+      width: 38px; height: 38px; border-radius: 10px;
+      background: rgba(16,185,129,.15); border: 1px solid rgba(16,185,129,.4);
+      display: flex; align-items: center; justify-content: center; font-size: 20px;
+    }
+    .brand h1 { font-size: 18px; font-weight: 700; }
+    .brand p { font-size: 12px; color: var(--muted); }
+    .pill {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+      border: 1px solid var(--border); background: var(--surface-2);
+    }
+    .pill.ok { background: rgba(16,185,129,.15); border-color: rgba(16,185,129,.4); color: #34d399; }
+    .pill.err { background: rgba(239,68,68,.15); border-color: rgba(239,68,68,.4); color: #f87171; }
+    .pill.warn { background: rgba(245,158,11,.15); border-color: rgba(245,158,11,.4); color: #fbbf24; }
+    .pill.info { background: rgba(59,130,246,.15); border-color: rgba(59,130,246,.4); color: #60a5fa; }
+    .container { max-width: 1180px; margin: 0 auto; padding: 24px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
+    .tab-btn {
+      background: var(--surface); color: var(--muted); border: 1px solid var(--border);
+      padding: 9px 16px; border-radius: 10px; cursor: pointer; font-size: 13px; font-weight: 600;
+    }
+    .tab-btn.active { background: #059669; color: #fff; border-color: #10b981; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(300px, 1fr)); gap: 16px; }
+    .card {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    }
+    .card h2 { font-size: 15px; font-weight: 600; margin-bottom: 12px; display: flex; align-items: center; justify-content: space-between; }
+    .kv { display: flex; justify-content: space-between; gap: 12px; padding: 6px 0; border-bottom: 1px solid rgba(51,65,85,.45); font-size: 13px; }
+    .kv:last-child { border-bottom: none; }
+    .kv .k { color: var(--muted); }
+    .kv .v { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; text-align: right; word-break: break-all; }
+    .btn {
+      background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 12px; font-weight: 600;
+    }
+    .btn:hover { background: #334155; }
+    .btn.primary { background: #059669; border-color: #10b981; }
+    .btn.primary:hover { background: #047857; }
+    .btn.danger { background: #dc2626; border-color: #ef4444; }
+    .btn.danger:hover { background: #b91c1c; }
+    .btn.warn { background: #d97706; border-color: #f59e0b; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    .row-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+    input[type=text] {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      padding: 7px 10px; border-radius: 8px; font-size: 13px; flex: 1; min-width: 180px;
+    }
+    .list { display: flex; flex-direction: column; gap: 10px; }
+    .item {
+      background: rgba(2,6,23,.55); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
+      display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .item-main { flex: 1; min-width: 240px; }
+    .item-title { font-size: 14px; font-weight: 600; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+    .item-sub { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-all; }
+    .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .banner {
+      background: rgba(16,185,129,.1); border: 1px solid rgba(16,185,129,.35); border-radius: 12px;
+      padding: 16px 20px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+    }
+    .banner.warn { background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.4); }
+    .banner.danger { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.4); }
+    .toast {
+      position: fixed; bottom: 20px; right: 20px; background: var(--surface-2); border: 1px solid var(--border);
+      padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 10px 25px rgba(0,0,0,.45); z-index: 50;
+    }
+    .hidden { display: none; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="shield">🛡️</div>
+      <div>
+        <h1>Sentinel EDR — Consola Local del Endpoint</h1>
+        <p id="hdr-host">Cargando información del equipo...</p>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <span id="hdr-policy" class="pill info">Auto-Cuarentena</span>
+      <span id="hdr-conn" class="pill warn">Conectando...</span>
+      <span id="hdr-ver" class="pill">v—</span>
+      <button class="btn" onclick="refreshAll()">↻ Actualizar</button>
+    </div>
+  </header>
+
+  <div class="container">
+    <div id="hero-banner" class="banner">
+      <div>
+        <div id="hero-title" style="font-weight:700;font-size:15px">Estado de protección: Verificando...</div>
+        <div id="hero-sub" style="font-size:12px;color:var(--muted)">Comprobando firmas YARA, comunicación gRPC y versión</div>
+      </div>
+      <div class="row-actions" style="margin-top:0">
+        <button class="btn primary" onclick="syncSignatures()">Sincronizar Firmas</button>
+        <button class="btn" onclick="quickScan()">Escaneo Rápido</button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="status" onclick="switchTab('status')">Estado y Firmas</button>
+      <button class="tab-btn" data-tab="apis" onclick="switchTab('apis')">APIs y Servicios (<span id="cnt-apis">0</span>)</button>
+      <button class="tab-btn" data-tab="detections" onclick="switchTab('detections')">Historial de Detecciones (<span id="cnt-det">0</span>)</button>
+      <button class="tab-btn" data-tab="quarantine" onclick="switchTab('quarantine')">Cuarentena (<span id="cnt-quar">0</span>) y Lista Blanca</button>
+    </div>
+
+    <!-- TAB: STATUS -->
+    <section id="tab-status">
+      <div class="grid">
+        <div class="card">
+          <h2>Comunicación con el Servidor <span id="card-tls" class="pill">mTLS</span></h2>
+          <div class="kv"><span class="k">Host ID</span><span class="v" id="st-hostid">—</span></div>
+          <div class="kv"><span class="k">Servidor gRPC</span><span class="v" id="st-grpc">—</span></div>
+          <div class="kv"><span class="k">Servidor HTTP</span><span class="v" id="st-http">—</span></div>
+          <div class="kv"><span class="k">Estado Stream</span><span class="v" id="st-conn">—</span></div>
+          <div class="kv"><span class="k">Latencia Heartbeat</span><span class="v" id="st-rtt">—</span></div>
+          <div class="kv"><span class="k">Eventos enviados</span><span class="v" id="st-events">0</span></div>
+          <div class="kv"><span class="k">Tiempo activo</span><span class="v" id="st-uptime">—</span></div>
+        </div>
+
+        <div class="card">
+          <h2>Versión del Agente y Auto-Actualización <span id="card-upd-badge" class="pill">—</span></h2>
+          <div class="kv"><span class="k">Versión instalada</span><span class="v" id="st-ver">—</span></div>
+          <div class="kv"><span class="k">Versión servidor</span><span class="v" id="st-srv-ver">—</span></div>
+          <div class="kv"><span class="k">SHA-256 binario</span><span class="v" id="st-bin-sha">—</span></div>
+          <div class="kv"><span class="k">Auto-actualización</span><span class="v" id="st-autoupd">—</span></div>
+          <div class="kv"><span class="k">Último estado</span><span class="v" id="st-upd-status">—</span></div>
+          <div class="row-actions">
+            <button class="btn" onclick="checkUpdate(false)">Buscar actualización</button>
+            <button class="btn primary" onclick="checkUpdate(true)">Actualizar ahora</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Fichero de Firmas (YARA / Sigma) <span id="card-sig-badge" class="pill">—</span></h2>
+          <div class="kv"><span class="k">Reglas YARA locales</span><span class="v" id="st-yara-cnt">0</span></div>
+          <div class="kv"><span class="k">SHA-256 del paquete</span><span class="v" id="st-yara-sha">—</span></div>
+          <div class="kv"><span class="k">Última sincronización</span><span class="v" id="st-yara-sync">—</span></div>
+          <div class="kv"><span class="k">Reglas Sigma (servidor)</span><span class="v" id="st-sigma-cnt">—</span></div>
+          <div class="kv"><span class="k">ThreatFox IOCs</span><span class="v" id="st-tf-cnt">—</span></div>
+          <div class="kv"><span class="k">Directorio de firmas</span><span class="v" id="st-rules-dir">—</span></div>
+          <div class="row-actions">
+            <input type="text" id="scan-path" placeholder="Ruta opcional a escanear (vacío = Descargas y Temp)" />
+            <button class="btn primary" onclick="customScan()">Escanear</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB: APIS -->
+    <section id="tab-apis" class="hidden">
+      <div class="card" style="margin-bottom:16px">
+        <h2>APIs Externas, Motores y Servicios Configurados en el Servidor</h2>
+        <p style="font-size:13px;color:var(--muted);margin-bottom:14px">
+          Muestra qué APIs de pago, API keys o feeds gratuitos están activos en el servidor central para proteger este equipo.
+        </p>
+        <div id="apis-grid" class="grid"></div>
+      </div>
+    </section>
+
+    <!-- TAB: DETECTIONS -->
+    <section id="tab-detections" class="hidden">
+      <div class="card">
+        <h2>Historial de Detecciones en este Equipo</h2>
+        <div id="detections-list" class="list"></div>
+      </div>
+    </section>
+
+    <!-- TAB: QUARANTINE -->
+    <section id="tab-quarantine" class="hidden">
+      <div class="grid">
+        <div class="card">
+          <h2>Archivos en Cuarentena Local</h2>
+          <div id="quarantine-list" class="list"></div>
+        </div>
+        <div class="card">
+          <h2>Lista Blanca Local</h2>
+          <div class="row-actions" style="margin-top:0;margin-bottom:12px">
+            <input type="text" id="allow-val" placeholder="Ruta, nombre o SHA-256..." />
+            <button class="btn primary" onclick="addAllow()">Añadir</button>
+          </div>
+          <div id="allowlist-list" class="list"></div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    const TOKEN = "__SENTINEL_LOCAL_TOKEN__";
+    let currentTab = "status";
+
+    function esc(s) {
+      return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+    function fmtTime(ts) {
+      if (!ts) return "—";
+      const d = new Date(ts > 1e12 ? ts : ts * 1000);
+      return d.toLocaleString();
+    }
+    function toast(msg) {
+      const el = document.getElementById("toast");
+      el.textContent = msg;
+      el.classList.remove("hidden");
+      setTimeout(() => el.classList.add("hidden"), 4000);
+    }
+    async function api(path, opts = {}) {
+      const headers = Object.assign({ "Content-Type": "application/json", "X-Sentinel-Local-Token": TOKEN }, opts.headers || {});
+      const res = await fetch(path, Object.assign({}, opts, { headers }));
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(data.error || data.message || ("HTTP " + res.status));
+      return data;
+    }
+
+    function switchTab(name) {
+      currentTab = name;
+      document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.dataset.tab === name));
+      ["status","apis","detections","quarantine"].forEach(t => {
+        document.getElementById("tab-" + t).classList.toggle("hidden", t !== name);
+      });
+    }
+
+    async function loadStatus() {
+      const s = await api("/local/api/status");
+      document.getElementById("hdr-host").textContent = `${s.hostname || s.host_id} (${s.os}/${s.arch}) • IP ${s.local_ip || "N/A"}`;
+      const connEl = document.getElementById("hdr-conn");
+      connEl.textContent = s.connected ? (s.isolated ? "AISLADO (mTLS)" : "Conectado") : "Desconectado";
+      connEl.className = "pill " + (s.isolated ? "danger" : (s.connected ? "ok" : "err"));
+      document.getElementById("hdr-ver").textContent = "v" + (s.version || "dev");
+      const polEl = document.getElementById("hdr-policy");
+      const pm = s.prevention_mode || (s.server_status && s.server_status.prevention_mode) || "smart_quarantine";
+      polEl.textContent = pm === "strict_containment" ? "Contención Estricta" : pm === "detect_only" ? "Solo Detectar" : "Auto-Cuarentena Activa";
+      polEl.className = "pill " + (pm === "detect_only" ? "warn" : "ok");
+
+      const hero = document.getElementById("hero-banner");
+      const heroTitle = document.getElementById("hero-title");
+      const heroSub = document.getElementById("hero-sub");
+      if (s.isolated) {
+        hero.className = "banner danger";
+        heroTitle.textContent = "Equipo AISLADO de la red por el administrador";
+        heroSub.textContent = "Solo se permite la comunicación con el servidor Sentinel EDR.";
+      } else if (!s.connected) {
+        hero.className = "banner warn";
+        heroTitle.textContent = "Sin conexión con el servidor Sentinel";
+        heroSub.textContent = `Protección local activa (${s.yara_rule_count} firmas YARA en caché). Reintentando conexión...`;
+      } else if (s.update_available) {
+        hero.className = "banner warn";
+        heroTitle.textContent = `Actualización disponible (${s.latest_version})`;
+        heroSub.textContent = `Protección activa • ${s.yara_rule_count} firmas YARA cargadas`;
+      } else {
+        hero.className = "banner";
+        heroTitle.textContent = "Equipo protegido y sincronizado";
+        heroSub.textContent = `${s.yara_rule_count} firmas YARA activas • Comunicación gRPC ${s.tls_enabled ? "cifrada (mTLS)" : "dev"}`;
+      }
+
+      document.getElementById("card-tls").textContent = s.tls_enabled ? "mTLS Activo" : "Sin TLS (dev)";
+      document.getElementById("card-tls").className = "pill " + (s.tls_enabled ? "ok" : "warn");
+      document.getElementById("st-hostid").textContent = s.host_id || "—";
+      document.getElementById("st-grpc").textContent = s.server_grpc || "—";
+      document.getElementById("st-http").textContent = s.server_http || "—";
+      document.getElementById("st-conn").textContent = s.connected ? "Activo" : "Reconectando";
+      document.getElementById("st-rtt").textContent = s.last_heartbeat_rtt_ms ? (s.last_heartbeat_rtt_ms + " ms") : "—";
+      document.getElementById("st-events").textContent = s.events_sent ?? 0;
+      document.getElementById("st-uptime").textContent = s.uptime || "—";
+
+      const srv = s.server_status || {};
+      const sigs = srv.signatures || {};
+      document.getElementById("st-ver").textContent = s.version || "—";
+      document.getElementById("st-srv-ver").textContent = srv.server_version || s.latest_version || "—";
+      document.getElementById("st-bin-sha").textContent = s.binary_sha256 ? s.binary_sha256.slice(0, 16) + "…" : "—";
+      document.getElementById("st-autoupd").textContent = s.auto_update_enabled ? "Activada" : "Desactivada / Sin API Key";
+      document.getElementById("st-upd-status").textContent = s.last_update_error ? ("Error: " + s.last_update_error) : (s.update_status || "idle");
+      const updBadge = document.getElementById("card-upd-badge");
+      updBadge.textContent = s.update_available ? "Nueva versión" : "Al día";
+      updBadge.className = "pill " + (s.update_available ? "warn" : "ok");
+
+      document.getElementById("st-yara-cnt").textContent = s.yara_rule_count ?? 0;
+      document.getElementById("st-yara-sha").textContent = s.yara_bundle_sha256 ? s.yara_bundle_sha256.slice(0, 16) + "…" : "—";
+      document.getElementById("st-yara-sync").textContent = fmtTime(s.yara_last_sync);
+      document.getElementById("st-sigma-cnt").textContent = sigs.sigma_total ?? "—";
+      document.getElementById("st-tf-cnt").textContent = sigs.threatfox_iocs ?? "—";
+      document.getElementById("st-rules-dir").textContent = s.rules_dir || "—";
+      const sigBadge = document.getElementById("card-sig-badge");
+      sigBadge.textContent = s.yara_rule_count > 0 ? "Cargadas" : (s.yara_status || "Sin firmas");
+      sigBadge.className = "pill " + (s.yara_rule_count > 0 ? "ok" : "warn");
+
+      // Render APIs & DBs
+      const integrations = srv.integrations || [];
+      const activeCount = integrations.filter(i => i.enabled).length;
+      document.getElementById("cnt-apis").textContent = `${activeCount}/${integrations.length}`;
+      const apisGrid = document.getElementById("apis-grid");
+      if (integrations.length === 0) {
+        apisGrid.innerHTML = `<div style="color:var(--muted);font-size:13px">Sin datos del servidor aún (¿está configurado SENTINEL_API_KEY?).</div>`;
+      } else {
+        apisGrid.innerHTML = integrations.map(i => `
+          <div class="card" style="padding:14px">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:6px">
+              <strong style="font-size:14px">${esc(i.name)}</strong>
+              <span class="pill ${i.enabled ? "ok" : "err"}">${i.enabled ? "Activa" : "Inactiva"}</span>
+            </div>
+            <div style="font-size:12px;color:var(--muted);margin-bottom:8px">${esc(i.description)}</div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap">
+              <span class="pill info">${i.tier === "paid" ? "De pago / Key" : i.tier === "api_key" ? "Requiere API Key" : i.tier === "free" ? "Gratuita" : "Servicio"}</span>
+              ${i.items ? `<span class="pill">${i.items} registros</span>` : ""}
+            </div>
+          </div>
+        `).join("");
+      }
+      document.getElementById("cnt-quar").textContent = s.quarantine_count ?? 0;
+    }
+
+    async function loadDetections() {
+      const data = await api("/local/api/detections");
+      const local = data.local || [];
+      const srv = data.server_alerts || [];
+      const merged = [
+        ...local.map(d => ({
+          id: d.id, ts: d.timestamp, sev: d.severity, title: d.title,
+          desc: d.description, src: d.source, pid: d.pid, file: d.file_path, status: d.status
+        })),
+        ...srv.map(a => ({
+          id: a.id, ts: a.timestamp, sev: a.severity, title: a.ruleTitle,
+          desc: a.description, src: a.source || a.detectionMethod || "server",
+          pid: a.eventData?.pid, file: a.eventData?.file_path || a.eventData?.path, status: a.status
+        }))
+      ];
+      document.getElementById("cnt-det").textContent = merged.length;
+      const el = document.getElementById("detections-list");
+      if (merged.length === 0) {
+        el.innerHTML = `<div style="color:var(--muted);font-size:13px;padding:12px 0">No se han registrado detecciones en este equipo.</div>`;
+        return;
+      }
+      el.innerHTML = merged.slice(0, 80).map(d => `
+        <div class="item">
+          <div class="item-main">
+            <div class="item-title">
+              <span class="pill ${d.sev === "critical" || d.sev === "high" ? "err" : "warn"}">${esc(d.sev || "info")}</span>
+              <span>${esc(d.title)}</span>
+              <span class="pill">${esc(d.src)}</span>
+              ${d.status ? `<span class="pill ok">${esc(d.status)}</span>` : ""}
+            </div>
+            <div class="item-sub">${esc(d.desc)}</div>
+            <div class="item-sub mono">${fmtTime(d.ts)}${d.pid ? " • PID " + esc(d.pid) : ""}${d.file ? " • " + esc(d.file) : ""}</div>
+          </div>
+          <div class="row-actions" style="margin-top:0">
+            ${d.pid ? `<button class="btn danger" data-pid="${esc(d.pid)}" onclick="killPid(this.dataset.pid)">Terminar PID</button>` : ""}
+            ${d.file ? `<button class="btn warn" data-path="${esc(d.file)}" onclick="quarantinePath(this.dataset.path)">Cuarentena</button>` : ""}
+          </div>
+        </div>
+      `).join("");
+    }
+
+    async function loadQuarantineAndAllowlist() {
+      const q = await api("/local/api/quarantine");
+      const items = q.items || [];
+      document.getElementById("cnt-quar").textContent = items.length;
+      const qEl = document.getElementById("quarantine-list");
+      qEl.innerHTML = items.length === 0
+        ? `<div style="color:var(--muted);font-size:13px">No hay archivos en cuarentena local.</div>`
+        : items.map(i => `
+          <div class="item">
+            <div class="item-main">
+              <div class="item-title">${esc(i.file_name)}</div>
+              <div class="item-sub mono">${esc(i.original_path)}</div>
+              <div class="item-sub mono">SHA256: ${esc((i.sha256 || "").slice(0, 20))}… • ${fmtTime(i.quarantined_at)}</div>
+            </div>
+            <div class="row-actions" style="margin-top:0">
+              <button class="btn primary" data-id="${esc(i.id)}" data-path="${esc(i.original_path)}" onclick="restoreQ(this.dataset.id, this.dataset.path)">Restaurar</button>
+              <button class="btn danger" data-id="${esc(i.id)}" onclick="deleteQ(this.dataset.id)">Eliminar</button>
+            </div>
+          </div>
+        `).join("");
+
+      const al = await api("/local/api/allowlist");
+      const entries = al.entries || [];
+      const alEl = document.getElementById("allowlist-list");
+      alEl.innerHTML = entries.length === 0
+        ? `<div style="color:var(--muted);font-size:13px">Lista blanca vacía.</div>`
+        : entries.map(v => `
+          <div class="item">
+            <div class="item-main mono" style="font-size:12px">${esc(v)}</div>
+            <button class="btn danger" data-val="${esc(v)}" onclick="delAllow(this.dataset.val)">Quitar</button>
+          </div>
+        `).join("");
+    }
+
+    async function syncSignatures() {
+      try {
+        toast("Sincronizando firmas YARA...");
+        const r = await api("/local/api/signatures/sync", { method: "POST" });
+        toast(r.message || "Firmas sincronizadas");
+        await refreshAll();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function quickScan() {
+      document.getElementById("scan-path").value = "";
+      await customScan();
+    }
+    async function customScan() {
+      try {
+        const path = document.getElementById("scan-path").value;
+        toast("Escaneando archivos con YARA...");
+        const r = await api("/local/api/scan", { method: "POST", body: JSON.stringify({ path }) });
+        toast(`Escaneados ${r.scanned} archivos — ${(r.matches || []).length} detecciones`);
+        await refreshAll();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function checkUpdate(apply) {
+      try {
+        toast(apply ? "Descargando actualización..." : "Comprobando versión...");
+        const r = await api("/local/api/update/check", { method: "POST", body: JSON.stringify({ apply }) });
+        toast(r.message || (r.update_available ? `Disponible: ${r.latest_version}` : `Actualizado (${r.current_version})`));
+        await loadStatus();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function killPid(pid) {
+      if (!confirm(`¿Terminar proceso PID ${pid}?`)) return;
+      try {
+        const r = await api("/local/api/actions/terminate", { method: "POST", body: JSON.stringify({ pid }) });
+        toast(r.message);
+        await refreshAll();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function quarantinePath(file_path) {
+      try {
+        const r = await api("/local/api/actions/quarantine", { method: "POST", body: JSON.stringify({ file_path }) });
+        toast("Archivo puesto en cuarentena");
+        await refreshAll();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function restoreQ(id, target_path) {
+      if (!confirm(`¿Restaurar archivo a ${target_path}?`)) return;
+      try {
+        const r = await api(`/local/api/quarantine/${encodeURIComponent(id)}/restore`, { method: "POST", body: JSON.stringify({ target_path }) });
+        toast(r.message);
+        await refreshAll();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function deleteQ(id) {
+      if (!confirm("¿Eliminar archivo de cuarentena permanentemente?")) return;
+      try {
+        const r = await api(`/local/api/quarantine/${encodeURIComponent(id)}`, { method: "DELETE" });
+        toast(r.message);
+        await refreshAll();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function addAllow() {
+      const value = document.getElementById("allow-val").value.trim();
+      if (!value) return;
+      try {
+        await api("/local/api/allowlist", { method: "POST", body: JSON.stringify({ value }) });
+        document.getElementById("allow-val").value = "";
+        await loadQuarantineAndAllowlist();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+    async function delAllow(value) {
+      try {
+        await api("/local/api/allowlist", { method: "DELETE", body: JSON.stringify({ value }) });
+        await loadQuarantineAndAllowlist();
+      } catch (e) { toast("Error: " + e.message); }
+    }
+
+    async function refreshAll() {
+      await Promise.all([loadStatus(), loadDetections(), loadQuarantineAndAllowlist()]).catch(console.error);
+    }
+    refreshAll();
+    setInterval(refreshAll, 5000);
+  </script>
+</body>
+</html>

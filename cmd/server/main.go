@@ -189,10 +189,11 @@ func main() {
 	// Threat intel: asynchronous reputation lookups for the addresses behind
 	// alerts. It stays off until a source is configured, because every lookup
 	// sends the address to a third party and spends a quota.
+	threatIntelCfg := threatIntelConfigFromEnv()
 	var threatIntelWorker *enrichment.ThreatIntelWorker
-	if config := threatIntelConfigFromEnv(); config != nil {
-		threatIntelWorker = enrichment.NewThreatIntelWorker(enrichment.NewThreatIntelClient(config))
-		log.Printf("Threat intel enrichment enabled for: %s", strings.Join(config.EnabledSources(), ", "))
+	if threatIntelCfg != nil {
+		threatIntelWorker = enrichment.NewThreatIntelWorker(enrichment.NewThreatIntelClient(threatIntelCfg))
+		log.Printf("Threat intel enrichment enabled for: %s", strings.Join(threatIntelCfg.EnabledSources(), ", "))
 	} else {
 		log.Println("Threat intel enrichment disabled (no source configured)")
 	}
@@ -240,14 +241,22 @@ func main() {
 	if len(hashProviders) > 0 {
 		hashReputation = reputation.NewService(hashProviders, 6*time.Hour, func(req reputation.LookupRequest, v reputation.Verdict) {
 			alert := detection.Alert{
-				ID:              fmt.Sprintf("rep_%s_%s_%d", v.Source, req.HostID, time.Now().UnixNano()),
-				RuleID:          "reputation/" + v.Source,
-				RuleTitle:       fmt.Sprintf("Malicious file hash (%s)", v.Source),
-				Severity:        "high",
-				Description:     fmt.Sprintf("File %q (SHA-256 %s) flagged by %s (family=%q, detections=%d).", req.FilePath, req.SHA256, v.Source, v.Family, v.Detections),
-				HostID:          req.HostID,
-				EventID:         req.EventID,
-				Timestamp:       time.Now(),
+				ID:          fmt.Sprintf("rep_%s_%s_%d", v.Source, req.HostID, time.Now().UnixNano()),
+				RuleID:      "reputation/" + v.Source,
+				RuleTitle:   fmt.Sprintf("Malicious file hash (%s)", v.Source),
+				Severity:    "high",
+				Description: fmt.Sprintf("File %q (SHA-256 %s) flagged by %s (family=%q, detections=%d).", req.FilePath, req.SHA256, v.Source, v.Family, v.Detections),
+				HostID:      req.HostID,
+				EventID:     req.EventID,
+				Timestamp:   time.Now(),
+				EventData: map[string]interface{}{
+					"file_path":  req.FilePath,
+					"path":       req.FilePath,
+					"sha256":     req.SHA256,
+					"source":     v.Source,
+					"family":     v.Family,
+					"detections": v.Detections,
+				},
 				Category:        "file",
 				Tags:            []string{"reputation", v.Source},
 				Status:          "new",
@@ -286,63 +295,96 @@ func main() {
 		}
 	}
 
+	// Threat response controller (quarantine, allowlist, actions, auto-prevention)
+	responseServer := NewResponseServer(chClient, "data", streamManager, actionManager)
+	responseServer.knownHashes = knownHashes
+	responseServer.wsHub = wsHub
+	responseServer.apiKey = apiKey
+	responseServer.onAgentMeta = func(hostID, key, value string) {
+		server.agentsMu.Lock()
+		if agent, ok := server.agents[hostID]; ok {
+			if agent.Metadata == nil {
+				agent.Metadata = map[string]string{}
+			}
+			agent.Metadata[key] = value
+		}
+		server.agentsMu.Unlock()
+	}
+	server.onActionRes = responseServer.HandleActionResult
+
 	// Alerts are persisted before they are broadcast; every event goes
 	// through the single ingest path.
+	onAlertFn := func(alert detection.Alert) {
+		autoContained := responseServer.EvaluateAutoPrevention(alert)
+		if notifier != nil && (strings.EqualFold(alert.Severity, "high") || strings.EqualFold(alert.Severity, "critical")) {
+			subject := fmt.Sprintf("[Sentinel %s] %s on %s", strings.ToUpper(alert.Severity), alert.RuleTitle, alert.HostID)
+			body := fmt.Sprintf("Alert ID: %s\nHost: %s\nRule: %s\nSeverity: %s\nDescription: %s\n",
+				alert.ID, alert.HostID, alert.RuleID, alert.Severity, alert.Description)
+			if err := notifier.Send(subject, body); err != nil {
+				log.Printf("notify: failed to send alert email: %v", err)
+			}
+		}
+		if policyEngine != nil {
+			if rule, mode, matched := policyEngine.Evaluate(alert.HostID, alert.RuleID, alert.Severity, alert.Source, time.Now()); matched {
+				log.Printf("policy: alert=%s matched rule=%q mode=%s actions=%v (approval required)",
+					alert.ID, rule.Name, mode, rule.Actions)
+			}
+		}
+		// Push an immediate endpoint notification for critical/high alerts so the user can react fast.
+		if strings.EqualFold(alert.Severity, "critical") || strings.EqualFold(alert.Severity, "high") {
+			pidStr := ""
+			procName := ""
+			filePath := ""
+			if alert.EventData != nil {
+				if p, ok := alert.EventData["pid"]; ok {
+					pidStr = fmt.Sprintf("%v", p)
+				}
+				if n, ok := alert.EventData["name"]; ok {
+					procName = fmt.Sprintf("%v", n)
+				} else if n, ok := alert.EventData["process_name"]; ok {
+					procName = fmt.Sprintf("%v", n)
+				}
+				if fp, ok := alert.EventData["file_path"]; ok {
+					filePath = fmt.Sprintf("%v", fp)
+				} else if fp, ok := alert.EventData["path"]; ok {
+					filePath = fmt.Sprintf("%v", fp)
+				}
+			}
+			switch strings.ToLower(filepath.Base(procName)) {
+			case "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe":
+				return
+			}
+			desc := alert.Description
+			if autoContained {
+				desc = "[AUTO-CUARENTENA APLICADA] " + desc
+			}
+			payload, _ := json.Marshal(map[string]string{
+				"target_id":    alert.HostID,
+				"target_type":  "host",
+				"alert_id":     alert.ID,
+				"title":        alert.RuleTitle,
+				"description":  desc,
+				"severity":     alert.Severity,
+				"process_name": procName,
+				"pid":          pidStr,
+				"file_path":    filePath,
+			})
+			_ = streamManager.SendAction(alert.HostID, &pb.Action{
+				ActionId:   fmt.Sprintf("notify_%d", time.Now().UnixNano()),
+				ActionType: "notify",
+				Parameters: payload,
+			})
+		}
+	}
+	server.onAlert = onAlertFn
+
 	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsHub, detection.DefaultAlertServiceOptions())
 	ingestService, err := ingest.New(eventPipeline, detectionEngine, alertService, eventWriter, ingest.Options{
-		EventTimeout: cfg.EventTimeout,
-		AgentOS:      server.agentOS,
-		SeverityFor:  eventPipeline.SeverityFor,
-		OnAlert: func(alert detection.Alert) {
-			if notifier != nil && (strings.EqualFold(alert.Severity, "high") || strings.EqualFold(alert.Severity, "critical")) {
-				subject := fmt.Sprintf("[Sentinel %s] %s on %s", strings.ToUpper(alert.Severity), alert.RuleTitle, alert.HostID)
-				body := fmt.Sprintf("Alert ID: %s\nHost: %s\nRule: %s\nSeverity: %s\nDescription: %s\n",
-					alert.ID, alert.HostID, alert.RuleID, alert.Severity, alert.Description)
-				if err := notifier.Send(subject, body); err != nil {
-					log.Printf("notify: failed to send alert email: %v", err)
-				}
-			}
-			if policyEngine != nil {
-				if rule, mode, matched := policyEngine.Evaluate(alert.HostID, alert.RuleID, alert.Severity, alert.Source, time.Now()); matched {
-					log.Printf("policy: alert=%s matched rule=%q mode=%s actions=%v (approval required)",
-						alert.ID, rule.Name, mode, rule.Actions)
-				}
-			}
-			// Push an immediate endpoint notification for critical/high alerts so the user can react fast.
-			if strings.EqualFold(alert.Severity, "critical") || strings.EqualFold(alert.Severity, "high") {
-				pidStr := ""
-				procName := ""
-				if alert.EventData != nil {
-					if p, ok := alert.EventData["pid"]; ok {
-						pidStr = fmt.Sprintf("%v", p)
-					}
-					if n, ok := alert.EventData["name"]; ok {
-						procName = fmt.Sprintf("%v", n)
-					} else if n, ok := alert.EventData["process_name"]; ok {
-						procName = fmt.Sprintf("%v", n)
-					}
-				}
-				switch strings.ToLower(filepath.Base(procName)) {
-				case "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "winlogon.exe", "services.exe", "lsass.exe", "svchost.exe":
-					return
-				}
-				payload, _ := json.Marshal(map[string]string{
-					"target_id":    alert.HostID,
-					"target_type":  "host",
-					"alert_id":     alert.ID,
-					"title":        alert.RuleTitle,
-					"description":  alert.Description,
-					"severity":     alert.Severity,
-					"process_name": procName,
-					"pid":          pidStr,
-				})
-				_ = streamManager.SendAction(alert.HostID, &pb.Action{
-					ActionId:   fmt.Sprintf("notify_%d", time.Now().UnixNano()),
-					ActionType: "notify",
-					Parameters: payload,
-				})
-			}
-		},
+		EventTimeout:       cfg.EventTimeout,
+		AgentOS:            server.agentOS,
+		SeverityFor:        eventPipeline.SeverityFor,
+		OnAlert:            onAlertFn,
+		SequenceCorrelator: pipeline.NewSequenceCorrelator(),
 	})
 	if err != nil {
 		log.Fatalf("Failed to build the ingest service: %v", err)
@@ -392,7 +434,7 @@ func main() {
 	// Configure CORS using official middleware
 	corsConfig := cors.Config{
 		AllowOrigins:     cfg.CORSOrigins,
-		AllowMethods:     []string{"GET", "POST", "PUT", "DELETE", "OPTIONS"},
+		AllowMethods:     []string{"GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"},
 		AllowHeaders:     []string{"Origin", "Content-Type", "Accept", "Authorization", "X-API-Key"},
 		ExposeHeaders:    []string{"Content-Length"},
 		AllowCredentials: true,
@@ -402,14 +444,27 @@ func main() {
 
 	log.Println("CORS middleware configured")
 
-	// Threat response endpoints (quarantine, allowlist, actions)
-	responseServer := NewResponseServer(chClient, "data", streamManager, actionManager)
-	responseServer.knownHashes = knownHashes
-	responseServer.wsHub = wsHub
-	server.onActionRes = responseServer.HandleActionResult
-
 	// Agent deployment endpoints (install scripts, binaries, certs)
 	deployServer := NewDeployServer(cfg.DeployDir, cfg.MTLSCertDir, cfg.GRPCPort, tlsEnabled)
+
+	server.sysStatus = &SystemStatusProvider{
+		startedAt:             time.Now(),
+		tlsEnabled:            tlsEnabled,
+		deployServer:          deployServer,
+		prevention:            responseServer.prevention,
+		threatFox:             threatFoxClient,
+		threatIntelCfg:        threatIntelCfg,
+		smtpEnabled:           notifier != nil,
+		smtpHost:              strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		yaraSigned:            strings.TrimSpace(os.Getenv("SENTINEL_SIGNING_KEY")) != "",
+		abuseCHConfigured:     cfg.AbuseCHAuthKey != "",
+		virusTotalConfigured:  strings.TrimSpace(os.Getenv("VIRUSTOTAL_API_KEY")) != "",
+		circlEnabled:          os.Getenv("CIRCL_HASHLOOKUP_ENABLED") != "false",
+		hashReputationEnabled: os.Getenv("HASH_REPUTATION_ENABLED") == "true",
+	}
+	if policyEngine != nil {
+		server.sysStatus.policyCount = 1
+	}
 
 	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, apiKey, cfg.CORSOrigins, tlsEnabled)
 

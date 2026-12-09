@@ -4,6 +4,7 @@
 
 export interface DashboardStats {
   agentsConnected: number;
+  serverVersion?: string;
   eventsProcessed: number;
   alertsGenerated: number;
   criticalAlerts: number;
@@ -17,17 +18,73 @@ export interface DashboardStats {
   tlsEnabled?: boolean;
 }
 
+export interface IntegrationStatus {
+  id: string;
+  name: string;
+  category: string;
+  tier: 'free' | 'paid' | 'api_key' | 'service' | 'local' | string;
+  enabled: boolean;
+  configured: boolean;
+  description: string;
+  items?: number;
+}
+
+export type PreventionMode = 'detect_only' | 'smart_quarantine' | 'strict_containment';
+
+export interface SystemStatus {
+  serverVersion: string;
+  uptimeSeconds: number;
+  tlsEnabled: boolean;
+  preventionMode?: PreventionMode;
+  preventionStats?: {
+    autoQuarantined: number;
+    autoTerminated: number;
+  };
+  databases: {
+    clickhouse: string;
+    postgres: string;
+  };
+  signatures: {
+    sigmaTotal: number;
+    sigmaBuiltin: number;
+    sigmaLocal: number;
+    yaraWindowsCount: number;
+    yaraWindowsSha256: string;
+    yaraLinuxCount: number;
+    yaraLinuxSha256: string;
+    yaraSigned: boolean;
+    knownGoodHashes: number;
+    threatfoxIocs: number;
+  };
+  integrations: IntegrationStatus[];
+}
+
 export interface Agent {
   hostId: string;
   hostname: string;
   os: string;
   arch: string;
   version: string;
+  serverVersion?: string;
+  latestSha256?: string;
+  binarySha256?: string;
+  updateAvailable?: boolean;
   ip: string;
   status: string;
   lastHeartbeat: number;
   registeredAt: number;
   streamConnected?: boolean;
+  isolated?: boolean;
+  signaturesCount?: number;
+  signaturesSha256?: string;
+  signaturesUpdatedAt?: string;
+  signaturesStatus?: string;
+  updateStatus?: string;
+  updateError?: string;
+  uptime?: string;
+  eventsSent?: string;
+  quarantineCount?: number;
+  detectionsCount?: number;
   metadata?: Record<string, string>;
 }
 
@@ -48,6 +105,10 @@ export interface Alert {
   detectionType?: string;
   detectionRule?: string;
   detectionMethod?: string;
+  source?: string;
+  engine?: string;
+  iocType?: string;
+  iocValue?: string;
   mitreTechniques?: string[];
   indicators?: string[];
   scoreBreakdown?: ScoreBreakdown;
@@ -217,9 +278,9 @@ export interface ActionResult {
 
 export interface PendingActionRequest {
   alertId: string;
-  actionType: 'terminate' | 'quarantine' | 'block' | 'allow';
+  actionType: 'terminate' | 'quarantine' | 'block' | 'allow' | 'isolate' | 'unisolate';
   targetId: string;
-  targetType: 'process' | 'file' | 'network';
+  targetType: 'process' | 'file' | 'network' | 'host';
   hostId?: string;
   processName?: string;
   ruleTitle?: string;

@@ -51,6 +51,11 @@ var sigmaFieldAliases = map[string][]string{
 	"originalfilename":   {"original_file_name"},
 	"currentdirectory":   {"current_directory"},
 	"integritylevel":     {"integrity_level"},
+	"queryname":          {"query_name", "remote_address"},
+	"query":              {"query_name", "remote_address"},
+	"targetobject":       {"target_object", "file_path"},
+	"details":            {"details", "command_line"},
+	"scriptblocktext":    {"script_block_text", "command_line"},
 }
 
 // unsupportedModifiers are Sigma modifiers whose semantics cannot be

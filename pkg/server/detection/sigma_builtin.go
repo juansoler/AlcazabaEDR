@@ -101,8 +101,15 @@ func builtinSigmaRules() []SigmaRule {
 						"*docker-credential-wincred*",
 						"*wincred.exe",
 					},
+					"filter_legit_lsass": map[string]interface{}{
+						"Image|endswith": `\Windows\System32\lsass.exe`,
+						"ParentImage": []string{
+							`*\Windows\System32\wininit.exe`,
+							`wininit.exe`,
+						},
+					},
 				},
-				Condition: "credential_tools and not filter_known_cred",
+				Condition: "credential_tools and not filter_known_cred and not filter_legit_lsass",
 			},
 			Tags: []string{"attack.credential_access", "attack.t1003"},
 		},
@@ -348,6 +355,91 @@ func builtinSigmaRules() []SigmaRule {
 				Condition: "destructive_tools",
 			},
 			Tags: []string{"attack.impact", "attack.t1485"},
+		},
+		{
+			ID:          "edr-016",
+			Title:       "Suspicious DNS Query or Tunneling Domain",
+			Description: "Detects DNS queries to high-risk dynamic DNS, ngrok/tunneling, or paste/C2 domains",
+			Level:       "high",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/01/01",
+			Modified:    "2026/01/01",
+			Log: SigmaLog{
+				Category: "dns_query",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection": map[string]interface{}{
+						"QueryName|endswith": []string{
+							".ngrok.io",
+							".ngrok-free.app",
+							".trycloudflare.com",
+							".interactsh.com",
+							".oastify.com",
+							".burpcollaborator.net",
+						},
+					},
+				},
+				Condition: "selection",
+			},
+			Tags: []string{"attack.command_and_control", "attack.t1071.004"},
+		},
+		{
+			ID:          "edr-017",
+			Title:       "Registry Persistence or Defense Evasion Modification",
+			Description: "Detects modification of Windows Run keys, Image File Execution Options, or Defender policies",
+			Level:       "high",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/01/01",
+			Modified:    "2026/01/01",
+			Log: SigmaLog{
+				Category: "registry_event",
+				Product:  "windows",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection": map[string]interface{}{
+						"TargetObject|contains": []string{
+							`\CurrentVersion\Run`,
+							`\Image File Execution Options\`,
+							`\Windows Defender\`,
+							`\AppInit_DLLs`,
+						},
+					},
+				},
+				Condition: "selection",
+			},
+			Tags: []string{"attack.persistence", "attack.t1547.001"},
+		},
+		{
+			ID:          "edr-018",
+			Title:       "PowerShell ScriptBlock AMSI Bypass or Obfuscation",
+			Description: "Detects PowerShell ScriptBlock (Event 4104) containing AMSI bypass or reflective loader patterns",
+			Level:       "critical",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/01/01",
+			Modified:    "2026/01/01",
+			Log: SigmaLog{
+				Category: "ps_script",
+				Product:  "windows",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection": map[string]interface{}{
+						"ScriptBlockText|contains": []string{
+							"AmsiUtils",
+							"amsiInitFailed",
+							"VirtualAlloc",
+							"FromBase64String",
+						},
+					},
+				},
+				Condition: "selection",
+			},
+			Tags: []string{"attack.defense_evasion", "attack.t1059.001"},
 		},
 	}
 }

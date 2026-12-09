@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"net"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,6 +129,32 @@ type Server struct {
 	alertService *detection.AlertService
 	pg           *postgres.Client
 	onActionRes  func(*pb.ActionResult)
+	onAlert      func(detection.Alert)
+	sysStatus    *SystemStatusProvider
+}
+
+const agentOfflineTimeoutSeconds = 90
+
+func effectiveAgentStatus(agent *AgentInfo, streamConnected bool, now int64) string {
+	if streamConnected {
+		return "online"
+	}
+	if agent != nil && agent.LastHeartbeat > 0 && now-agent.LastHeartbeat <= agentOfflineTimeoutSeconds {
+		return "online"
+	}
+	return "offline"
+}
+
+func extractPeerIP(ctx context.Context) string {
+	p, ok := peer.FromContext(ctx)
+	if !ok || p.Addr == nil {
+		return ""
+	}
+	host, _, err := net.SplitHostPort(p.Addr.String())
+	if err != nil {
+		return p.Addr.String()
+	}
+	return host
 }
 
 // verifyAgentIdentity ensures that when an agent connects with a per-host mTLS
@@ -190,8 +218,13 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 // publishAlert sends an alert through the alert service: it is persisted
 // first and broadcast only if it was stored.
 func (s *Server) publishAlert(ctx context.Context, alert *detection.Alert) {
-	if _, err := s.alertService.Publish(ctx, alert); err != nil {
+	published, err := s.alertService.Publish(ctx, alert)
+	if err != nil {
 		log.Printf("alert service: %v", err)
+		return
+	}
+	if published && s.onAlert != nil {
+		go s.onAlert(*alert)
 	}
 }
 
@@ -209,9 +242,39 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 	// Register stream
 	s.streamManager.RegisterStream(hostID, stream)
 
+	s.agentsMu.Lock()
+	if agent, ok := s.agents[hostID]; ok {
+		agent.Status = "online"
+		if agent.IP == "" {
+			if ip := extractPeerIP(stream.Context()); ip != "" {
+				agent.IP = ip
+			}
+		}
+	}
+	s.agentsMu.Unlock()
+	if s.wsHub != nil {
+		s.wsHub.BroadcastEvent(map[string]interface{}{
+			"kind":    "agent_updated",
+			"host_id": hostID,
+			"status":  "online",
+		})
+	}
+
 	// Ensure cleanup on exit
 	defer func() {
 		s.streamManager.UnregisterStream(hostID)
+		s.agentsMu.Lock()
+		if agent, ok := s.agents[hostID]; ok {
+			agent.Status = "offline"
+		}
+		s.agentsMu.Unlock()
+		if s.wsHub != nil {
+			s.wsHub.BroadcastEvent(map[string]interface{}{
+				"kind":    "agent_updated",
+				"host_id": hostID,
+				"status":  "offline",
+			})
+		}
 		log.Printf("Agent disconnected: %s", hostID)
 	}()
 
@@ -271,6 +334,13 @@ func (s *Server) GetActions(req *pb.AgentRegistration, stream pb.AgentService_Ge
 func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.RegisterResponse, error) {
 	log.Printf("Registering agent: %s (%s)", req.HostId, req.Hostname)
 
+	ip := extractPeerIP(ctx)
+	if req.Metadata != nil {
+		if localIP := strings.TrimSpace(req.Metadata["local_ip"]); localIP != "" && (ip == "" || ip == "127.0.0.1" || ip == "::1") {
+			ip = localIP
+		}
+	}
+
 	s.agentsMu.Lock()
 	s.agents[req.HostId] = &AgentInfo{
 		HostID:        req.HostId,
@@ -278,6 +348,7 @@ func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.R
 		OS:            req.Os,
 		Arch:          req.Arch,
 		Version:       req.Version,
+		IP:            ip,
 		Status:        "online",
 		LastHeartbeat: time.Now().Unix(),
 		RegisteredAt:  time.Now().Unix(),
@@ -292,12 +363,20 @@ func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.R
 		persistCtx, cancel := context.WithTimeout(ctx, registryTimeout)
 		err := s.pg.UpsertAgent(persistCtx, postgres.Agent{
 			HostID: req.HostId, Hostname: req.Hostname, OS: req.Os,
-			Arch: req.Arch, Version: req.Version, Metadata: req.Metadata,
+			Arch: req.Arch, Version: req.Version, IP: ip, Metadata: req.Metadata,
 		})
 		cancel()
 		if err != nil {
 			log.Printf("postgres: registering agent %s: %v", req.HostId, err)
 		}
+	}
+
+	if s.wsHub != nil {
+		s.wsHub.BroadcastEvent(map[string]interface{}{
+			"kind":    "agent_updated",
+			"host_id": req.HostId,
+			"status":  "online",
+		})
 	}
 
 	return &pb.RegisterResponse{
@@ -315,7 +394,15 @@ func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.Hear
 	if agent, ok := s.agents[req.HostId]; ok {
 		agent.LastHeartbeat = time.Now().Unix()
 		agent.Status = "online"
+		if agent.IP == "" {
+			if ip := extractPeerIP(ctx); ip != "" {
+				agent.IP = ip
+			}
+		}
 		if req.Status != nil {
+			if v := strings.TrimSpace(req.Status["version"]); v != "" {
+				agent.Version = v
+			}
 			// Metadata is nil when the agent registered without metadata;
 			// writing into it used to panic and kill the server.
 			if agent.Metadata == nil {

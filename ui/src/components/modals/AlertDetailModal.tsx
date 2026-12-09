@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import {
   Bell, AlertTriangle, Info, Shield, Radar as RadarIcon, X,
-  Skull, FileLock, Ban, ShieldCheck, CheckCircle2, RefreshCw
+  Skull, FileLock, Ban, ShieldAlert, ShieldCheck, CheckCircle2, RefreshCw
 } from 'lucide-react';
 import type { Alert, PendingActionRequest } from '@/lib/types';
 import { formatTimestamp } from '@/lib/utils';
@@ -129,6 +129,24 @@ export function AlertDetailModal({
                 Bloquear IP {remoteIp}
               </button>
             )}
+            <button
+              onClick={() =>
+                onRequestAction({
+                  alertId: alert.id,
+                  actionType: 'isolate',
+                  targetId: alert.hostId,
+                  targetType: 'host',
+                  hostId: alert.hostId,
+                  processName,
+                  ruleTitle: alert.ruleTitle,
+                })
+              }
+              disabled={actionInProgress !== null}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-rose-700 hover:bg-rose-800 text-white flex items-center gap-1.5 disabled:opacity-50"
+            >
+              <ShieldAlert className="w-3.5 h-3.5" />
+              Aislar Host
+            </button>
           </div>
           {!isResolved && (
             <button

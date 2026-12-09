@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -15,6 +16,7 @@ import (
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/response"
 	storage "sentinel/pkg/server/storage"
 )
@@ -22,20 +24,27 @@ import (
 // ResponseServer maneja los endpoints de respuesta a amenazas
 type ResponseServer struct {
 	responseMgr       *response.ResponseManager
+	prevention        *PreventionController
 	chClient          *storage.ClickHouseClient
 	streamManager     *AgentStreamManager
 	actionManager     *actions.ActionManager
 	knownHashes       *detection.KnownHashStore
 	wsHub             *WebSocketHub
+	apiKey            string
+	onAgentMeta       func(hostID, key, value string)
 	waitersMu         sync.Mutex
 	pendingWaiters    map[string]chan *pb.ActionResult
 	resultWaitTimeout time.Duration
+	postureMu         sync.RWMutex
+	postureReports    map[string]json.RawMessage
+	osvClient         *enrichment.OSVClient
 }
 
 // NewResponseServer crea un nuevo servidor de respuesta
 func NewResponseServer(chClient *storage.ClickHouseClient, dataDir string, streamManager *AgentStreamManager, actionManager *actions.ActionManager) *ResponseServer {
 	return &ResponseServer{
 		responseMgr:       response.NewResponseManager(dataDir),
+		prevention:        NewPreventionController(dataDir),
 		chClient:          chClient,
 		streamManager:     streamManager,
 		actionManager:     actionManager,
@@ -46,6 +55,10 @@ func NewResponseServer(chClient *storage.ClickHouseClient, dataDir string, strea
 
 // SetupRoutes configura las rutas de la API de respuesta
 func (rs *ResponseServer) SetupRoutes(router *gin.RouterGroup) {
+	// Endpoints de política de prevención automática (auto-cuarentena)
+	router.GET("/policy/prevention", rs.GetPreventionPolicy)
+	router.PUT("/policy/prevention", rs.UpdatePreventionPolicy)
+
 	// Endpoints de cuarentena
 	router.GET("/quarantine", rs.GetQuarantineList)
 	router.POST("/quarantine/:id/restore", rs.RestoreFromQuarantine)
@@ -57,10 +70,20 @@ func (rs *ResponseServer) SetupRoutes(router *gin.RouterGroup) {
 	router.DELETE("/allowlist/:id", rs.RemoveFromAllowlist)
 
 	// Endpoints de acciones de respuesta
+	router.GET("/actions", rs.GetResponseActions)
 	router.POST("/alerts/:alertId/action", rs.ExecuteAction)
 	router.GET("/alerts/:alertId/details", rs.GetAlertDetails)
 	router.PATCH("/alerts/:alertId/status", rs.UpdateAlertStatus)
 	router.POST("/alerts/bulk-status", rs.BulkUpdateAlertStatus)
+
+	// Endpoints de control remoto de agentes
+	router.POST("/agents/:host_id/update", rs.ForceAgentUpdate)
+	router.POST("/agents/:host_id/sync-rules", rs.SyncAgentRules)
+	router.POST("/agents/:host_id/isolate", rs.IsolateAgent)
+	router.POST("/agents/:host_id/unisolate", rs.UnisolateAgent)
+
+	// Threat response endpoints (quarantine, allowlist, actions)
+	rs.SetupHuntingRoutes(router)
 
 	// Endpoint de evaluación de archivo
 	router.POST("/evaluate/file", rs.EvaluateFile)
@@ -97,17 +120,67 @@ func (rs *ResponseServer) GetQuarantineList(c *gin.Context) {
 	})
 }
 
-// RestoreFromQuarantine restaura un archivo de cuarentena
+// RestoreFromQuarantine restaura un archivo de cuarentena en el endpoint
 func (rs *ResponseServer) RestoreFromQuarantine(c *gin.Context) {
 	quarantineID := c.Param("id")
-	targetPath := c.DefaultPostForm("target_path", "")
+	record, err := rs.responseMgr.GetQuarantineRecord(quarantineID)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"error": "Quarantine record not found"})
+		return
+	}
 
+	var body struct {
+		TargetPath string `json:"target_path"`
+	}
+	_ = c.ShouldBindJSON(&body)
+	targetPath := strings.TrimSpace(body.TargetPath)
+	if targetPath == "" {
+		targetPath = strings.TrimSpace(c.PostForm("target_path"))
+	}
+	if targetPath == "" {
+		targetPath = record.OriginalPath
+	}
 	if targetPath == "" {
 		c.JSON(http.StatusBadRequest, gin.H{"error": "target_path is required"})
 		return
 	}
 
-	// Verificar si el archivo ya existe en el destino
+	if record.HostID != "" && rs.streamManager != nil {
+		actionID := fmt.Sprintf("restore_%d", time.Now().UnixNano())
+		params := actionDispatchParams{
+			TargetID:       record.QuarantineID,
+			TargetType:     "file",
+			AlertID:        "quarantine",
+			QuarantineID:   record.QuarantineID,
+			QuarantinePath: record.QuarantinePath,
+			TargetPath:     targetPath,
+		}
+		status, message := rs.dispatchConfirmedAndWait(c.Request.Context(), actionID, record.HostID, "restore_quarantine", params, "Restore quarantined file", 10*time.Second)
+		if status != "completed" {
+			code := http.StatusBadGateway
+			if status == "no_agent" {
+				code = http.StatusConflict
+			}
+			c.JSON(code, gin.H{"error": message, "status": status})
+			return
+		}
+		_ = rs.responseMgr.DeleteQuarantineRecord(quarantineID)
+		if rs.wsHub != nil {
+			rs.wsHub.BroadcastEvent(map[string]interface{}{
+				"kind":    "quarantine_updated",
+				"host_id": record.HostID,
+			})
+		}
+		log.Printf("FILE RESTORED ON AGENT %s: %s -> %s", record.HostID, quarantineID, targetPath)
+		c.JSON(http.StatusOK, gin.H{
+			"message":       message,
+			"quarantine_id": quarantineID,
+			"restored_to":   targetPath,
+		})
+		return
+	}
+
+	// Verificar si el archivo ya existe en el destino (modo local legado)
 	if _, err := os.Stat(targetPath); err == nil {
 		c.JSON(http.StatusConflict, gin.H{
 			"error":      "File already exists at target path",
@@ -140,13 +213,43 @@ func (rs *ResponseServer) DeleteFromQuarantine(c *gin.Context) {
 		return
 	}
 
-	// Eliminar archivo físico
-	if record.QuarantinePath != "" {
+	if record.HostID != "" && c.Query("force") != "true" && rs.streamManager != nil {
+		actionID := fmt.Sprintf("delquar_%d", time.Now().UnixNano())
+		params := actionDispatchParams{
+			TargetID:       record.QuarantineID,
+			TargetType:     "file",
+			AlertID:        "quarantine",
+			QuarantineID:   record.QuarantineID,
+			QuarantinePath: record.QuarantinePath,
+		}
+		status, message := rs.dispatchConfirmedAndWait(c.Request.Context(), actionID, record.HostID, "delete_quarantine", params, "Delete quarantined file", 10*time.Second)
+		if status != "completed" {
+			code := http.StatusBadGateway
+			if status == "no_agent" {
+				code = http.StatusConflict
+			}
+			c.JSON(code, gin.H{
+				"error":      message,
+				"status":     status,
+				"suggestion": "El agente no está conectado. Puedes reintentar cuando vuelva o añadir ?force=true para limpiar solo el registro.",
+			})
+			return
+		}
+	}
+
+	// Eliminar archivo físico solo si es registro local del servidor
+	if record.HostID == "" && record.QuarantinePath != "" {
 		os.Remove(record.QuarantinePath)
 	}
 
 	// Eliminar registro
-	rs.responseMgr.DeleteQuarantineRecord(quarantineID)
+	_ = rs.responseMgr.DeleteQuarantineRecord(quarantineID)
+	if rs.wsHub != nil {
+		rs.wsHub.BroadcastEvent(map[string]interface{}{
+			"kind":    "quarantine_updated",
+			"host_id": record.HostID,
+		})
+	}
 
 	log.Printf("QUARANTINE DELETED: %s permanently removed", quarantineID)
 
@@ -314,6 +417,7 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 	responseAction := response.ResponseAction{
 		ActionID:   actionID,
 		AlertID:    alertID,
+		HostID:     hostID,
 		ActionType: response.ResponseActionType(actionType),
 		TargetID:   req.TargetID,
 		TargetType: targetType,
@@ -342,11 +446,7 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 			if res != nil {
 				if res.Success {
 					status = "completed"
-					if len(res.Result) > 0 {
-						message = string(res.Result)
-					} else {
-						message = "Action completed on endpoint"
-					}
+					message = extractActionResultMessage(res.Result, "Action completed on endpoint")
 				} else {
 					status = "failed"
 					if res.ErrorMessage != "" {
@@ -385,6 +485,192 @@ type actionDispatchParams struct {
 	FilePath        string `json:"file_path,omitempty"`
 	NotAfter        int64  `json:"not_after,omitempty"`
 	QuarantineImage bool   `json:"quarantine_image,omitempty"`
+	Force           bool   `json:"force,omitempty"`
+	ServerURL       string `json:"server_url,omitempty"`
+	APIKey          string `json:"api_key,omitempty"`
+	QuarantineID    string `json:"quarantine_id,omitempty"`
+	QuarantinePath  string `json:"quarantine_path,omitempty"`
+	TargetPath      string `json:"target_path,omitempty"`
+	Query           string `json:"query,omitempty"`
+	Engine          string `json:"engine,omitempty"`
+}
+
+func (rs *ResponseServer) dispatchConfirmedAndWait(ctx context.Context, actionID, hostID, actionType string, params actionDispatchParams, reason string, waitTimeout time.Duration) (string, string) {
+	waiterCh := rs.registerWaiter(actionID)
+	defer rs.unregisterWaiter(actionID)
+
+	status, message := rs.dispatchAction(ctx, actionID, hostID, actionType, params, reason, true, false)
+	if status != "sent" {
+		return status, message
+	}
+	if waitTimeout <= 0 {
+		waitTimeout = 5 * time.Second
+	}
+	select {
+	case res := <-waiterCh:
+		if res != nil {
+			if res.Success {
+				return "completed", extractActionResultMessage(res.Result, "Action completed on endpoint")
+			}
+			errMsg := res.ErrorMessage
+			if errMsg == "" {
+				errMsg = extractActionResultMessage(res.Result, "Action failed on endpoint")
+			}
+			return "failed", errMsg
+		}
+	case <-time.After(waitTimeout):
+		return "sent", "Acción enviada al agente; esperando confirmación del endpoint"
+	case <-ctx.Done():
+	}
+	return status, message
+}
+
+func extractActionResultMessage(raw []byte, fallback string) string {
+	if len(raw) == 0 {
+		return fallback
+	}
+	var parsed struct {
+		Message string `json:"message"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil && strings.TrimSpace(parsed.Message) != "" {
+		return parsed.Message
+	}
+	return string(raw)
+}
+
+func deriveServerURL(c *gin.Context) string {
+	scheme := "http"
+	if c.Request.TLS != nil || strings.EqualFold(c.GetHeader("X-Forwarded-Proto"), "https") {
+		scheme = "https"
+	}
+	return fmt.Sprintf("%s://%s", scheme, c.Request.Host)
+}
+
+// GetResponseActions returns the recorded response action history.
+func (rs *ResponseServer) GetResponseActions(c *gin.Context) {
+	items, err := rs.responseMgr.LoadResponseActions()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+		return
+	}
+	hostID := c.Query("host_id")
+	if hostID != "" {
+		filtered := make([]response.ResponseAction, 0)
+		for _, a := range items {
+			if a.HostID == hostID {
+				filtered = append(filtered, a)
+			}
+		}
+		items = filtered
+	}
+	c.JSON(http.StatusOK, gin.H{"actions": items, "count": len(items)})
+}
+
+// ForceAgentUpdate dispatches an immediate self-update command to a connected agent.
+func (rs *ResponseServer) ForceAgentUpdate(c *gin.Context) {
+	hostID := c.Param("host_id")
+	apiKey := c.GetHeader("X-API-Key")
+	if apiKey == "" {
+		apiKey = c.Query("api_key")
+	}
+	if apiKey == "" {
+		apiKey = rs.apiKey
+	}
+	actionID := fmt.Sprintf("update_%d", time.Now().UnixNano())
+	params := actionDispatchParams{
+		TargetID:   hostID,
+		TargetType: "host",
+		AlertID:    "management",
+		Force:      true,
+		ServerURL:  deriveServerURL(c),
+		APIKey:     apiKey,
+	}
+	status, message := rs.dispatchConfirmedAndWait(c.Request.Context(), actionID, hostID, "update", params, "Force agent update from dashboard", 20*time.Second)
+	c.JSON(http.StatusOK, gin.H{
+		"status":    status,
+		"message":   message,
+		"action_id": actionID,
+		"host_id":   hostID,
+	})
+}
+
+// SyncAgentRules tells an agent to download and reload the latest YARA rule bundle immediately.
+func (rs *ResponseServer) SyncAgentRules(c *gin.Context) {
+	hostID := c.Param("host_id")
+	apiKey := c.GetHeader("X-API-Key")
+	if apiKey == "" {
+		apiKey = c.Query("api_key")
+	}
+	if apiKey == "" {
+		apiKey = rs.apiKey
+	}
+	actionID := fmt.Sprintf("rules_%d", time.Now().UnixNano())
+	params := actionDispatchParams{
+		TargetID:   hostID,
+		TargetType: "host",
+		AlertID:    "management",
+		ServerURL:  deriveServerURL(c),
+		APIKey:     apiKey,
+	}
+	status, message := rs.dispatchConfirmedAndWait(c.Request.Context(), actionID, hostID, "update_rules", params, "Sync YARA rules from dashboard", 15*time.Second)
+	c.JSON(http.StatusOK, gin.H{
+		"status":    status,
+		"message":   message,
+		"action_id": actionID,
+		"host_id":   hostID,
+	})
+}
+
+// IsolateAgent isolates a host at its local firewall, keeping only Sentinel server communication.
+func (rs *ResponseServer) IsolateAgent(c *gin.Context) {
+	hostID := c.Param("host_id")
+	actionID := fmt.Sprintf("isolate_%d", time.Now().UnixNano())
+	params := actionDispatchParams{
+		TargetID:   hostID,
+		TargetType: "host",
+		AlertID:    "management",
+	}
+	status, message := rs.dispatchConfirmedAndWait(c.Request.Context(), actionID, hostID, "isolate", params, "Host isolated by operator", 10*time.Second)
+	if status == "completed" {
+		if rs.onAgentMeta != nil {
+			rs.onAgentMeta(hostID, "isolated", "true")
+		}
+		if rs.wsHub != nil {
+			rs.wsHub.BroadcastEvent(map[string]interface{}{"kind": "agent_updated", "host_id": hostID, "isolated": true})
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"status":    status,
+		"message":   message,
+		"action_id": actionID,
+		"host_id":   hostID,
+	})
+}
+
+// UnisolateAgent removes host isolation firewall rules on the endpoint.
+func (rs *ResponseServer) UnisolateAgent(c *gin.Context) {
+	hostID := c.Param("host_id")
+	actionID := fmt.Sprintf("unisolate_%d", time.Now().UnixNano())
+	params := actionDispatchParams{
+		TargetID:   hostID,
+		TargetType: "host",
+		AlertID:    "management",
+	}
+	status, message := rs.dispatchConfirmedAndWait(c.Request.Context(), actionID, hostID, "unisolate", params, "Host isolation removed by operator", 10*time.Second)
+	if status == "completed" {
+		if rs.onAgentMeta != nil {
+			rs.onAgentMeta(hostID, "isolated", "false")
+		}
+		if rs.wsHub != nil {
+			rs.wsHub.BroadcastEvent(map[string]interface{}{"kind": "agent_updated", "host_id": hostID, "isolated": false})
+		}
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"status":    status,
+		"message":   message,
+		"action_id": actionID,
+		"host_id":   hostID,
+	})
 }
 
 // dispatchAction applies the action safety policy and forwards the action to
@@ -487,10 +773,53 @@ func (rs *ResponseServer) HandleActionResult(res *pb.ActionResult) {
 		log.Printf("Could not update response action %s: %v", res.ActionId, err)
 	}
 
-	if res.Success && rs.chClient != nil {
-		if actionRecord, err := rs.responseMgr.GetResponseAction(res.ActionId); err == nil &&
-			actionRecord.AlertID != "" && actionRecord.AlertID != "test" {
+	actionRecord, recErr := rs.responseMgr.GetResponseAction(res.ActionId)
+	if res.Success && recErr == nil {
+		// Record endpoint quarantine items when the agent returns structured quarantine metadata.
+		var qMeta struct {
+			Message        string `json:"message"`
+			QuarantineID   string `json:"quarantine_id"`
+			OriginalPath   string `json:"original_path"`
+			QuarantinePath string `json:"quarantine_path"`
+			FileName       string `json:"file_name"`
+			SHA256         string `json:"sha256"`
+			FileSize       int64  `json:"file_size"`
+		}
+		if len(res.Result) > 0 && json.Unmarshal(res.Result, &qMeta) == nil && qMeta.QuarantinePath != "" {
+			if qMeta.QuarantineID == "" {
+				qMeta.QuarantineID = fmt.Sprintf("quar_%d", time.Now().UnixNano())
+			}
+			if qMeta.FileName == "" && qMeta.OriginalPath != "" {
+				qMeta.FileName = filepath.Base(qMeta.OriginalPath)
+			}
+			_ = rs.responseMgr.SaveQuarantineRecord(response.QuarantineRecord{
+				QuarantineID:    qMeta.QuarantineID,
+				OriginalPath:    qMeta.OriginalPath,
+				QuarantinePath:  qMeta.QuarantinePath,
+				FileName:        qMeta.FileName,
+				FileHash:        qMeta.SHA256,
+				FileSize:        qMeta.FileSize,
+				HostID:          actionRecord.HostID,
+				Severity:        "high",
+				DetectionRule:   actionRecord.AlertID,
+				QuarantinedAt:   time.Now(),
+				QuarantinedBy:   actionRecord.ExecutedBy,
+				Reason:          fmt.Sprintf("Acción %s desde alerta %s", actionRecord.ActionType, actionRecord.AlertID),
+				OriginalEventID: actionRecord.AlertID,
+			})
+			if rs.wsHub != nil {
+				rs.wsHub.BroadcastEvent(map[string]interface{}{
+					"kind":    "quarantine_updated",
+					"host_id": actionRecord.HostID,
+				})
+			}
+		}
+
+		if rs.chClient != nil && actionRecord.AlertID != "" && actionRecord.AlertID != "test" && actionRecord.AlertID != "management" {
 			resolution := fmt.Sprintf("%s: %s", actionRecord.ActionType, msgText)
+			if qMeta.Message != "" {
+				resolution = fmt.Sprintf("%s: %s", actionRecord.ActionType, qMeta.Message)
+			}
 			if err := rs.chClient.UpdateAlertStatus(context.Background(), actionRecord.AlertID, "mitigated", resolution); err != nil {
 				log.Printf("Failed to mark alert %s as mitigated: %v", actionRecord.AlertID, err)
 			} else if rs.wsHub != nil {
@@ -502,6 +831,16 @@ func (rs *ResponseServer) HandleActionResult(res *pb.ActionResult) {
 				})
 			}
 		}
+	}
+
+	if rs.wsHub != nil && recErr == nil {
+		rs.wsHub.BroadcastEvent(map[string]interface{}{
+			"kind":        "action_result",
+			"action_id":   res.ActionId,
+			"action_type": actionRecord.ActionType,
+			"host_id":     actionRecord.HostID,
+			"success":     res.Success,
+		})
 	}
 }
 

@@ -2,10 +2,14 @@ package detection
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"strings"
 	"sync"
+	"time"
 
 	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/pipeline"
 )
 
 // MasterEngine runs the detection engines over an event and returns the
@@ -63,12 +67,179 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 			allAlerts = append(allAlerts, i)
 		}
 	}
+	// Agent-side YARA, FIM, and Registry matches are reported via HashEvent.ProcessName.
+	allAlerts = append(allAlerts, evaluateAgentYARAHit(event)...)
+	allAlerts = append(allAlerts, evaluateAgentFIMEvent(event)...)
+	allAlerts = append(allAlerts, evaluateAgentRegistryEvent(event)...)
 	return allAlerts, nil
+}
+
+func evaluateAgentYARAHit(event *pb.Event) []Alert {
+	h := event.GetHash()
+	if h == nil || !strings.HasPrefix(h.ProcessName, "yara:") {
+		return nil
+	}
+	raw := strings.TrimPrefix(h.ProcessName, "yara:")
+	parts := strings.SplitN(raw, "|", 3)
+	rule := strings.TrimSpace(parts[0])
+	if rule == "" {
+		rule = "unknown"
+	}
+	severity := "high"
+	if len(parts) >= 2 {
+		switch strings.ToLower(strings.TrimSpace(parts[1])) {
+		case "critical", "high", "medium", "low":
+			severity = strings.ToLower(strings.TrimSpace(parts[1]))
+		}
+	}
+	threatName := rule
+	if len(parts) >= 3 && strings.TrimSpace(parts[2]) != "" {
+		threatName = strings.TrimSpace(parts[2])
+	}
+	score := 85.0
+	switch severity {
+	case "critical":
+		score = 95.0
+	case "medium":
+		score = 65.0
+	case "low":
+		score = 45.0
+	}
+	sha := pipeline.CanonicalSHA256(h.Sha256)
+	return []Alert{{
+		ID:          fmt.Sprintf("yara_%s_%s_%d", rule, event.HostId, time.Now().UnixNano()),
+		RuleID:      "yara/" + rule,
+		RuleTitle:   fmt.Sprintf("YARA Match: %s", threatName),
+		Severity:    severity,
+		Description: fmt.Sprintf("File %q (SHA-256 %s) matched YARA signature %s on host %q.", h.FilePath, sha, rule, event.HostId),
+		HostID:      event.HostId,
+		EventID:     event.EventId,
+		Timestamp:   time.Now(),
+		EventData: map[string]interface{}{
+			"file_path":   h.FilePath,
+			"path":        h.FilePath,
+			"sha256":      sha,
+			"file_size":   h.FileSize,
+			"pid":         h.Pid,
+			"yara_rule":   rule,
+			"threat_name": threatName,
+		},
+		Category:        "file",
+		Tags:            []string{"yara", "malware"},
+		Status:          "new",
+		Score:           score,
+		DetectionMethod: "yara",
+		DetectionType:   "yara",
+		Engine:          "yara",
+		EngineVersion:   "1",
+		Source:          "agent_yara",
+		IOCType:         "file",
+		IOCValue:        sha,
+	}}
+}
+
+func evaluateAgentFIMEvent(event *pb.Event) []Alert {
+	h := event.GetHash()
+	if h == nil || !strings.HasPrefix(h.ProcessName, "fim:") {
+		return nil
+	}
+	parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "fim:"), "|", 3)
+	op := strings.TrimSpace(parts[0])
+	if op == "" {
+		op = "modified"
+	}
+	sev := "high"
+	if len(parts) >= 2 {
+		switch strings.ToLower(strings.TrimSpace(parts[1])) {
+		case "critical", "high", "medium", "low":
+			sev = strings.ToLower(strings.TrimSpace(parts[1]))
+		}
+	}
+	sha := pipeline.CanonicalSHA256(h.Sha256)
+	return []Alert{{
+		ID:          fmt.Sprintf("fim_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
+		RuleID:      "fim/" + op,
+		RuleTitle:   fmt.Sprintf("File Integrity Change (%s): %s", op, h.FilePath),
+		Severity:    sev,
+		Description: fmt.Sprintf("Critical monitored file %q was %s on host %q.", h.FilePath, op, event.HostId),
+		HostID:      event.HostId,
+		EventID:     event.EventId,
+		Timestamp:   time.Now(),
+		EventData: map[string]interface{}{
+			"file_path": h.FilePath,
+			"path":      h.FilePath,
+			"operation": op,
+			"sha256":    sha,
+			"file_size": h.FileSize,
+		},
+		Category:        "file",
+		Tags:            []string{"fim", "integrity"},
+		Status:          "new",
+		Score:           severityScore(sev),
+		DetectionMethod: "fim",
+		DetectionType:   "integrity",
+		Engine:          "fim",
+		EngineVersion:   "1",
+		Source:          "agent_fim",
+		IOCType:         "file",
+		IOCValue:        sha,
+	}}
+}
+
+func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
+	h := event.GetHash()
+	if h == nil || !strings.HasPrefix(h.ProcessName, "reg:") {
+		return nil
+	}
+	parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "reg:"), "|", 3)
+	op := strings.TrimSpace(parts[0])
+	if op == "" {
+		op = "set"
+	}
+	sev := "high"
+	if len(parts) >= 2 {
+		switch strings.ToLower(strings.TrimSpace(parts[1])) {
+		case "critical", "high", "medium", "low":
+			sev = strings.ToLower(strings.TrimSpace(parts[1]))
+		}
+	}
+	details := ""
+	if len(parts) >= 3 {
+		details = strings.TrimSpace(parts[2])
+	}
+	return []Alert{{
+		ID:          fmt.Sprintf("reg_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
+		RuleID:      "registry/" + op,
+		RuleTitle:   fmt.Sprintf("Registry Persistence Modification (%s)", op),
+		Severity:    sev,
+		Description: fmt.Sprintf("High-signal registry key %q was %s on host %q.", h.FilePath, op, event.HostId),
+		HostID:      event.HostId,
+		EventID:     event.EventId,
+		Timestamp:   time.Now(),
+		EventData: map[string]interface{}{
+			"target_object": h.FilePath,
+			"operation":     op,
+			"details":       details,
+			"pid":           h.Pid,
+		},
+		Category:        "registry",
+		Tags:            []string{"registry", "persistence"},
+		Status:          "new",
+		Score:           severityScore(sev),
+		DetectionMethod: "registry",
+		DetectionType:   "persistence",
+		Engine:          "registry",
+		EngineVersion:   "1",
+		Source:          "agent_registry",
+	}}
 }
 
 func (m *MasterEngine) GetEngineStats() map[string]interface{} {
 	return map[string]interface{}{
 		"sigma":   m.sigmaEngine.GetRuleStats(),
+		"yara":    map[string]interface{}{"enabled": true, "source": "agent_bundle"},
+		"ioc":     map[string]interface{}{"enabled": m.iocEngine != nil && m.iocEngine.IsEnabled()},
+		"engines": 3,
 		"enabled": m.IsEnabled(),
 	}
 }

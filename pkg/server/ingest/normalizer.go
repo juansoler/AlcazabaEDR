@@ -98,9 +98,11 @@ func NormalizeEvent(event *pb.Event, receivedAt time.Time) (*pipeline.Normalized
 		}
 		normalized.Type = pipeline.EventTypeNetwork
 		normalized.Network = normalizeNetwork(data.Network)
-		if !validAddress(data.Network.RemoteAddress, normalized.Network.DstAddr) ||
-			!validAddress(data.Network.LocalAddress, normalized.Network.SrcAddr) {
-			normalized.EnrichedData[warnInvalidIP] = true
+		if !strings.EqualFold(data.Network.Protocol, "dns") {
+			if !validAddress(data.Network.RemoteAddress, normalized.Network.DstAddr) ||
+				!validAddress(data.Network.LocalAddress, normalized.Network.SrcAddr) {
+				normalized.EnrichedData[warnInvalidIP] = true
+			}
 		}
 
 	case *pb.Event_Resource:

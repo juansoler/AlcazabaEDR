@@ -439,15 +439,17 @@ func (d *DetectionEngine) ensureCategoryIndex() {
 
 func (d *DetectionEngine) candidateRuleIndices(et pb.EventType) []int {
 	d.ensureCategoryIndex()
-	var cat string
+	var cats []string
 	switch et {
 	case pb.EventType_EVENT_TYPE_PROCESS:
-		cat = "process_creation"
+		cats = []string{"process_creation", "ps_script"}
 	case pb.EventType_EVENT_TYPE_NETWORK:
-		cat = "network_connection"
+		cats = []string{"network_connection", "dns_query", "dns"}
+	case pb.EventType_EVENT_TYPE_HASH:
+		cats = []string{"file_event", "file_activity", "file_change", "file_delete", "registry_event", "registry_set", "registry_add", "registry_delete"}
 	}
 	var out []int
-	if cat != "" {
+	for _, cat := range cats {
 		out = append(out, d.categoryIndex[cat]...)
 	}
 	out = append(out, d.categoryIndex[""]...)
@@ -513,8 +515,21 @@ func (d *DetectionEngine) matchesLogSource(rule *SigmaRule, event *pb.Event, age
 	switch strings.ToLower(rule.Log.Category) {
 	case "process_creation":
 		return event.EventType == pb.EventType_EVENT_TYPE_PROCESS
+	case "ps_script":
+		p := event.GetProcess()
+		return p != nil && strings.EqualFold(p.Name, "powershell_scriptblock")
 	case "network_connection":
-		return event.EventType == pb.EventType_EVENT_TYPE_NETWORK
+		n := event.GetNetwork()
+		return n != nil && !strings.EqualFold(n.Protocol, "dns")
+	case "dns_query", "dns":
+		n := event.GetNetwork()
+		return n != nil && strings.EqualFold(n.Protocol, "dns")
+	case "file_event", "file_activity", "file_change", "file_delete":
+		h := event.GetHash()
+		return h != nil && !strings.HasPrefix(h.ProcessName, "reg:")
+	case "registry_event", "registry_set", "registry_add", "registry_delete":
+		h := event.GetHash()
+		return h != nil && strings.HasPrefix(h.ProcessName, "reg:")
 	case "":
 		// Rules without a category (cloud, identity, ...) are only useful if
 		// they reference a field the agent collects.
@@ -539,6 +554,7 @@ var endpointFields = map[string]bool{
 	"user": true, "username": true, "remoteaddress": true, "remoteport": true,
 	"localaddress": true, "localport": true, "protocol": true, "hashes": true,
 	"md5": true, "sha1": true, "sha256": true, "filepath": true,
+	"queryname": true, "targetobject": true, "details": true, "scriptblocktext": true,
 }
 
 func ruleTargetsEndpoint(rule *SigmaRule) bool {
@@ -633,6 +649,9 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["parent_pid"] = p.ParentPid
 		data["user"] = p.User
 		data["session_id"] = p.SessionId
+		if strings.EqualFold(p.Name, "powershell_scriptblock") {
+			data["script_block_text"] = p.CommandLine
+		}
 		// Only a real SHA-256 digest is offered to the rules. A malformed
 		// value is not a hash and must not be matched as if it were one.
 		if hash := pipeline.CanonicalSHA256(p.Hash); hash != "" {
@@ -654,6 +673,10 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["path"] = n.ProcessName
 		data["name"] = filepath.Base(n.ProcessName)
 		data["remote"] = fmt.Sprintf("%s:%d", data["remote_address"], n.RemotePort)
+		if strings.EqualFold(n.Protocol, "dns") {
+			data["query_name"] = n.RemoteAddress
+			data["query"] = n.RemoteAddress
+		}
 
 	case *pb.Event_Resource:
 		r := e.Resource
@@ -690,6 +713,16 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["file_size"] = h.FileSize
 		data["process_name"] = h.ProcessName
 		data["pid"] = h.Pid
+		if strings.HasPrefix(h.ProcessName, "reg:") {
+			parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "reg:"), "|", 3)
+			data["target_object"] = h.FilePath
+			if len(parts) >= 1 {
+				data["event_type"] = parts[0]
+			}
+			if len(parts) >= 3 {
+				data["details"] = parts[2]
+			}
+		}
 	}
 
 	return data
@@ -721,7 +754,9 @@ func (d *DetectionEngine) GetRuleStats() map[string]int {
 		}
 		severityCount[strings.ToLower(rule.Level)]++
 		switch strings.ToLower(rule.Log.Category) {
-		case "process_creation", "network_connection":
+		case "process_creation", "network_connection", "dns_query", "dns", "ps_script",
+			"file_event", "file_activity", "file_change", "file_delete",
+			"registry_event", "registry_set", "registry_add", "registry_delete":
 			evaluable++
 		case "":
 			if ruleTargetsEndpoint(rule) {

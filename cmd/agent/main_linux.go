@@ -92,10 +92,39 @@ func neutralizeQuarantined(path string) {
 	}
 }
 
-// blockNetworkTarget is not available on Linux yet; the refusal is reported
-// instead of a success that did not happen.
+// blockNetworkTarget blocks an IP on Linux using nftables (with iptables fallback).
 func blockNetworkTarget(target string) actionResult {
-	return actionFail("network blocking is not implemented by the Linux agent yet")
+	ip := net.ParseIP(strings.TrimSpace(target))
+	if ip == nil {
+		return actionFail("network blocking needs an IP address; %q is not one", target)
+	}
+	family := "ip"
+	if ip.To4() == nil {
+		family = "ip6"
+	}
+	if _, err := exec.LookPath("nft"); err == nil {
+		_ = exec.Command("nft", "add", "table", "inet", "sentinel_block").Run()
+		_ = exec.Command("nft", "add", "chain", "inet", "sentinel_block", "output", "{ type filter hook output priority 0; }").Run()
+		_ = exec.Command("nft", "add", "chain", "inet", "sentinel_block", "input", "{ type filter hook input priority 0; }").Run()
+		if out, err := exec.Command("nft", "add", "rule", "inet", "sentinel_block", "output", family, "daddr", ip.String(), "drop").CombinedOutput(); err != nil {
+			return actionFail("nft block out failed (%v): %s", err, strings.TrimSpace(string(out)))
+		}
+		if out, err := exec.Command("nft", "add", "rule", "inet", "sentinel_block", "input", family, "saddr", ip.String(), "drop").CombinedOutput(); err != nil {
+			return actionFail("nft block in failed (%v): %s", err, strings.TrimSpace(string(out)))
+		}
+		return actionOK("IP %s blocked via nftables (inbound and outbound)", ip)
+	}
+	ipt := "iptables"
+	if family == "ip6" {
+		ipt = "ip6tables"
+	}
+	if out, err := exec.Command(ipt, "-A", "OUTPUT", "-d", ip.String(), "-j", "DROP").CombinedOutput(); err != nil {
+		return actionFail("%s block out failed (%v): %s", ipt, err, strings.TrimSpace(string(out)))
+	}
+	if out, err := exec.Command(ipt, "-A", "INPUT", "-s", ip.String(), "-j", "DROP").CombinedOutput(); err != nil {
+		return actionFail("%s block in failed (%v): %s", ipt, err, strings.TrimSpace(string(out)))
+	}
+	return actionOK("IP %s blocked via %s (inbound and outbound)", ip, ipt)
 }
 
 func platformNotifyThreat(title, description, severity, processName, pid string) {

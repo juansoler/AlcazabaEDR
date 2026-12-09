@@ -30,6 +30,18 @@ var (
 		Data3: 0x422b,
 		Data4: [8]byte{0xa0, 0xc7, 0x2f, 0xad, 0x1f, 0xd0, 0xe7, 0x16},
 	}
+	dnsClientProviderID = windows.GUID{
+		Data1: 0x1c95126e,
+		Data2: 0x7eea,
+		Data3: 0x49a9,
+		Data4: [8]byte{0xa3, 0xfe, 0xa3, 0x78, 0xb0, 0x3d, 0xdb, 0x4d},
+	}
+	kernelRegistryProviderID = windows.GUID{
+		Data1: 0x70eb4f03,
+		Data2: 0xc1de,
+		Data3: 0x4f73,
+		Data4: [8]byte{0xa0, 0x51, 0x33, 0xd1, 0x3d, 0x54, 0x13, 0xbd},
+	}
 )
 
 const (
@@ -41,6 +53,11 @@ const (
 	traceLevelInformational   = 4
 	kernelProcessKeywordStart = 0x10
 	eventIDProcessStart       = 1
+	eventIDDNSQuery           = 3006
+	eventIDDNSQueryComplete   = 3008
+	eventIDRegCreateKey       = 1
+	eventIDRegSetValueKey     = 5
+	eventIDRegDeleteValueKey  = 6
 	processTraceModeRealTime  = 0x00000100
 	processTraceModeEventRec  = 0x10000000
 )
@@ -188,8 +205,20 @@ func getETWCallback() uintptr {
 			if sink == nil || rec == nil {
 				return 0
 			}
-			if rec.EventHeader.EventDescriptor.Id == eventIDProcessStart {
-				sink.handleProcessStart(rec)
+			switch rec.EventHeader.ProviderId {
+			case kernelProcessProviderID:
+				if rec.EventHeader.EventDescriptor.Id == eventIDProcessStart {
+					sink.handleProcessStart(rec)
+				}
+			case dnsClientProviderID:
+				if rec.EventHeader.EventDescriptor.Id == eventIDDNSQuery || rec.EventHeader.EventDescriptor.Id == eventIDDNSQueryComplete {
+					sink.handleDNSQuery(rec)
+				}
+			case kernelRegistryProviderID:
+				id := rec.EventHeader.EventDescriptor.Id
+				if id == eventIDRegCreateKey || id == eventIDRegSetValueKey || id == eventIDRegDeleteValueKey {
+					sink.handleRegistryEvent(rec)
+				}
 			}
 			return 0
 		})
@@ -233,6 +262,64 @@ func (s *etwSink) handleProcessStart(rec *eventRecord) {
 	select {
 	case s.eventCh <- data:
 	case <-s.ctx.Done():
+	}
+}
+
+func (s *etwSink) handleDNSQuery(rec *eventRecord) {
+	if rec.UserData == nil || rec.UserDataLength == 0 {
+		return
+	}
+	buf := unsafe.Slice((*byte)(rec.UserData), rec.UserDataLength)
+	qname, ok := ParseDNSClientUserData(buf)
+	if !ok {
+		return
+	}
+	pid := int(rec.EventHeader.ProcessId)
+	procName, procPath, _ := s.collector.LookupProcess(pid)
+	select {
+	case s.eventCh <- &DNSQueryData{
+		QueryName:   qname,
+		PID:         pid,
+		ProcessName: procName,
+		ProcessPath: procPath,
+		Timestamp:   time.Now().Unix(),
+	}:
+	default:
+	}
+}
+
+func (s *etwSink) handleRegistryEvent(rec *eventRecord) {
+	if rec.UserData == nil || rec.UserDataLength == 0 {
+		return
+	}
+	buf := unsafe.Slice((*byte)(rec.UserData), rec.UserDataLength)
+	targetPath, ok := ParseKernelRegistryUserData(buf)
+	if !ok {
+		return
+	}
+	interesting, sev := ClassifyRegistryPersistencePath(targetPath)
+	if !interesting {
+		return
+	}
+	op := "set"
+	switch rec.EventHeader.EventDescriptor.Id {
+	case eventIDRegCreateKey:
+		op = "create"
+	case eventIDRegDeleteValueKey:
+		op = "delete"
+	}
+	pid := int(rec.EventHeader.ProcessId)
+	procName, _, _ := s.collector.LookupProcess(pid)
+	select {
+	case s.eventCh <- &RegistryData{
+		Operation:    op,
+		TargetObject: targetPath,
+		PID:          pid,
+		ProcessName:  procName,
+		Severity:     sev,
+		Timestamp:    time.Now().Unix(),
+	}:
+	default:
 	}
 }
 
@@ -317,6 +404,32 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 	if r1 != 0 {
 		stopETWSession(sessionHandle, buf)
 		return 0, 0, nil, fmt.Errorf("EnableTraceEx2 failed: error %d", r1)
+	}
+
+	// Best-effort enable DNS-Client and Kernel-Registry providers on the same ETW session.
+	if os.Getenv("SENTINEL_ETW_DNS") != "false" {
+		if rDNS, _, _ := procEnableTraceEx2.Call(
+			uintptr(sessionHandle),
+			uintptr(unsafe.Pointer(&dnsClientProviderID)),
+			eventControlCodeEnable,
+			traceLevelInformational,
+			0x10,
+			0, 0, 0,
+		); rDNS != 0 {
+			log.Printf("process collector: optional DNS ETW provider not enabled (code %d)", rDNS)
+		}
+	}
+	if os.Getenv("SENTINEL_ETW_REGISTRY") != "false" {
+		if rReg, _, _ := procEnableTraceEx2.Call(
+			uintptr(sessionHandle),
+			uintptr(unsafe.Pointer(&kernelRegistryProviderID)),
+			eventControlCodeEnable,
+			traceLevelInformational,
+			0x0f,
+			0, 0, 0,
+		); rReg != 0 {
+			log.Printf("process collector: optional Registry ETW provider not enabled (code %d)", rReg)
+		}
 	}
 
 	etwActiveMu.Lock()

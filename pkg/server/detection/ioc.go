@@ -110,22 +110,48 @@ func (m *IOCEngine) alertForEvent(hash string, event *pb.Event) []Alert {
 }
 
 func buildIOCAlert(ioc enrichment.IOC, event *pb.Event, hash string) *Alert {
+	eventData := map[string]interface{}{
+		"ioc_id":     ioc.IOCID,
+		"ioc_type":   "file",
+		"indicator":  hash,
+		"sha256":     hash,
+		"first_seen": ioc.FirstSeen,
+		"last_seen":  ioc.LastSeen,
+	}
+	if p := event.GetProcess(); p != nil {
+		if p.Path != "" {
+			eventData["path"] = p.Path
+			eventData["file_path"] = p.Path
+		}
+		if p.Name != "" {
+			eventData["name"] = p.Name
+		}
+		if p.Pid > 0 {
+			eventData["pid"] = p.Pid
+		}
+	} else if h := event.GetHash(); h != nil {
+		if h.FilePath != "" {
+			eventData["file_path"] = h.FilePath
+			eventData["path"] = h.FilePath
+		}
+		if h.ProcessName != "" {
+			eventData["process_name"] = h.ProcessName
+		}
+		if h.Pid > 0 {
+			eventData["pid"] = h.Pid
+		}
+	}
+
 	return &Alert{
-		ID:          fmt.Sprintf("ioc_%s_%s_%d", ioc.IOCID, event.HostId, time.Now().UnixNano()),
-		RuleID:      "threatfox/" + ioc.IOCID,
-		RuleTitle:   fmt.Sprintf("Known malicious file hash (%s)", ioc.IndicatorType),
-		Severity:    "high",
-		Description: fmt.Sprintf("The SHA-256 %s of a file observed on host %q matches indicator %s (%s), first seen by ThreatFox on %s.", hash, event.HostId, ioc.IOCID, ioc.IndicatorType, ioc.FirstSeen.Format("2006-01-02")),
-		HostID:      event.HostId,
-		EventID:     event.EventId,
-		Timestamp:   time.Now(),
-		EventData: map[string]interface{}{
-			"ioc_id":     ioc.IOCID,
-			"ioc_type":   "file",
-			"indicator":  hash,
-			"first_seen": ioc.FirstSeen,
-			"last_seen":  ioc.LastSeen,
-		},
+		ID:              fmt.Sprintf("ioc_%s_%s_%d", ioc.IOCID, event.HostId, time.Now().UnixNano()),
+		RuleID:          "threatfox/" + ioc.IOCID,
+		RuleTitle:       fmt.Sprintf("Known malicious file hash (%s)", ioc.IndicatorType),
+		Severity:        "high",
+		Description:     fmt.Sprintf("The SHA-256 %s of a file observed on host %q matches indicator %s (%s), first seen by ThreatFox on %s.", hash, event.HostId, ioc.IOCID, ioc.IndicatorType, ioc.FirstSeen.Format("2006-01-02")),
+		HostID:          event.HostId,
+		EventID:         event.EventId,
+		Timestamp:       time.Now(),
+		EventData:       eventData,
 		Category:        "file",
 		Tags:            []string{"threat-intel", "ioc"},
 		FalsePositives:  nil,

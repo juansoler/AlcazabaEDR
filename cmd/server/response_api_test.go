@@ -117,9 +117,24 @@ func TestExecuteAction_SendsAllowedActionToAgent(t *testing.T) {
 func TestExecuteAction_RejectsUnsupportedAction(t *testing.T) {
 	rs, _ := newTestResponseServer(t)
 
-	_, w := postAction(t, rs, `{"action_type":"isolate","target_id":"host-1"}`)
+	_, w := postAction(t, rs, `{"action_type":"reboot","target_id":"host-1"}`)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("status = %d, want 400", w.Code)
+	}
+}
+
+func TestExecuteAction_AcceptsIsolateAndUnisolate(t *testing.T) {
+	rs, _ := newTestResponseServer(t)
+	stream := &fakeAgentStream{}
+	rs.streamManager = NewAgentStreamManager()
+	rs.streamManager.RegisterStream("host-1", stream)
+
+	_, w := postAction(t, rs, `{"action_type":"isolate","target_id":"host-1","target_type":"host"}`)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"dry_run"`) {
+		t.Errorf("expected dry_run status for unconfirmed isolate, got %s", w.Body.String())
 	}
 }
 

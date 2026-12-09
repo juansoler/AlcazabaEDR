@@ -304,6 +304,9 @@ if ($TlsOn) {
 Write-Host "[4/6] Configuring environment..."
 [Environment]::SetEnvironmentVariable("SENTINEL_SERVER", $GrpcAddr, "Machine")
 [Environment]::SetEnvironmentVariable("SENTINEL_CERT_DIR", $CertDir, "Machine")
+[Environment]::SetEnvironmentVariable("SENTINEL_HTTP_URL", $Server, "Machine")
+[Environment]::SetEnvironmentVariable("SENTINEL_API_KEY", $ApiKey, "Machine")
+[Environment]::SetEnvironmentVariable("SENTINEL_AUTO_UPDATE", "true", "Machine")
 
 # 5. Register scheduled task (runs as SYSTEM at startup) and start it now
 Write-Host "[5/6] Creating/updating scheduled task..."
@@ -394,6 +397,9 @@ Wants=network-online.target
 Type=simple
 Environment=SENTINEL_SERVER=$GRPC_ADDR
 Environment=SENTINEL_CERT_DIR=$CERT_DIR
+Environment=SENTINEL_HTTP_URL=$SERVER
+Environment=SENTINEL_API_KEY=$API_KEY
+Environment=SENTINEL_AUTO_UPDATE=true
 WorkingDirectory=$INSTALL_DIR
 ExecStart=$INSTALL_DIR/sentinel-agent
 Restart=always

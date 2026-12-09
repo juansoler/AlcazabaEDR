@@ -58,6 +58,11 @@ func (c *NetworkCollector) SetProcessLookup(lookup ProcessLookup) {
 	c.mu.Unlock()
 }
 
+// SnapshotConnections returns the current TCP connections from the native source.
+func SnapshotConnections() ([]*NetworkData, error) {
+	return (&NetworkCollector{}).listConnections()
+}
+
 // Start polls the TCP table until ctx is cancelled. A connection is reported
 // the first time it is seen and again whenever its state changes; unchanged
 // connections are not re-sent on every tick.

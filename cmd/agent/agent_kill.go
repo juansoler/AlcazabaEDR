@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -105,7 +106,21 @@ func terminateTree(params ActionParameters) actionResult {
 		if root.ExePath == "" {
 			message += "; image not quarantined: path unknown"
 		} else {
-			message += "; " + quarantineFile(root.ExePath).Message
+			qRes := quarantineFileWithMeta(root.ExePath, "Cuarentena tras terminar proceso", params.AlertID)
+			if qRes.Success {
+				var qMeta map[string]interface{}
+				if json.Unmarshal([]byte(qRes.Message), &qMeta) == nil {
+					if qMsg, ok := qMeta["message"].(string); ok && qMsg != "" {
+						qMeta["message"] = message + "; " + qMsg
+					} else {
+						qMeta["message"] = message
+					}
+					if combined, err := json.Marshal(qMeta); err == nil {
+						return actionResult{Success: true, Message: string(combined)}
+					}
+				}
+			}
+			message += "; " + qRes.Message
 		}
 	}
 	return actionOK("%s", message)

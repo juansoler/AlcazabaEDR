@@ -1,0 +1,116 @@
+package main
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gin-gonic/gin"
+
+	"sentinel/pkg/server/actions"
+	"sentinel/pkg/server/detection"
+)
+
+func TestAutoPrevention_SmartQuarantineQuarantinesYARAAndSkipsSystemBinaries(t *testing.T) {
+	dir := t.TempDir()
+	sm := NewAgentStreamManager()
+	stream := &fakeAgentStream{}
+	sm.RegisterStream("host-1", stream)
+
+	rs := NewResponseServer(nil, dir, sm, actions.NewActionManager())
+	if got := rs.prevention.Mode(); got != PreventionSmartQuarantine {
+		t.Fatalf("default mode = %q, want %q", got, PreventionSmartQuarantine)
+	}
+
+	// 1. YARA match in user Downloads -> must auto-quarantine
+	yaraAlert := detection.Alert{
+		ID:              "alert-yara-1",
+		RuleID:          "yara/Multi_EICAR_ac8f42d6",
+		RuleTitle:       "YARA Match: EICAR",
+		Severity:        "high",
+		HostID:          "host-1",
+		DetectionMethod: "yara",
+		Source:          "agent_yara",
+		Timestamp:       time.Now(),
+		EventData: map[string]interface{}{
+			"file_path": `C:\Users\Admin\Downloads\eicar_com.zip`,
+			"sha256":    "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+		},
+	}
+	if !rs.EvaluateAutoPrevention(yaraAlert) {
+		t.Fatal("expected smart_quarantine to auto-quarantine YARA match in Downloads")
+	}
+	if len(stream.sent) != 1 || stream.sent[0].ActionType != "quarantine" {
+		t.Fatalf("sent actions = %+v, want 1 quarantine action", stream.sent)
+	}
+
+	// 2. Duplicate engine alert on same file within 60s -> deduplicated
+	circlAlert := yaraAlert
+	circlAlert.ID = "alert-circl-1"
+	circlAlert.RuleID = "reputation/circl_hashlookup"
+	circlAlert.DetectionMethod = "file_reputation"
+	if rs.EvaluateAutoPrevention(circlAlert) {
+		t.Fatal("expected duplicate auto-quarantine on same file within 60s to be suppressed")
+	}
+
+	// 3. Protected Windows System32 binary -> NEVER auto-quarantined
+	sysAlert := yaraAlert
+	sysAlert.ID = "alert-sys-1"
+	sysAlert.EventData = map[string]interface{}{
+		"file_path": `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`,
+	}
+	if rs.EvaluateAutoPrevention(sysAlert) {
+		t.Fatal("must NEVER auto-quarantine a file inside C:\\Windows\\System32")
+	}
+
+	// 4. Sigma behavioral rule in smart_quarantine -> NOT auto-quarantined
+	sigmaAlert := detection.Alert{
+		ID:              "alert-sigma-1",
+		RuleID:          "edr-001",
+		Severity:        "critical",
+		HostID:          "host-1",
+		DetectionMethod: "signature",
+		Source:          "builtin",
+		Timestamp:       time.Now(),
+		EventData: map[string]interface{}{
+			"file_path": `C:\Temp\suspect.exe`,
+			"pid":       4444,
+			"name":      "suspect.exe",
+		},
+	}
+	if rs.EvaluateAutoPrevention(sigmaAlert) {
+		t.Fatal("smart_quarantine must not auto-contain Sigma alerts")
+	}
+
+	// 5. Switch to strict_containment -> critical non-protected process IS terminated + quarantined
+	if err := rs.prevention.SetMode(PreventionStrictContainment); err != nil {
+		t.Fatal(err)
+	}
+	if !rs.EvaluateAutoPrevention(sigmaAlert) {
+		t.Fatal("strict_containment should auto-terminate critical non-protected process")
+	}
+	last := stream.sent[len(stream.sent)-1]
+	if last.ActionType != "terminate" {
+		t.Fatalf("last action = %q, want terminate", last.ActionType)
+	}
+
+	// 6. Update policy via HTTP PUT endpoint and verify persistence
+	gin.SetMode(gin.TestMode)
+	req := httptest.NewRequest(http.MethodPut, "/api/v1/policy/prevention", strings.NewReader(`{"mode":"detect_only"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = req
+	rs.UpdatePreventionPolicy(c)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT status = %d, body = %s", w.Code, w.Body.String())
+	}
+	var resp map[string]interface{}
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	if resp["mode"] != PreventionDetectOnly {
+		t.Fatalf("mode = %v, want detect_only", resp["mode"])
+	}
+}

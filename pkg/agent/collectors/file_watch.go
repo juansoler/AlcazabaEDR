@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-// HashData describes a newly observed executable or script file on disk.
+// HashData describes a newly observed executable, script or archive file on disk.
 type HashData struct {
 	FilePath  string `json:"file_path"`
 	SHA256    string `json:"sha256"`
@@ -18,7 +18,7 @@ type HashData struct {
 }
 
 // FileWatcher periodically scans user-writable drop directories for new
-// executables/scripts and emits HashData events using the bounded hasher cache.
+// executables, scripts and archives and emits HashData events using the bounded hasher cache.
 type FileWatcher struct {
 	dirs     []string
 	interval time.Duration
@@ -26,10 +26,10 @@ type FileWatcher struct {
 	seen     map[string]time.Time
 }
 
-// NewFileWatcher creates a watcher for common drop locations.
+// NewFileWatcher creates a watcher for common drop locations across all user profiles.
 func NewFileWatcher() *FileWatcher {
 	return &FileWatcher{
-		dirs:     defaultWatchDirs(),
+		dirs:     DefaultWatchDirs(),
 		interval: envDuration("SENTINEL_FILE_WATCH_INTERVAL", 5*time.Second),
 		hasher:   newHasher(envInt("SENTINEL_MAX_HASH_BYTES", 128<<20), 4096),
 		seen:     make(map[string]time.Time),
@@ -63,7 +63,7 @@ func (w *FileWatcher) scan(ctx context.Context, eventCh chan<- interface{}, base
 			continue
 		}
 		for _, entry := range entries {
-			if entry.IsDir() || !isInterestingFile(entry.Name()) {
+			if entry.IsDir() || !IsInterestingFile(entry.Name()) {
 				continue
 			}
 			full := filepath.Join(dir, entry.Name())
@@ -75,7 +75,10 @@ func (w *FileWatcher) scan(ctx context.Context, eventCh chan<- interface{}, base
 				continue
 			}
 			w.seen[full] = info.ModTime()
-			if baseline {
+			// During initial baseline, skip old historical files (>30m) to avoid flood,
+			// but still emit recently dropped files so threats downloaded right before
+			// agent startup/restart are inspected.
+			if baseline && time.Since(info.ModTime()) > 30*time.Minute {
 				continue
 			}
 			sha := w.hasher.SHA256(full)
@@ -96,25 +99,84 @@ func (w *FileWatcher) scan(ctx context.Context, eventCh chan<- interface{}, base
 	}
 }
 
-func isInterestingFile(name string) bool {
+// IsInterestingFile reports whether a dropped filename should be hashed and YARA-scanned.
+func IsInterestingFile(name string) bool {
 	ext := strings.ToLower(filepath.Ext(name))
 	switch ext {
-	case ".exe", ".dll", ".sys", ".scr", ".bat", ".cmd", ".ps1", ".vbs", ".js", ".hta", ".msi", ".sh", ".elf", ".bin":
+	case ".exe", ".dll", ".sys", ".scr", ".com", ".cpl",
+		".bat", ".cmd", ".ps1", ".vbs", ".vbe", ".js", ".jse", ".wsf", ".hta", ".py",
+		".msi", ".jar", ".lnk", ".zip", ".iso",
+		".sh", ".elf", ".bin":
 		return true
 	}
 	return runtime.GOOS == "linux" && ext == ""
 }
 
-func defaultWatchDirs() []string {
+// DefaultWatchDirs returns user drop directories (Downloads, Desktop, Temp),
+// enumerating all real user profiles so agents running as SYSTEM or root still
+// monitor active desktop user downloads.
+func DefaultWatchDirs() []string {
+	seen := make(map[string]bool)
 	var dirs []string
+	addDir := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		key := clean
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(clean)
+		}
+		if seen[key] {
+			return
+		}
+		if info, err := os.Stat(clean); err == nil && info.IsDir() {
+			seen[key] = true
+			dirs = append(dirs, clean)
+		}
+	}
+
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
-		dirs = append(dirs, filepath.Join(home, "Downloads"))
+		addDir(filepath.Join(home, "Downloads"))
+		addDir(filepath.Join(home, "Desktop"))
 	}
 	if tmp := os.TempDir(); tmp != "" {
-		dirs = append(dirs, tmp)
+		addDir(tmp)
 	}
-	if runtime.GOOS == "linux" {
-		dirs = append(dirs, "/dev/shm", "/var/tmp")
+
+	if runtime.GOOS == "windows" {
+		sysDrive := os.Getenv("SystemDrive")
+		if sysDrive == "" {
+			sysDrive = "C:"
+		}
+		usersRoot := filepath.Join(sysDrive+`\`, "Users")
+		if entries, err := os.ReadDir(usersRoot); err == nil {
+			for _, e := range entries {
+				if !e.IsDir() {
+					continue
+				}
+				lower := strings.ToLower(e.Name())
+				if lower == "all users" || lower == "default" || lower == "default user" {
+					continue
+				}
+				profile := filepath.Join(usersRoot, e.Name())
+				addDir(filepath.Join(profile, "Downloads"))
+				addDir(filepath.Join(profile, "Desktop"))
+				addDir(filepath.Join(profile, "AppData", "Local", "Temp"))
+			}
+		}
+		addDir(`C:\Temp`)
+	} else if runtime.GOOS == "linux" {
+		if entries, err := os.ReadDir("/home"); err == nil {
+			for _, e := range entries {
+				if e.IsDir() {
+					addDir(filepath.Join("/home", e.Name(), "Downloads"))
+				}
+			}
+		}
+		addDir("/dev/shm")
+		addDir("/var/tmp")
 	}
 	return dirs
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { Terminal as TerminalIcon, X } from 'lucide-react';
 import type { Agent } from '@/lib/types';
-import { apiFetchRelative } from '@/lib/api';
+import { apiFetch } from '@/lib/api';
 
 export function ConsoleModal({
   agent,
@@ -12,13 +12,13 @@ export function ConsoleModal({
 }) {
   const [command, setCommand] = useState('');
   const [history, setHistory] = useState<{cmd: string; output: string}[]>([
-    { cmd: 'help', output: 'Comandos disponibles: help, status, processes, network, systeminfo, clear, exit' },
+    { cmd: 'help', output: 'Comandos disponibles: help, status, processes, network, update, sync-rules, isolate, unisolate, systeminfo, clear, exit' },
   ]);
   const [loading, setLoading] = useState(false);
 
   const fetchProcesses = async (): Promise<string> => {
     try {
-      const response = await apiFetchRelative(`/agents/${agent.hostId}/processes`);
+      const response = await apiFetch(`/agents/${agent.hostId}/processes`);
       if (response.ok) {
         const data = await response.json();
         return data.output || 'No se encontraron procesos.';
@@ -31,7 +31,7 @@ export function ConsoleModal({
 
   const fetchNetwork = async (): Promise<string> => {
     try {
-      const response = await apiFetchRelative(`/agents/${agent.hostId}/network`);
+      const response = await apiFetch(`/agents/${agent.hostId}/network`);
       if (response.ok) {
         const data = await response.json();
         return data.output || 'No se encontraron conexiones.';
@@ -42,24 +42,36 @@ export function ConsoleModal({
     }
   };
 
+  const postAgentCmd = async (path: string): Promise<string> => {
+    try {
+      const response = await apiFetch(path, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      return `${data.status || response.status}: ${data.message || data.error || 'OK'}`;
+    } catch (error) {
+      return `Error de conexión: ${error}`;
+    }
+  };
+
   const executeCommand = async (cmd: string): Promise<string> => {
     switch (cmd) {
       case 'help':
-        return 'Comandos disponibles:\n  help - Muestra esta ayuda\n  status - Estado del agente\n  processes - Lista procesos activos\n  network - Conexiones de red\n  systeminfo - Información del sistema\n  clear - Limpia la terminal\n  exit - Cierra la consola';
+        return 'Comandos disponibles:\n  help       - Muestra esta ayuda\n  status     - Estado del agente, versión y firmas\n  processes  - Lista procesos activos\n  network    - Conexiones de red\n  update     - Fuerza actualización del agente\n  sync-rules - Sincroniza firmas YARA en el endpoint\n  isolate    - Aísla el endpoint de la red\n  unisolate  - Quita el aislamiento de red\n  systeminfo - Información del sistema\n  clear      - Limpia la terminal\n  exit       - Cierra la consola';
       case 'status':
-        return `Estado: ${agent.status}\nHostname: ${agent.hostname}\nIP: ${agent.ip}\nOS: ${agent.os} ${agent.arch}\nVersion: ${agent.version}`;
+        return `Estado: ${agent.status} (stream: ${agent.streamConnected ? 'activo' : 'desconectado'})\nHostname: ${agent.hostname}\nIP: ${agent.ip || 'N/A'}\nOS: ${agent.os} ${agent.arch}\nVersión: ${agent.version} (servidor: ${agent.serverVersion || 'N/A'})\nFirmas YARA: ${agent.signaturesCount ?? 0} reglas (${agent.signaturesStatus || 'N/A'})\nAislado: ${agent.isolated ? 'SÍ' : 'No'}\nUptime: ${agent.uptime || 'N/A'}`;
       case 'processes': {
-        setLoading(true);
-        const procOutput = await fetchProcesses();
-        setLoading(false);
-        return procOutput;
+        return await fetchProcesses();
       }
       case 'network': {
-        setLoading(true);
-        const netOutput = await fetchNetwork();
-        setLoading(false);
-        return netOutput;
+        return await fetchNetwork();
       }
+      case 'update':
+        return await postAgentCmd(`/agents/${agent.hostId}/update`);
+      case 'sync-rules':
+        return await postAgentCmd(`/agents/${agent.hostId}/sync-rules`);
+      case 'isolate':
+        return await postAgentCmd(`/agents/${agent.hostId}/isolate`);
+      case 'unisolate':
+        return await postAgentCmd(`/agents/${agent.hostId}/unisolate`);
       case 'systeminfo':
         return `Nombre de host: ${agent.hostname}
 Sistema operativo: ${agent.os}

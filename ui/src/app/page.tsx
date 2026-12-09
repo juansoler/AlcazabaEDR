@@ -1,17 +1,17 @@
 "use client";
 
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, Activity, AlertTriangle, Server, History, Settings,
-  RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket
+  RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX
 } from 'lucide-react';
 import type {
   ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats,
-  Notification, PendingActionRequest, QuarantineRecord, SecurityEvent
+  Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus
 } from '@/lib/types';
 import {
-  apiFetch, normalizeAgent, normalizeAllowlist, normalizeEvent,
-  normalizeQuarantine, normalizeStats
+  apiFetch, getAlertsWebSocketUrl, normalizeAgent, normalizeAllowlist, normalizeEvent,
+  normalizeQuarantine, normalizeStats, normalizeSystemStatus
 } from '@/lib/api';
 import { COLORS, SEVERITY_ORDER, formatActionFeedback } from '@/lib/utils';
 import { ConfirmActionModal } from '@/components/modals/ConfirmActionModal';
@@ -33,11 +33,16 @@ export default function SentinelDashboard() {
 
   // Estado de datos
   const [stats, setStats] = useState<DashboardStats | null>(null);
+  const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [quarantine, setQuarantine] = useState<QuarantineRecord[]>([]);
   const [allowlist, setAllowlist] = useState<AllowlistEntry[]>([]);
+  const [wsConnected, setWsConnected] = useState(false);
+  const [soundEnabled, setSoundEnabled] = useState(true);
+  const soundEnabledRef = useRef(true);
+  soundEnabledRef.current = soundEnabled;
 
   // Estado de selección
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
@@ -80,6 +85,92 @@ export default function SentinelDashboard() {
     setMounted(true);
   }, []);
 
+  const playAlertBeep = () => {
+    if (!soundEnabledRef.current || typeof window === 'undefined') return;
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.value = 0.08;
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start();
+      osc.stop(ctx.currentTime + 0.16);
+    } catch {
+      // ignore audio context restrictions
+    }
+  };
+
+  useEffect(() => {
+    let ws: WebSocket | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let closed = false;
+
+    const connect = () => {
+      try {
+        ws = new WebSocket(getAlertsWebSocketUrl());
+        ws.onopen = () => setWsConnected(true);
+        ws.onclose = () => {
+          setWsConnected(false);
+          if (!closed) {
+            reconnectTimer = setTimeout(connect, 4000);
+          }
+        };
+        ws.onerror = () => {
+          setWsConnected(false);
+        };
+        ws.onmessage = (ev) => {
+          try {
+            const msg = JSON.parse(ev.data);
+            if (msg.type === 'alert' && msg.payload) {
+              const incoming = msg.payload as Alert;
+              setAlerts(prev => {
+                if (prev.some(a => a.id === incoming.id)) return prev;
+                return [incoming, ...prev].slice(0, 250);
+              });
+              if (incoming.severity === 'critical' || incoming.severity === 'high') {
+                addNotification(`Nueva alerta ${incoming.severity.toUpperCase()}: ${incoming.ruleTitle}`, 'error');
+                playAlertBeep();
+              }
+            } else if (msg.type === 'event' && msg.payload) {
+              const kind = msg.payload.kind;
+              if (kind === 'alert_updated') {
+                setAlerts(prev =>
+                  prev.map(a =>
+                    a.id === msg.payload.alert_id
+                      ? { ...a, status: msg.payload.status, resolution: msg.payload.resolution }
+                      : a
+                  )
+                );
+              } else if (kind === 'agent_updated') {
+                fetchAgents();
+              } else if (kind === 'quarantine_updated') {
+                fetchQuarantine();
+              } else if (kind === 'policy_updated') {
+                fetchSystemStatus();
+              }
+            }
+          } catch {
+            // ignore malformed frame
+          }
+        };
+      } catch {
+        setWsConnected(false);
+      }
+    };
+
+    connect();
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      if (ws) ws.close();
+    };
+  }, []);
+
   // ============================================
   // FUNCIONES DE API
   // ============================================
@@ -88,6 +179,7 @@ export default function SentinelDashboard() {
     try {
       await Promise.all([
         fetchStats(),
+        fetchSystemStatus(),
         fetchAgents(),
         fetchAlerts(),
         fetchEvents(),
@@ -97,6 +189,18 @@ export default function SentinelDashboard() {
       setLastUpdate(new Date());
     } catch (error) {
       console.error('Error fetching data:', error);
+    }
+  };
+
+  const fetchSystemStatus = async () => {
+    try {
+      const response = await apiFetch('/system/status');
+      if (response.ok) {
+        const data = await response.json();
+        setSystemStatus(normalizeSystemStatus(data));
+      }
+    } catch (error) {
+      console.error('Error fetching system status:', error);
     }
   };
 
@@ -283,10 +387,110 @@ export default function SentinelDashboard() {
   const isolateHost = async (hostId: string) => {
     setActionInProgress(`isolate-${hostId}`);
     try {
-      const result = await executeResponseAction('test', 'isolate', hostId, 'host', hostId);
-      if (result.status === 'completed') {
-        addNotification(`Host ${hostId} aislado`, 'success');
+      const response = await apiFetch(`/agents/${hostId}/isolate`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.status === 'completed') {
+        addNotification(`Host ${hostId} aislado de la red`, 'success');
+        await fetchAgents();
+      } else {
+        addNotification(data.message || data.error || `Estado aislamiento: ${data.status}`, 'warning');
       }
+    } catch (error) {
+      addNotification(`Error aislando host: ${error}`, 'error');
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const unisolateHost = async (hostId: string) => {
+    setActionInProgress(`unisolate-${hostId}`);
+    try {
+      const response = await apiFetch(`/agents/${hostId}/unisolate`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.status === 'completed') {
+        addNotification(`Aislamiento eliminado en ${hostId}`, 'success');
+        await fetchAgents();
+      } else {
+        addNotification(data.message || data.error || `Estado: ${data.status}`, 'warning');
+      }
+    } catch (error) {
+      addNotification(`Error quitando aislamiento: ${error}`, 'error');
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const forceUpdateAgent = async (hostId: string) => {
+    setActionInProgress(`update-${hostId}`);
+    try {
+      const response = await apiFetch(`/agents/${hostId}/update`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.status === 'completed') {
+        addNotification(`Actualización aplicada en ${hostId}: ${data.message}`, 'success');
+        await fetchAgents();
+      } else {
+        addNotification(data.message || data.error || `No se pudo actualizar (${data.status})`, 'warning');
+      }
+    } catch (error) {
+      addNotification(`Error forzando actualización: ${error}`, 'error');
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const syncAgentRules = async (hostId: string) => {
+    setActionInProgress(`rules-${hostId}`);
+    try {
+      const response = await apiFetch(`/agents/${hostId}/sync-rules`, { method: 'POST' });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok && data.status === 'completed') {
+        addNotification(`Firmas YARA sincronizadas en ${hostId}: ${data.message}`, 'success');
+        await fetchAgents();
+      } else {
+        addNotification(data.message || data.error || `No se pudieron sincronizar firmas (${data.status})`, 'warning');
+      }
+    } catch (error) {
+      addNotification(`Error sincronizando firmas: ${error}`, 'error');
+    } finally {
+      setActionInProgress(null);
+    }
+  };
+
+  const removeFromAllowlist = async (entryId: string) => {
+    try {
+      const response = await apiFetch(`/allowlist/${entryId}`, { method: 'DELETE' });
+      if (response.ok) {
+        addNotification('Elemento eliminado de la lista blanca', 'success');
+        fetchAllowlist();
+      }
+    } catch (error) {
+      addNotification(`Error eliminando de lista blanca: ${error}`, 'error');
+    }
+  };
+
+  const updatePreventionMode = async (mode: PreventionMode) => {
+    setActionInProgress('prevention-policy');
+    try {
+      const response = await apiFetch('/policy/prevention', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ mode }),
+      });
+      const data = await response.json().catch(() => ({}));
+      if (response.ok) {
+        const label =
+          mode === 'smart_quarantine'
+            ? 'Auto-Cuarentena Inteligente'
+            : mode === 'strict_containment'
+            ? 'Contención Estricta'
+            : 'Solo Detectar';
+        addNotification(`Política actualizada: ${label}`, 'success');
+        await fetchSystemStatus();
+      } else {
+        addNotification(data.error || 'No se pudo actualizar la política', 'error');
+      }
+    } catch (error) {
+      addNotification(`Error actualizando política: ${error}`, 'error');
     } finally {
       setActionInProgress(null);
     }
@@ -300,10 +504,12 @@ export default function SentinelDashboard() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ target_path: targetPath })
       });
-
+      const data = await response.json().catch(() => ({}));
       if (response.ok) {
         addNotification(`Archivo restaurado: ${targetPath}`, 'success');
         fetchQuarantine();
+      } else {
+        addNotification(data.error || 'No se pudo restaurar el archivo', 'error');
       }
     } finally {
       setActionInProgress(null);
@@ -318,10 +524,12 @@ export default function SentinelDashboard() {
       const response = await apiFetch(`/quarantine/${quarantineId}`, {
         method: 'DELETE'
       });
-
+      const data = await response.json().catch(() => ({}));
       if (response.ok) {
         addNotification('Archivo eliminado permanentemente', 'success');
         fetchQuarantine();
+      } else {
+        addNotification(data.error || 'No se pudo eliminar el archivo', 'error');
       }
     } finally {
       setActionInProgress(null);
@@ -419,7 +627,14 @@ export default function SentinelDashboard() {
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Sentinel EDR</h1>
               <span className="px-2 py-0.5 text-xs font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded">
-                {process.env.NEXT_PUBLIC_UI_VERSION || 'v1.1.1'}
+                {systemStatus?.serverVersion || stats?.serverVersion || process.env.NEXT_PUBLIC_UI_VERSION || 'dev'}
+              </span>
+              <span className={`px-2 py-0.5 text-[11px] rounded-full border ${
+                wsConnected
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+              }`}>
+                {wsConnected ? '● En vivo' : '○ Polling'}
               </span>
             </div>
             <p className="text-xs text-slate-400">Endpoint Detection & Response</p>
@@ -440,6 +655,14 @@ export default function SentinelDashboard() {
               {stats?.alertsGenerated || 0} alertas
             </span>
           </div>
+
+          <button
+            onClick={() => setSoundEnabled(!soundEnabled)}
+            className={`p-2 rounded-lg transition-colors ${soundEnabled ? 'bg-slate-800 text-emerald-400' : 'bg-slate-800 text-slate-500'}`}
+            title={soundEnabled ? 'Sonido de alertas activado' : 'Sonido silenciado'}
+          >
+            {soundEnabled ? <Volume2 className="w-5 h-5" /> : <VolumeX className="w-5 h-5" />}
+          </button>
 
           <button
             onClick={() => setIsAutoRefreshing(!isAutoRefreshing)}
@@ -542,12 +765,14 @@ export default function SentinelDashboard() {
           {activeTab === 'dashboard' && (
             <DashboardView
               stats={stats}
+              systemStatus={systemStatus}
               agents={agents}
               alerts={alerts}
               pieData={pieData}
               onAlertClick={setSelectedAlert}
               onQuickAction={setPendingAction}
               onViewAll={() => setActiveTab('alerts')}
+              onGoToAgents={() => setActiveTab('agents')}
             />
           )}
 
@@ -573,8 +798,16 @@ export default function SentinelDashboard() {
           {activeTab === 'agents' && (
             <AgentsView
               agents={agents}
+              serverVersion={systemStatus?.serverVersion || stats?.serverVersion}
               onAgentClick={setConsoleAgent}
               onIsolate={isolateHost}
+              onUnisolate={unisolateHost}
+              onForceUpdate={forceUpdateAgent}
+              onSyncRules={syncAgentRules}
+              onViewAlerts={(hostId) => {
+                setHostFilter(hostId);
+                setActiveTab('alerts');
+              }}
               actionInProgress={actionInProgress}
             />
           )}
@@ -595,6 +828,7 @@ export default function SentinelDashboard() {
               onRestore={restoreFromQuarantine}
               onDelete={deleteFromQuarantine}
               onAddToAllowlist={addToAllowlist}
+              onRemoveFromAllowlist={removeFromAllowlist}
               actionInProgress={actionInProgress}
             />
           )}
@@ -608,7 +842,11 @@ export default function SentinelDashboard() {
           {activeTab === 'settings' && (
             <SettingsView
               stats={stats}
+              systemStatus={systemStatus}
+              alerts={alerts}
               onRefresh={fetchAllData}
+              onUpdatePreventionMode={updatePreventionMode}
+              actionInProgress={actionInProgress}
             />
           )}
         </main>

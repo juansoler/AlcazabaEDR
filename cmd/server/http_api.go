@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -159,6 +160,8 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			}
 			c.Data(http.StatusOK, "application/gzip", data)
 		})
+		api.GET("/system/status", server.handleSystemStatus)
+
 		api.GET("/stats", func(c *gin.Context) {
 			ctx := c.Request.Context()
 
@@ -217,6 +220,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 
 			c.JSON(http.StatusOK, gin.H{
 				"agents_connected":  agentCount,
+				"server_version":    version,
 				"events_processed":  eventCount,
 				"alerts_generated":  criticalAlerts + highAlerts + mediumAlerts + lowAlerts,
 				"critical_alerts":   criticalAlerts,
@@ -332,22 +336,62 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		api.GET("/agents", func(c *gin.Context) {
+			now := time.Now().Unix()
+			checksums := deployServer.computeChecksums()
 			server.agentsMu.RLock()
 			agents := make([]gin.H, 0, len(server.agents))
 			for _, agent := range server.agents {
 				_, streamConnected := streamManager.GetStream(agent.HostID)
+				effStatus := effectiveAgentStatus(agent, streamConnected, now)
+				meta := agent.Metadata
+				if meta == nil {
+					meta = map[string]string{}
+				}
+				latestSHA := ""
+				switch strings.ToLower(agent.OS) {
+				case "windows":
+					latestSHA = checksums.Binaries.Windows.SHA256
+				case "linux":
+					latestSHA = checksums.Binaries.Linux.SHA256
+				}
+				if strings.Trim(latestSHA, "0") == "" {
+					latestSHA = ""
+				}
+				binSHA := meta["binary_sha256"]
+				updateAvailable := (version != "" && version != "dev" && agent.Version != "" && agent.Version != version) ||
+					(latestSHA != "" && binSHA != "" && !strings.EqualFold(latestSHA, binSHA))
+
+				sigCount, _ := strconv.Atoi(meta["signatures_count"])
+				quarCount, _ := strconv.Atoi(meta["quarantine_count"])
+				detCount, _ := strconv.Atoi(meta["detections_count"])
+
 				agents = append(agents, gin.H{
-					"host_id":          agent.HostID,
-					"hostname":         agent.Hostname,
-					"os":               agent.OS,
-					"arch":             agent.Arch,
-					"version":          agent.Version,
-					"ip":               agent.IP,
-					"status":           agent.Status,
-					"last_heartbeat":   agent.LastHeartbeat,
-					"registered_at":    agent.RegisteredAt,
-					"metadata":         agent.Metadata,
-					"stream_connected": streamConnected,
+					"host_id":               agent.HostID,
+					"hostname":              agent.Hostname,
+					"os":                    agent.OS,
+					"arch":                  agent.Arch,
+					"version":               agent.Version,
+					"server_version":        version,
+					"latest_sha256":         latestSHA,
+					"binary_sha256":         binSHA,
+					"update_available":      updateAvailable,
+					"ip":                    agent.IP,
+					"status":                effStatus,
+					"last_heartbeat":        agent.LastHeartbeat,
+					"registered_at":         agent.RegisteredAt,
+					"metadata":              meta,
+					"stream_connected":      streamConnected,
+					"isolated":              meta["isolated"] == "true",
+					"signatures_count":      sigCount,
+					"signatures_sha256":     meta["signatures_sha256"],
+					"signatures_updated_at": meta["signatures_updated_at"],
+					"signatures_status":     meta["signatures_status"],
+					"update_status":         meta["update_status"],
+					"update_error":          meta["update_error"],
+					"uptime":                meta["uptime"],
+					"events_sent":           meta["events_sent"],
+					"quarantine_count":      quarCount,
+					"detections_count":      detCount,
 				})
 			}
 			server.agentsMu.RUnlock()
@@ -601,6 +645,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 
 		// Agent deployment endpoints (install scripts, binaries, certs)
 		deployServer.SetupRoutes(api)
+
+		// External NIDS/NDR/Cloud sensor ingestion (Suricata, Zeek, Falco, Tetragon)
+		registerExternalIngestRoutes(api, server)
 	}
 
 	// WebSocket alerts stream. Browsers cannot set headers on WebSocket
