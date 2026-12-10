@@ -64,6 +64,9 @@ func (s *SequenceCorrelator) Evaluate(ev *NormalizedEvent) []SequenceMatch {
 	if m, ok := s.checkDiscoveryExfil(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
 		matches = append(matches, m)
 	}
+	if m, ok := s.checkRansomwarePrecursor(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
+		matches = append(matches, m)
+	}
 
 	return matches
 }
@@ -231,4 +234,77 @@ func isDiscoveryOrCredTool(name string) bool {
 		return true
 	}
 	return false
+}
+
+func (s *SequenceCorrelator) checkRansomwarePrecursor(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {
+	isBehaviorRansom := func(e *NormalizedEvent) bool {
+		return e != nil && e.Type == EventTypeHash && e.Hash != nil && strings.HasPrefix(e.Hash.ProcessName, "beh:")
+	}
+	isPrecursorProc := func(e *NormalizedEvent) bool {
+		if e == nil || e.Type != EventTypeProcess || e.Process == nil {
+			return false
+		}
+		cmd := strings.ToLower(e.Process.Name + " " + e.Process.CommandLine)
+		for _, marker := range []string{
+			"vssadmin", "shadowcopy", "wbadmin", "bcdedit",
+			"net stop", "sc stop", "systemctl stop",
+		} {
+			if strings.Contains(cmd, marker) {
+				if marker == "net stop" || marker == "sc stop" || marker == "systemctl stop" {
+					for _, svc := range []string{"sql", "veeam", "backup", "vss", "exchange", "postgres", "mysql", "mongo"} {
+						if strings.Contains(cmd, svc) {
+							return true
+						}
+					}
+					return false
+				}
+				return true
+			}
+		}
+		return false
+	}
+
+	var precursorEv, behEv *NormalizedEvent
+	windowStart := ev.Timestamp.Add(-5 * time.Minute)
+	if isBehaviorRansom(ev) {
+		behEv = ev
+		for i := len(hist) - 1; i >= 0; i-- {
+			if hist[i].Timestamp.Before(windowStart) {
+				break
+			}
+			if isPrecursorProc(hist[i]) {
+				precursorEv = hist[i]
+				break
+			}
+		}
+	} else if isPrecursorProc(ev) {
+		precursorEv = ev
+		for i := len(hist) - 1; i >= 0; i-- {
+			if hist[i].Timestamp.Before(windowStart) {
+				break
+			}
+			if isBehaviorRansom(hist[i]) {
+				behEv = hist[i]
+				break
+			}
+		}
+	}
+	if precursorEv == nil || behEv == nil {
+		return SequenceMatch{}, false
+	}
+
+	return SequenceMatch{
+		RuleID:      "seq-ransomware-precursor",
+		Title:       "Sequence: Ransomware Precursor (Shadow Copy / Backup Tampering) + File/Resource Burst",
+		Severity:    "critical",
+		Score:       95,
+		Description: fmt.Sprintf("Host %s ran precursor command %q (%s) and exhibited ransomware behavior within 5 minutes.", ev.HostID, precursorEv.Process.Name, precursorEv.Process.CommandLine),
+		MitreTags:   []string{"attack.impact", "attack.t1490", "attack.t1486"},
+		EventData: map[string]interface{}{
+			"pid":          precursorEv.Process.PID,
+			"process_name": precursorEv.Process.Name,
+			"command_line": precursorEv.Process.CommandLine,
+			"file_path":    behEv.Hash.FilePath,
+		},
+	}, true
 }

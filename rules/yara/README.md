@@ -1,16 +1,20 @@
-# YARA rules (not evaluated yet)
+# YARA rules
 
-The `.yar` files in `windows/`, `linux/` and `yara/` are file-content rules:
-their conditions inspect bytes of a file (`int16(uint32(0x3C) + 0x5c)`, string
-offsets, `all of them`, ...).
+The `.yar` files in `windows/`, `linux/`, and `yara/` are file-content rules
+synced from the server to agents via `GET /api/v1/rules/yara/bundle`.
 
-The agent does not collect file contents, and the server has no YARA scanner,
-so these rules are **not evaluated**. An earlier version of the server matched
-the literal strings of these files against process command lines and called
-the result "YARA"; that is not what these rules mean and it produced both
-false positives and false negatives. That engine was removed.
+## Scanner Backends
 
-To use this corpus, the next step is to add a real scanner (for example
-`github.com/VirusTotal/yara-x/go`, which is CGO-free) plus file collection in
-the agent. Until then, the detection surface is the Sigma corpus in
-`../sigma`, which is evaluated on process and network events.
+Sentinel agents evaluate these rules locally on dropped files, modified FIM
+files, ZIP/nested-ZIP archives, and newly launched process binaries:
+
+1. **YARA-X (`v1.25.0` C API)** — Primary engine on Windows (`yara_x_capi.dll`
+   loaded dynamically with zero CGo via `pkg/agent/scanner/yarax_windows.go`)
+   and optionally on Linux/Unix when built with `-tags yarax` (`yarax_cgo.go`).
+   Supports full YARA-X syntax, regex, `xor`/`base64`, and modules (`pe`, `elf`,
+   `math`, `hash`, `dotnet`).
+2. **Pure-Go fallback (`RuleScanner`)** — Built-in zero-dependency evaluator
+   used automatically when `yara_x_capi.dll` is not present or when
+   `SENTINEL_YARA_ENGINE=purego` is set. Unsupported rules (e.g., module
+   imports or regex strings) are skipped gracefully while keeping compatible
+   rules active.

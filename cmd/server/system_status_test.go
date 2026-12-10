@@ -34,7 +34,7 @@ func TestSystemStatusRouteRegisteredAtTopLevel(t *testing.T) {
 	router := gin.New()
 	deploySrv := NewDeployServer(t.TempDir(), t.TempDir(), "50051", true)
 	respSrv := NewResponseServer(nil, t.TempDir(), NewAgentStreamManager(), actions.NewActionManager())
-	registerRoutes(router, srv, nil, NewAgentStreamManager(), NewWebSocketHub(), respSrv, deploySrv, "secret-key", []string{"http://localhost:3002"}, true)
+	registerRoutes(router, srv, nil, NewAgentStreamManager(), NewWebSocketHub(), respSrv, deploySrv, nil, "secret-key", []string{"http://localhost:3002"}, true)
 
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/system/status", nil)
 	req.Header.Set("X-API-Key", "secret-key")

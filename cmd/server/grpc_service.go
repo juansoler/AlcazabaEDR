@@ -125,12 +125,16 @@ type Server struct {
 	// carried it. alertService is the single path from a detection to the
 	// operator. pg is the metadata store; nil in the development mode
 	// without PostgreSQL.
-	ingest       *ingest.Service
-	alertService *detection.AlertService
-	pg           *postgres.Client
-	onActionRes  func(*pb.ActionResult)
-	onAlert      func(detection.Alert)
-	sysStatus    *SystemStatusProvider
+	ingest            *ingest.Service
+	alertService      *detection.AlertService
+	pg                *postgres.Client
+	onActionRes       func(*pb.ActionResult)
+	onAlert           func(detection.Alert)
+	onHeartbeat       func(hostID string, status map[string]string)
+	onStreamConnected func(hostID string)
+	sysStatus         *SystemStatusProvider
+	maintenanceServer *MaintenanceServer
+	uebaServer        *UEBAServer
 }
 
 const agentOfflineTimeoutSeconds = 90
@@ -241,6 +245,9 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 
 	// Register stream
 	s.streamManager.RegisterStream(hostID, stream)
+	if s.onStreamConnected != nil {
+		go s.onStreamConnected(hostID)
+	}
 
 	s.agentsMu.Lock()
 	if agent, ok := s.agents[hostID]; ok {
@@ -414,6 +421,10 @@ func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.Hear
 		}
 	}
 	s.agentsMu.Unlock()
+
+	if s.onHeartbeat != nil && req != nil && req.Status != nil {
+		s.onHeartbeat(req.HostId, req.Status)
+	}
 
 	if s.pg != nil {
 		persistCtx, cancel := context.WithTimeout(ctx, registryTimeout)

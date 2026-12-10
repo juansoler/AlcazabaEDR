@@ -39,6 +39,7 @@ export interface SystemStatus {
   preventionStats?: {
     autoQuarantined: number;
     autoTerminated: number;
+    autoSuspended?: number;
   };
   databases: {
     clickhouse: string;
@@ -85,7 +86,262 @@ export interface Agent {
   eventsSent?: string;
   quarantineCount?: number;
   detectionsCount?: number;
+  cpuPercent?: number;
+  memPercent?: number;
+  memUsedMb?: number;
+  memTotalMb?: number;
+  diskPercent?: number;
+  diskUsedGb?: number;
+  diskTotalGb?: number;
+  osUptimeSec?: number;
+  procCount?: number;
+  osVersion?: string;
+  cpuCores?: number;
+  groups?: HostGroup[];
   metadata?: Record<string, string>;
+}
+
+export interface HostGroup {
+  id: string;
+  name: string;
+  description?: string;
+  color?: string;
+  host_ids: string[];
+  tags?: string[];
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface SoftwarePackage {
+  id: string;
+  name: string;
+  version?: string;
+  os: string;
+  provider: string;
+  package_id?: string;
+  file_name?: string;
+  download_path?: string;
+  sha256?: string;
+  size_bytes?: number;
+  silent_args?: string;
+  description?: string;
+  created_at: number;
+}
+
+export interface InstalledApp {
+  name: string;
+  version: string;
+  ecosystem: string;
+  source?: string;
+  publisher?: string;
+  install_date?: string;
+  install_location?: string;
+  uninstall_string?: string;
+  quiet_uninstall_string?: string;
+  product_code?: string;
+  size_kb?: number;
+  scope?: string;
+  package_id?: string;
+}
+
+export interface FleetAppHostEntry {
+  host_id: string;
+  hostname: string;
+  os: string;
+  version: string;
+  source?: string;
+  publisher?: string;
+  package_id?: string;
+  product_code?: string;
+  uninstall_string?: string;
+  quiet_uninstall_string?: string;
+}
+
+export interface AggregatedApp {
+  name: string;
+  ecosystem: string;
+  publisher?: string;
+  host_count: number;
+  versions: string[];
+  hosts: FleetAppHostEntry[];
+}
+
+export interface SoftwarePolicy {
+  id: string;
+  name: string;
+  description?: string;
+  enabled: boolean;
+  type: 'prohibited' | 'min_version';
+  match_pattern: string;
+  min_version?: string;
+  severity: 'low' | 'medium' | 'high' | 'critical' | string;
+  group_ids?: string[];
+  preferred_package_id?: string;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface PolicyViolation {
+  policy_id: string;
+  policy_name: string;
+  policy_type: 'prohibited' | 'min_version' | string;
+  severity: string;
+  min_version?: string;
+  preferred_package_id?: string;
+  host_id: string;
+  hostname: string;
+  os: string;
+  package: InstalledApp;
+  detected_at: number;
+}
+
+export interface JobTarget {
+  host_id: string;
+  action_id?: string;
+  status: 'queued' | 'dispatched' | 'completed' | 'failed';
+  message?: string;
+  output?: string;
+  updated_at: number;
+  finished_at?: number;
+}
+
+export interface DeploymentJob {
+  id: string;
+  operation: 'install' | 'update' | 'uninstall' | string;
+  package_id?: string;
+  package_name: string;
+  provider: string;
+  version?: string;
+  download_url?: string;
+  sha256?: string;
+  file_name?: string;
+  silent_args?: string;
+  group_ids?: string[];
+  host_ids: string[];
+  status: 'pending' | 'running' | 'completed' | 'partial' | 'failed' | string;
+  targets: Record<string, JobTarget>;
+  created_at: number;
+  updated_at: number;
+  created_by?: string;
+}
+
+export interface DiskUsage {
+  mount: string;
+  fs_type?: string;
+  total_gb: number;
+  used_gb: number;
+  free_gb: number;
+  used_percent: number;
+}
+
+export interface NetIOStat {
+  interface: string;
+  bytes_sent: number;
+  bytes_recv: number;
+}
+
+export interface ProcessResource {
+  pid: number;
+  name: string;
+  user?: string;
+  cpu_percent: number;
+  memory_mb: number;
+  mem_percent: number;
+  threads?: number;
+}
+
+export interface SystemResources {
+  host_id: string;
+  os: string;
+  arch: string;
+  os_version: string;
+  cpu_model: string;
+  cpu_cores: number;
+  cpu_percent: number;
+  load_avg?: number[];
+  mem_total_mb: number;
+  mem_used_mb: number;
+  mem_percent: number;
+  swap_total_mb: number;
+  swap_used_mb: number;
+  disks: DiskUsage[];
+  net_io?: NetIOStat[];
+  top_processes: ProcessResource[];
+  process_count: number;
+  os_uptime_sec: number;
+  collected_at: number;
+}
+
+export interface ResourceSample {
+  timestamp: number;
+  cpu_percent: number;
+  mem_percent: number;
+  mem_used_mb: number;
+  mem_total_mb: number;
+  disk_percent: number;
+  disk_used_gb: number;
+  disk_total_gb: number;
+  os_uptime_sec: number;
+  proc_count: number;
+}
+
+export interface ServiceInfo {
+  name: string;
+  display_name: string;
+  status: 'running' | 'stopped' | 'paused' | 'pending' | string;
+  start_type: string;
+  description?: string;
+  pid?: number;
+}
+
+export interface OSUpdateInfo {
+  id: string;
+  title: string;
+  current_version?: string;
+  available_version?: string;
+  category?: string;
+  severity?: string;
+  reboot_required?: boolean;
+}
+
+export interface OSUpdatesReport {
+  host_id: string;
+  os: string;
+  manager: string;
+  updates: OSUpdateInfo[];
+  count: number;
+  reboot_required: boolean;
+  checked_at: number;
+  error?: string;
+}
+
+export interface PostureCheck {
+  id: string;
+  title: string;
+  category: string;
+  status: 'pass' | 'fail' | 'warn' | string;
+  current: string;
+  expected: string;
+  remediation?: string;
+}
+
+export interface PostureReport {
+  host_id: string;
+  os: string;
+  score: number;
+  passed: number;
+  failed: number;
+  warned: number;
+  checks: PostureCheck[];
+  scanned_at: number;
+}
+
+export interface LiveQueryResult {
+  engine: string;
+  columns: string[];
+  rows: Record<string, unknown>[];
+  row_count: number;
+  duration_ms: number;
 }
 
 export interface Alert {
@@ -278,7 +534,7 @@ export interface ActionResult {
 
 export interface PendingActionRequest {
   alertId: string;
-  actionType: 'terminate' | 'quarantine' | 'block' | 'allow' | 'isolate' | 'unisolate';
+  actionType: 'terminate' | 'suspend' | 'resume' | 'quarantine' | 'block' | 'allow' | 'isolate' | 'unisolate';
   targetId: string;
   targetType: 'process' | 'file' | 'network' | 'host';
   hostId?: string;
@@ -287,6 +543,58 @@ export interface PendingActionRequest {
   allowQuarantineImage?: boolean;
   /** Unix seconds. When the target was observed, for a request that is not about an alert. */
   notAfter?: number;
+}
+
+export interface MaintenanceWindow {
+  id: string;
+  host_id: string;
+  name: string;
+  process_path: string;
+  expected_sha256?: string;
+  expected_signer?: string;
+  user_account?: string;
+  allowed_paths?: string[];
+  max_cpu_percent?: number;
+  max_disk_mbps?: number;
+  starts_at: number;
+  ends_at: number;
+  cron_expr?: string;
+  duration_minutes?: number;
+  created_by: string;
+  enabled: boolean;
+  created_at: number;
+  revoked_at?: number;
+}
+
+export interface HourlyBaselineBucket {
+  host_id: string;
+  is_weekend: boolean;
+  hour_of_day: number;
+  metric_name: string;
+  sample_count: number;
+  ewma_mean: number;
+  ewma_variance: number;
+  p95_estimate: number;
+  updated_at: number;
+}
+
+export interface LineageEntry {
+  parent_image: string;
+  child_image: string;
+  seen_count: number;
+  first_seen: number;
+  last_seen: number;
+}
+
+export interface HostUEBAProfile {
+  host_id: string;
+  learning: boolean;
+  total_buckets: number;
+  ready_buckets: number;
+  buckets: HourlyBaselineBucket[];
+  top_lineages: LineageEntry[];
+  known_binaries: number;
+  process_samples: number;
 }
 
 export interface Notification {

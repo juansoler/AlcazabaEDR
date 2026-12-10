@@ -72,6 +72,7 @@ build/
 
 # Agent binaries served by the deploy API (built locally or by CI)
 deploy/
+third_party/yarax/
 
 # Node.js
 node_modules/

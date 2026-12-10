@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -12,6 +13,9 @@ import (
 
 	"sentinel/pkg/agent/collectors"
 	"sentinel/pkg/agent/scanner"
+	"sentinel/pkg/agent/sysmgmt"
+	"sentinel/pkg/agent/trust"
+	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 )
 
@@ -132,6 +136,14 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 		if len(oldShort) > 12 {
 			oldShort = oldShort[:12]
 		}
+		procField := fmt.Sprintf("fim:%s|%s|%s", d.Operation, d.Severity, oldShort)
+		if d.Operation != "deleted" {
+			if trustCtx := trust.EvaluateFIMContext(d.FilePath); trustCtx != nil {
+				if raw, err := json.Marshal(trustCtx); err == nil {
+					procField += "|" + string(raw)
+				}
+			}
+		}
 		return &pb.Event{
 			EventId:   eventID("fim"),
 			HostId:    hostID,
@@ -141,13 +153,140 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 				FilePath:    d.FilePath,
 				Sha256:      d.NewSHA256,
 				FileSize:    d.FileSize,
-				ProcessName: fmt.Sprintf("fim:%s|%s|%s", d.Operation, d.Severity, oldShort),
+				ProcessName: procField,
+				Timestamp:   d.Timestamp,
+			}},
+		}, true
+
+	case *collectors.CanaryHitData:
+		meta := lookupExeMeta(d.ProcessPath)
+		score, sev, reasons := common.ComputeCompositeRiskScore(common.BehaviorSignals{
+			CanaryHit:         true,
+			FirstSeenUnsigned: d.ProcessPath != "" && !meta.signedValid,
+			UserOrTempPath:    isUserOrTempExecPath(d.ProcessPath),
+		})
+		payload := common.BehaviorPayload{
+			Kind:          common.BehaviorCanaryHit,
+			PID:           d.PID,
+			ProcessName:   d.ProcessName,
+			ProcessPath:   d.ProcessPath,
+			SHA256:        meta.sha256,
+			SignedValid:   meta.signedValid,
+			Signer:        meta.signer,
+			RiskScore:     score,
+			Severity:      sev,
+			FilesAffected: 1,
+			DirsAffected:  1,
+			SamplePaths:   []string{d.FilePath},
+			Reasons:       reasons,
+			Timestamp:     d.Timestamp,
+		}
+		if d.PID > 0 {
+			payload.AutoSuspended = maybeLocalSuspend(payload, collectors.ProcessEntry{ProcessID: d.PID, Name: d.ProcessName, ExePath: d.ProcessPath})
+		}
+		globalState.AddDetection(LocalDetection{
+			Severity:    sev,
+			Source:      "behavior",
+			RuleID:      "behavior/canary_hit",
+			Title:       "Archivo canario alterado (posible ransomware)",
+			Description: fmt.Sprintf("Canario %s (%s) alterado por %s (PID %d)", d.FilePath, d.Operation, d.ProcessName, d.PID),
+			FilePath:    d.FilePath,
+			SHA256:      meta.sha256,
+			ProcessName: d.ProcessName,
+			PID:         fmt.Sprintf("%d", d.PID),
+		})
+		encoded, err := common.EncodeBehaviorPayload(payload)
+		if err != nil {
+			return nil, false
+		}
+		return &pb.Event{
+			EventId:   eventID("beh"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    d.FilePath,
+				Sha256:      meta.sha256,
+				ProcessName: encoded,
+				Pid:         int32(d.PID),
+				Timestamp:   d.Timestamp,
+			}},
+		}, true
+
+	case *collectors.RansomwareBurstData:
+		meta := lookupExeMeta(d.ProcessPath)
+		kind := common.BehaviorKind(d.Kind)
+		if kind == "" {
+			kind = common.BehaviorEntropyBurst
+		}
+		score, sev, reasons := common.ComputeCompositeRiskScore(common.BehaviorSignals{
+			EntropyBurst:       kind == common.BehaviorEntropyBurst,
+			DirsAffected:       d.DirsAffected,
+			MassRename:         kind == common.BehaviorMassRename,
+			RansomNoteMultiDir: kind == common.BehaviorRansomNote,
+			FirstSeenUnsigned:  d.ProcessPath != "" && !meta.signedValid,
+			UserOrTempPath:     isUserOrTempExecPath(d.ProcessPath),
+		})
+		payload := common.BehaviorPayload{
+			Kind:            kind,
+			PID:             d.PID,
+			ProcessName:     d.ProcessName,
+			ProcessPath:     d.ProcessPath,
+			SHA256:          meta.sha256,
+			SignedValid:     meta.signedValid,
+			Signer:          meta.signer,
+			RiskScore:       score,
+			Severity:        sev,
+			FilesAffected:   d.FilesAffected,
+			DirsAffected:    d.DirsAffected,
+			AvgEntropyDelta: d.AvgEntropyDelta,
+			SamplePaths:     d.SamplePaths,
+			Reasons:         reasons,
+			Timestamp:       d.Timestamp,
+		}
+		if d.PID > 0 {
+			payload.AutoSuspended = maybeLocalSuspend(payload, collectors.ProcessEntry{ProcessID: d.PID, Name: d.ProcessName, ExePath: d.ProcessPath})
+		}
+		globalState.AddDetection(LocalDetection{
+			Severity:    sev,
+			Source:      "behavior",
+			RuleID:      "behavior/" + string(kind),
+			Title:       "Ráfaga de cifrado/renombrado masivo detectada",
+			Description: fmt.Sprintf("%s: %d archivos en %d carpetas (ΔH=%.2f)", d.Kind, d.FilesAffected, d.DirsAffected, d.AvgEntropyDelta),
+			FilePath:    d.ProcessPath,
+			SHA256:      meta.sha256,
+			ProcessName: d.ProcessName,
+			PID:         fmt.Sprintf("%d", d.PID),
+		})
+		encoded, err := common.EncodeBehaviorPayload(payload)
+		if err != nil {
+			return nil, false
+		}
+		return &pb.Event{
+			EventId:   eventID("beh"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    d.ProcessPath,
+				Sha256:      meta.sha256,
+				ProcessName: encoded,
+				Pid:         int32(d.PID),
 				Timestamp:   d.Timestamp,
 			}},
 		}, true
 	}
 
 	return nil, false
+}
+
+// isControlledAgentChild reports whether a process creation event is a
+// legitimate administrative command currently or recently launched by this agent.
+func isControlledAgentChild(d *collectors.ProcessData) bool {
+	if d == nil || d.ParentID != os.Getpid() {
+		return false
+	}
+	return sysmgmt.IsControlledProcess(d.Path, d.Name, d.CommandLine)
 }
 
 // runCollectors feeds the event buffer for the whole life of the agent.
@@ -163,12 +302,17 @@ func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
 	files := collectors.NewFileWatcher()
 	winlog := collectors.NewWinlogCollector(stateDirectory())
 	fim := collectors.NewFIMCollector(nil)
+	behMon := getBehaviorMonitor()
+	canaries := collectors.NewCanaryCollector(hostID, nil, behMon.RecentHighWritePIDs)
+	entropyMon := collectors.NewRansomwareEntropyMonitor(nil, behMon.RecentHighWritePIDs)
 
 	go processes.Start(ctx, items)
 	go connections.Start(ctx, items)
 	go files.Start(ctx, items)
 	go winlog.Start(ctx, items)
 	go fim.Start(ctx, items)
+	go canaries.Start(ctx, items)
+	go entropyMon.Start(ctx, items)
 
 	pumpEvents(ctx, items, hostID, buffer)
 }
@@ -284,6 +428,9 @@ func pumpEvents(ctx context.Context, items <-chan interface{}, hostID string, bu
 		case item, ok := <-items:
 			if !ok {
 				return
+			}
+			if proc, ok := item.(*collectors.ProcessData); ok && isControlledAgentChild(proc) {
+				continue
 			}
 			event, ok := buildEvent(hostID, item)
 			if !ok {

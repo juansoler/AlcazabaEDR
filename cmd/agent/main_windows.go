@@ -224,7 +224,10 @@ var protectedProcessNames = map[string]bool{
 	"lsaiso.exe": true, "memcompression": true, "secure system": true,
 }
 
-var procNtSuspendProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSuspendProcess")
+var (
+	procNtSuspendProcess = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtSuspendProcess")
+	procNtResumeProcess  = windows.NewLazySystemDLL("ntdll.dll").NewProc("NtResumeProcess")
+)
 
 // platformSuspendPID freezes every thread of a process so it cannot act
 // (or respawn children) while its tree is being terminated.
@@ -236,6 +239,19 @@ func platformSuspendPID(pid uint32) error {
 	defer windows.CloseHandle(handle)
 	if status, _, _ := procNtSuspendProcess.Call(uintptr(handle)); status != 0 {
 		return fmt.Errorf("NtSuspendProcess: NTSTATUS 0x%x", status)
+	}
+	return nil
+}
+
+// platformResumePID resumes every thread of a previously suspended process.
+func platformResumePID(pid uint32) error {
+	handle, err := windows.OpenProcess(windows.PROCESS_SUSPEND_RESUME, false, pid)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	if status, _, _ := procNtResumeProcess.Call(uintptr(handle)); status != 0 {
+		return fmt.Errorf("NtResumeProcess: NTSTATUS 0x%x", status)
 	}
 	return nil
 }

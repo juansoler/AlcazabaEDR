@@ -18,6 +18,7 @@ var snapshotProcesses = collectors.SnapshotProcesses
 // replace them.
 var (
 	suspendPID = platformSuspendPID
+	resumePID  = platformResumePID
 	killPID    = platformKillPID
 )
 
@@ -124,6 +125,84 @@ func terminateTree(params ActionParameters) actionResult {
 		}
 	}
 	return actionOK("%s", message)
+}
+
+// suspendTree freezes a process and all its non-protected descendants.
+func suspendTree(params ActionParameters) actionResult {
+	return freezeOrResumeTree(params, true)
+}
+
+// resumeTree resumes a previously suspended process and its descendants.
+func resumeTree(params ActionParameters) actionResult {
+	return freezeOrResumeTree(params, false)
+}
+
+func freezeOrResumeTree(params ActionParameters, suspend bool) actionResult {
+	verb := "suspend"
+	if !suspend {
+		verb = "resume"
+	}
+	pid64, err := strconv.ParseInt(params.TargetID, 10, 32)
+	if err != nil || pid64 < minUserPID {
+		return actionFail("%q is not a valid PID of a user process", params.TargetID)
+	}
+	pid := uint32(pid64)
+	if pid == uint32(os.Getpid()) {
+		return actionFail("refusing to %s the Sentinel agent itself (PID %d)", verb, pid)
+	}
+
+	procs, err := snapshotProcesses()
+	if err != nil {
+		return actionFail("cannot list processes: %v", err)
+	}
+	byPID := make(map[uint32]collectors.ProcessEntry, len(procs))
+	for _, p := range procs {
+		byPID[p.ProcessID] = p
+	}
+	root, ok := byPID[pid]
+	if !ok {
+		return actionFail("process %d is not running", pid)
+	}
+	if reason := identityMismatch(root, params); reason != "" {
+		return actionFail("refusing to %s PID %d: %s", verb, pid, reason)
+	}
+	if isProtectedProcess(root) {
+		return actionFail("refusing to %s the protected system process %s (PID %d)", verb, processLabel(root), pid)
+	}
+
+	tree := processTree(root, procs)
+	var acted, failed []string
+	for _, p := range tree {
+		if p.ProcessID == uint32(os.Getpid()) || isProtectedProcess(p) {
+			continue
+		}
+		label := fmt.Sprintf("%s(%d)", processLabel(p), p.ProcessID)
+		var opErr error
+		if suspend {
+			opErr = suspendPID(p.ProcessID)
+		} else {
+			opErr = resumePID(p.ProcessID)
+		}
+		if opErr != nil {
+			failed = append(failed, fmt.Sprintf("%s: %v", label, opErr))
+			continue
+		}
+		globalState.MarkPIDSuspended(p.ProcessID, suspend)
+		acted = append(acted, label)
+	}
+
+	if len(acted) == 0 && len(failed) > 0 {
+		return actionFail("cannot %s process %d: %s", verb, pid, strings.Join(failed, "; "))
+	}
+	past := "suspended"
+	if !suspend {
+		past = "resumed"
+	}
+	msg := fmt.Sprintf("%s %d process(es): %s", past, len(acted), strings.Join(acted, ", "))
+	if len(failed) > 0 {
+		msg += "; failed: " + strings.Join(failed, "; ")
+	}
+	return actionOK("%s", msg)
 }
 
 // identityMismatch reports why the running process is not the one the action

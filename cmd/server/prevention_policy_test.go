@@ -114,3 +114,61 @@ func TestAutoPrevention_SmartQuarantineQuarantinesYARAAndSkipsSystemBinaries(t *
 		t.Fatalf("mode = %v, want detect_only", resp["mode"])
 	}
 }
+
+func TestEvaluateAutoPrevention_TieredBehaviorContainment(t *testing.T) {
+	sm := NewAgentStreamManager()
+	stream := &fakeAgentStream{}
+	sm.RegisterStream("host-1", stream)
+	rs := NewResponseServer(nil, t.TempDir(), sm, actions.NewActionManager())
+	if err := rs.prevention.SetMode(PreventionSmartQuarantine); err != nil {
+		t.Fatal(err)
+	}
+
+	// Score 70 -> suspend
+	suspAlert := detection.Alert{
+		ID:       "al-beh-susp",
+		HostID:   "host-1",
+		RuleID:   "behavior/cpu_anomaly",
+		Severity: "high",
+		Score:    70,
+		EventData: map[string]interface{}{
+			"pid":          "4001",
+			"process_name": "cryptor.exe",
+			"path":         `C:\Temp\cryptor.exe`,
+		},
+		Timestamp: time.Now(),
+	}
+	if !rs.EvaluateAutoPrevention(suspAlert) {
+		t.Fatal("expected score 70 behavior alert to auto-suspend")
+	}
+	if len(stream.sent) != 1 || stream.sent[0].ActionType != "suspend" {
+		t.Fatalf("expected suspend action, got %+v", stream.sent)
+	}
+
+	// Score 95 in strict_containment -> terminate + isolate
+	if err := rs.prevention.SetMode(PreventionStrictContainment); err != nil {
+		t.Fatal(err)
+	}
+	canaryAlert := detection.Alert{
+		ID:       "al-beh-canary",
+		HostID:   "host-1",
+		RuleID:   "behavior/canary_hit",
+		Severity: "critical",
+		Score:    95,
+		EventData: map[string]interface{}{
+			"pid":          "4002",
+			"process_name": "locker.exe",
+			"path":         `C:\Temp\locker.exe`,
+		},
+		Timestamp: time.Now(),
+	}
+	if !rs.EvaluateAutoPrevention(canaryAlert) {
+		t.Fatal("expected canary hit in strict_containment to trigger terminate + isolate")
+	}
+	if len(stream.sent) < 3 {
+		t.Fatalf("expected suspend + terminate + isolate, got %+v", stream.sent)
+	}
+	if stream.sent[1].ActionType != "terminate" || stream.sent[2].ActionType != "isolate" {
+		t.Fatalf("expected terminate then isolate, got %s, %s", stream.sent[1].ActionType, stream.sent[2].ActionType)
+	}
+}

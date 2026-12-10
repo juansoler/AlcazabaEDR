@@ -2,14 +2,18 @@ package detection
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strings"
 	"sync"
 	"time"
 
+	agenttrust "sentinel/pkg/agent/trust"
+	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/pipeline"
+	servertrust "sentinel/pkg/server/trust"
 )
 
 // MasterEngine runs the detection engines over an event and returns the
@@ -67,10 +71,11 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 			allAlerts = append(allAlerts, i)
 		}
 	}
-	// Agent-side YARA, FIM, and Registry matches are reported via HashEvent.ProcessName.
+	// Agent-side YARA, FIM, Registry, and Behavior matches are reported via HashEvent.ProcessName.
 	allAlerts = append(allAlerts, evaluateAgentYARAHit(event)...)
 	allAlerts = append(allAlerts, evaluateAgentFIMEvent(event)...)
 	allAlerts = append(allAlerts, evaluateAgentRegistryEvent(event)...)
+	allAlerts = append(allAlerts, evaluateAgentBehaviorEvent(event)...)
 	return allAlerts, nil
 }
 
@@ -138,12 +143,105 @@ func evaluateAgentYARAHit(event *pb.Event) []Alert {
 	}}
 }
 
+func evaluateAgentBehaviorEvent(event *pb.Event) []Alert {
+	h := event.GetHash()
+	if h == nil {
+		return nil
+	}
+	payload, ok := common.DecodeBehaviorPayload(h.ProcessName)
+	if !ok {
+		return nil
+	}
+	sev := strings.ToLower(strings.TrimSpace(payload.Severity))
+	switch sev {
+	case "critical", "high", "medium", "low":
+	default:
+		sev = "high"
+	}
+
+	title := "Behavioral Anomaly Detected"
+	desc := fmt.Sprintf("Behavioral anomaly %s from %q (PID %d, score %d).", payload.Kind, payload.ProcessName, payload.PID, payload.RiskScore)
+	tags := []string{"behavior", "ransomware", "attack.impact"}
+	switch payload.Kind {
+	case common.BehaviorCanaryHit:
+		title = "Ransomware Canary File Altered"
+		desc = fmt.Sprintf("Decoy canary file altered by %q (PID %d) on host %q.", payload.ProcessName, payload.PID, event.HostId)
+		tags = append(tags, "attack.t1486", "canary")
+	case common.BehaviorEntropyBurst:
+		title = "Ransomware Entropy Burst / Magic-Byte Destruction"
+		desc = fmt.Sprintf("High-entropy encryption burst: %d files across %d dirs (avg ΔH=%.2f) by %q (PID %d).", payload.FilesAffected, payload.DirsAffected, payload.AvgEntropyDelta, payload.ProcessName, payload.PID)
+		tags = append(tags, "attack.t1486", "entropy")
+	case common.BehaviorMassRename:
+		title = "Ransomware Mass File Rename Burst"
+		desc = fmt.Sprintf("Mass rename of %d files across %d dirs by %q (PID %d).", payload.FilesAffected, payload.DirsAffected, payload.ProcessName, payload.PID)
+		tags = append(tags, "attack.t1486")
+	case common.BehaviorRansomNote:
+		title = "Ransomware Note Creation Across Multiple Folders"
+		desc = fmt.Sprintf("Ransom notes detected across %d directories by %q (PID %d).", payload.DirsAffected, payload.ProcessName, payload.PID)
+		tags = append(tags, "attack.t1486")
+	case common.BehaviorCPUAnomaly:
+		title = "Sustained Anomalous Process CPU Usage"
+		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f%% CPU (baseline %.1f%%) without maintenance window.", payload.ProcessName, payload.PID, payload.RateValue, payload.BaselineValue)
+	case common.BehaviorDiskAnomaly:
+		title = "Anomalous Process Disk Write Rate"
+		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s disk write (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))
+	case common.BehaviorNetExfilAnomaly:
+		title = "Anomalous Process Outbound Network Rate"
+		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s outbound traffic (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))
+		tags = []string{"behavior", "exfiltration", "attack.t1041"}
+	}
+
+	evData := map[string]interface{}{
+		"behavior_kind":     string(payload.Kind),
+		"pid":               payload.PID,
+		"process_name":      payload.ProcessName,
+		"path":              payload.ProcessPath,
+		"file_path":         payload.ProcessPath,
+		"sha256":            payload.SHA256,
+		"signed_valid":      payload.SignedValid,
+		"signer":            payload.Signer,
+		"risk_score":        payload.RiskScore,
+		"files_affected":    payload.FilesAffected,
+		"dirs_affected":     payload.DirsAffected,
+		"avg_entropy_delta": payload.AvgEntropyDelta,
+		"rate_value":        payload.RateValue,
+		"baseline_value":    payload.BaselineValue,
+		"auto_suspended":    payload.AutoSuspended,
+		"matched_window_id": payload.MatchedWindowID,
+		"sample_paths":      payload.SamplePaths,
+		"reasons":           payload.Reasons,
+	}
+
+	return []Alert{{
+		ID:              fmt.Sprintf("beh_%s_%s_%d", payload.Kind, event.HostId, time.Now().UnixNano()),
+		RuleID:          "behavior/" + string(payload.Kind),
+		RuleTitle:       title,
+		Severity:        sev,
+		Description:     desc,
+		HostID:          event.HostId,
+		EventID:         event.EventId,
+		Timestamp:       time.Now(),
+		EventData:       evData,
+		Category:        "behavior",
+		Tags:            tags,
+		Status:          "new",
+		Score:           float64(payload.RiskScore),
+		DetectionMethod: "behavior",
+		DetectionType:   "behavior",
+		Engine:          "behavior_monitor",
+		EngineVersion:   "2",
+		Source:          "agent_behavior",
+		IOCType:         "file",
+		IOCValue:        payload.SHA256,
+	}}
+}
+
 func evaluateAgentFIMEvent(event *pb.Event) []Alert {
 	h := event.GetHash()
 	if h == nil || !strings.HasPrefix(h.ProcessName, "fim:") {
 		return nil
 	}
-	parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "fim:"), "|", 3)
+	parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "fim:"), "|", 4)
 	op := strings.TrimSpace(parts[0])
 	if op == "" {
 		op = "modified"
@@ -155,23 +253,52 @@ func evaluateAgentFIMEvent(event *pb.Event) []Alert {
 			sev = strings.ToLower(strings.TrimSpace(parts[1]))
 		}
 	}
+
 	sha := pipeline.CanonicalSHA256(h.Sha256)
+	evData := map[string]interface{}{
+		"file_path": h.FilePath,
+		"path":      h.FilePath,
+		"operation": op,
+		"sha256":    sha,
+		"file_size": h.FileSize,
+	}
+
+	if len(parts) == 4 && strings.TrimSpace(parts[3]) != "" {
+		var trustCtx agenttrust.FIMTrustContext
+		if json.Unmarshal([]byte(parts[3]), &trustCtx) == nil {
+			assessment := servertrust.AssessFIM(h.FilePath, op, &trustCtx)
+			if assessment.SuppressAlert {
+				return nil
+			}
+			if assessment.RecommendedSeverity != "" {
+				sev = assessment.RecommendedSeverity
+			}
+			evData["stui_decision"] = assessment.Decision
+			evData["stui_score"] = assessment.TrustScore
+			if assessment.MatchedProfile != "" {
+				evData["stui_profile"] = assessment.MatchedProfile
+			}
+			if len(assessment.Reasons) > 0 {
+				evData["stui_reasons"] = assessment.Reasons
+			}
+			if trustCtx.Signature != nil {
+				evData["stui_signature_valid"] = trustCtx.Signature.Valid
+				evData["stui_publisher"] = trustCtx.Signature.Publisher
+				evData["stui_product"] = trustCtx.Signature.ProductName
+			}
+		}
+	}
+
 	return []Alert{{
-		ID:          fmt.Sprintf("fim_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
-		RuleID:      "fim/" + op,
-		RuleTitle:   fmt.Sprintf("File Integrity Change (%s): %s", op, h.FilePath),
-		Severity:    sev,
-		Description: fmt.Sprintf("Critical monitored file %q was %s on host %q.", h.FilePath, op, event.HostId),
-		HostID:      event.HostId,
-		EventID:     event.EventId,
-		Timestamp:   time.Now(),
-		EventData: map[string]interface{}{
-			"file_path": h.FilePath,
-			"path":      h.FilePath,
-			"operation": op,
-			"sha256":    sha,
-			"file_size": h.FileSize,
-		},
+		ID:              fmt.Sprintf("fim_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
+		RuleID:          "fim/" + op,
+		RuleTitle:       fmt.Sprintf("File Integrity Change (%s): %s", op, h.FilePath),
+		Severity:        sev,
+		Description:     fmt.Sprintf("Critical monitored file %q was %s on host %q.", h.FilePath, op, event.HostId),
+		HostID:          event.HostId,
+		EventID:         event.EventId,
+		Timestamp:       time.Now(),
+		EventData:       evData,
 		Category:        "file",
 		Tags:            []string{"fim", "integrity"},
 		Status:          "new",

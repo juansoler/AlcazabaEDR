@@ -1,4 +1,4 @@
-import type { SecurityEvent } from './types';
+import type { Alert, SecurityEvent } from './types';
 
 // ============================================
 // CONSTANTES Y UTILIDADES
@@ -123,4 +123,115 @@ export function formatEventSummary(event: SecurityEvent): string {
     default:
       return 'Evento de seguridad';
   }
+}
+
+export async function copyToClipboard(text: string): Promise<boolean> {
+  if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback below for non-secure contexts
+    }
+  }
+
+  if (typeof document === 'undefined') return false;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.opacity = '0';
+  document.body.appendChild(textarea);
+  textarea.select();
+  try {
+    return document.execCommand('copy');
+  } catch {
+    return false;
+  } finally {
+    document.body.removeChild(textarea);
+  }
+}
+
+export function formatAlertForAI(alert: Alert): string {
+  const lines: string[] = [
+    'Evalúa la siguiente alerta de seguridad detectada por Sentinel EDR. Determina si se trata de un verdadero positivo o un falso positivo, analiza el riesgo e impacto potencial y recomienda los próximos pasos de investigación o contención.',
+    '',
+    '## Resumen de la Alerta',
+    `- **ID de Alerta:** ${alert.id}`,
+    `- **Título / Regla:** ${alert.ruleTitle} (${alert.ruleId})`,
+    `- **Severidad:** ${alert.severity}`,
+    `- **Estado:** ${alert.status || 'new'}${alert.resolution ? ` (${alert.resolution})` : ''}`,
+    `- **Host:** ${alert.hostId}`,
+    `- **Fecha y hora:** ${formatTimestamp(alert.timestamp)} (${new Date(alert.timestamp).toISOString()})`,
+  ];
+
+  if (alert.category) lines.push(`- **Categoría:** ${alert.category}`);
+  if (alert.source) lines.push(`- **Fuente:** ${alert.source}`);
+  if (alert.engine) lines.push(`- **Motor:** ${alert.engine}`);
+  if (alert.detectionType) lines.push(`- **Tipo de detección:** ${alert.detectionType}`);
+  if (alert.detectionMethod) lines.push(`- **Método de detección:** ${alert.detectionMethod}`);
+  if (alert.detectionRule) lines.push(`- **Regla de detección:** ${alert.detectionRule}`);
+
+  if (alert.description) {
+    lines.push('', '## Descripción', alert.description);
+  }
+
+  if (alert.score !== undefined || alert.scoreBreakdown) {
+    lines.push('', '## Scoring');
+    if (alert.score !== undefined) {
+      lines.push(`- **Score:** ${alert.score}/100`);
+    }
+    if (alert.scoreBreakdown) {
+      const sb = alert.scoreBreakdown;
+      lines.push(
+        `- **Desglose:** base=${sb.baseScore}, severidad=${sb.severityWeight}, comportamiento=${sb.behaviorWeight}, reputación=${sb.reputationWeight}, final=${sb.finalScore}`
+      );
+      if (sb.factors && sb.factors.length > 0) {
+        for (const factor of sb.factors) {
+          const desc = factor.description ? `: ${factor.description}` : '';
+          lines.push(`  - ${factor.name} (${Math.round(factor.weight * 100)}%)${desc}`);
+        }
+      }
+    }
+  }
+
+  if (alert.iocType || alert.iocValue || (alert.indicators && alert.indicators.length > 0)) {
+    lines.push('', '## Indicadores (IOCs)');
+    if (alert.iocType || alert.iocValue) {
+      lines.push(`- **IOC:** ${alert.iocType || 'desconocido'} = ${alert.iocValue || 'N/A'}`);
+    }
+    if (alert.indicators && alert.indicators.length > 0) {
+      for (const indicator of alert.indicators) {
+        lines.push(`- ${indicator}`);
+      }
+    }
+  }
+
+  if (alert.mitreTechniques && alert.mitreTechniques.length > 0) {
+    lines.push('', '## Técnicas MITRE ATT&CK');
+    for (const tech of alert.mitreTechniques) {
+      lines.push(`- ${tech}`);
+    }
+  }
+
+  if (alert.tags && alert.tags.length > 0) {
+    lines.push('', '## Tags', alert.tags.join(', '));
+  }
+
+  if (alert.recommendedActions && alert.recommendedActions.length > 0) {
+    lines.push('', '## Acciones Recomendadas por el EDR');
+    for (const action of alert.recommendedActions) {
+      lines.push(`- [${action.priority}] **${action.label}** (${action.type}): ${action.description}`);
+    }
+  }
+
+  if (alert.eventData && Object.keys(alert.eventData).length > 0) {
+    lines.push('', '## Datos del Evento (`eventData`)', '```json', JSON.stringify(alert.eventData, null, 2), '```');
+  }
+
+  if (alert.event) {
+    lines.push('', '## Evento Completo (`event`)', '```json', JSON.stringify(alert.event, null, 2), '```');
+  }
+
+  return lines.join('\n');
 }

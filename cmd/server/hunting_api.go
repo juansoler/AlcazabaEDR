@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"sentinel/pkg/agent/livequery"
+	"sentinel/pkg/agent/posture"
 	"sentinel/pkg/server/enrichment"
 )
 
@@ -147,16 +148,11 @@ func (rs *ResponseServer) GetAgentSoftwareInventory(c *gin.Context) {
 	}
 
 	var inv struct {
-		HostID      string `json:"host_id"`
-		OS          string `json:"os"`
-		Count       int    `json:"count"`
-		CollectedAt int64  `json:"collected_at"`
-		Packages    []struct {
-			Name      string `json:"name"`
-			Version   string `json:"version"`
-			Ecosystem string `json:"ecosystem"`
-			Source    string `json:"source"`
-		} `json:"packages"`
+		HostID      string                `json:"host_id"`
+		OS          string                `json:"os"`
+		Count       int                   `json:"count"`
+		CollectedAt int64                 `json:"collected_at"`
+		Packages    []posture.PackageInfo `json:"packages"`
 	}
 	if err := json.Unmarshal([]byte(message), &inv); err != nil {
 		c.JSON(http.StatusOK, gin.H{"host_id": hostID, "raw": message})
@@ -184,6 +180,10 @@ func (rs *ResponseServer) GetAgentSoftwareInventory(c *gin.Context) {
 		if err != nil {
 			cveErr = err.Error()
 		}
+	}
+
+	if rs.onInventoryCollected != nil {
+		rs.onInventoryCollected(hostID, "", inv.OS, inv.CollectedAt, inv.Packages, vulns)
 	}
 
 	c.JSON(http.StatusOK, gin.H{

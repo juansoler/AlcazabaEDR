@@ -14,6 +14,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sentinel/pkg/agent/sysmgmt"
 )
 
 // LocalDetection records a threat or anomaly observed on this endpoint.
@@ -77,6 +79,7 @@ type AgentSnapshot struct {
 	YARAVerified       bool            `json:"yara_verified"`
 	YARALastSync       int64           `json:"yara_last_sync"`
 	YARAStatus         string          `json:"yara_status"`
+	YARAEngine         string          `json:"yara_engine,omitempty"`
 	YARAError          string          `json:"yara_error,omitempty"`
 	RulesDir           string          `json:"rules_dir"`
 	DetectionsCount    int             `json:"detections_count"`
@@ -114,6 +117,7 @@ type agentRuntimeState struct {
 	yaraVerified       bool
 	yaraLastSync       int64
 	yaraStatus         string
+	yaraEngine         string
 	yaraError          string
 	rulesDir           string
 	preventionMode     string
@@ -122,6 +126,7 @@ type agentRuntimeState struct {
 	serverStatusAt     int64
 	detections         []LocalDetection
 	quarantine         []LocalQuarantineItem
+	suspendedPIDs      map[uint32]bool
 }
 
 var globalState = &agentRuntimeState{
@@ -129,6 +134,7 @@ var globalState = &agentRuntimeState{
 	updateStatus:   "idle",
 	yaraStatus:     "pending",
 	preventionMode: "smart_quarantine",
+	suspendedPIDs:  make(map[uint32]bool),
 }
 
 func initAgentState(hostID string) {
@@ -274,6 +280,12 @@ func (s *agentRuntimeState) SetSignatureInfo(count int, sha string, verified boo
 	s.mu.Unlock()
 }
 
+func (s *agentRuntimeState) SetYARAEngine(engine string) {
+	s.mu.Lock()
+	s.yaraEngine = engine
+	s.mu.Unlock()
+}
+
 func (s *agentRuntimeState) SetServerStatus(raw json.RawMessage) {
 	var parsed struct {
 		PreventionMode string `json:"prevention_mode"`
@@ -298,7 +310,32 @@ func (s *agentRuntimeState) SetPreventionMode(mode string) {
 	s.mu.Unlock()
 }
 
+func (s *agentRuntimeState) MarkPIDSuspended(pid uint32, suspended bool) {
+	s.mu.Lock()
+	if s.suspendedPIDs == nil {
+		s.suspendedPIDs = make(map[uint32]bool)
+	}
+	if suspended {
+		s.suspendedPIDs[pid] = true
+	} else {
+		delete(s.suspendedPIDs, pid)
+	}
+	s.mu.Unlock()
+}
+
+func (s *agentRuntimeState) suspendedPIDsStringLocked() string {
+	if len(s.suspendedPIDs) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(s.suspendedPIDs))
+	for pid := range s.suspendedPIDs {
+		parts = append(parts, strconv.FormatUint(uint64(pid), 10))
+	}
+	return strings.Join(parts, ",")
+}
+
 func (s *agentRuntimeState) HeartbeatStatus() map[string]string {
+	qm := sysmgmt.CollectQuickMetrics()
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return map[string]string{
@@ -312,12 +349,25 @@ func (s *agentRuntimeState) HeartbeatStatus() map[string]string {
 		"signatures_sha256":     s.yaraBundleSHA256,
 		"signatures_updated_at": strconv.FormatInt(s.yaraLastSync, 10),
 		"signatures_status":     s.yaraStatus,
+		"yara_engine":           s.yaraEngine,
 		"update_status":         s.updateStatus,
 		"update_error":          s.lastUpdateError,
 		"quarantine_count":      strconv.Itoa(len(s.quarantine)),
 		"detections_count":      strconv.Itoa(len(s.detections)),
 		"prevention_mode":       s.preventionMode,
 		"local_ip":              s.localIP,
+		"cpu_percent":           strconv.FormatFloat(qm.CPUPercent, 'f', 1, 64),
+		"mem_percent":           strconv.FormatFloat(qm.MemPercent, 'f', 1, 64),
+		"mem_used_mb":           strconv.FormatUint(qm.MemUsedMB, 10),
+		"mem_total_mb":          strconv.FormatUint(qm.MemTotalMB, 10),
+		"disk_percent":          strconv.FormatFloat(qm.DiskPercent, 'f', 1, 64),
+		"disk_used_gb":          strconv.FormatFloat(qm.DiskUsedGB, 'f', 1, 64),
+		"disk_total_gb":         strconv.FormatFloat(qm.DiskTotalGB, 'f', 1, 64),
+		"os_uptime_sec":         strconv.FormatUint(qm.OSUptimeSec, 10),
+		"proc_count":            strconv.Itoa(qm.ProcessCount),
+		"os_version":            qm.OSVersion,
+		"cpu_cores":             strconv.Itoa(qm.CPUCores),
+		"suspended_pids":        s.suspendedPIDsStringLocked(),
 	}
 }
 
@@ -355,6 +405,7 @@ func (s *agentRuntimeState) Snapshot() AgentSnapshot {
 		YARAVerified:       s.yaraVerified,
 		YARALastSync:       s.yaraLastSync,
 		YARAStatus:         s.yaraStatus,
+		YARAEngine:         s.yaraEngine,
 		YARAError:          s.yaraError,
 		RulesDir:           s.rulesDir,
 		DetectionsCount:    len(s.detections),

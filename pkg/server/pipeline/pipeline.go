@@ -32,6 +32,7 @@ type NormalizedEvent struct {
 	Process   *ProcessInfo
 	Network   *NetworkInfo
 	Hash      *HashInfo
+	Resource  *ResourceInfo
 	// EnrichedData holds facts derived from the event itself (baseline
 	// deviation, deduplication count, validation warnings).
 	EnrichedData  map[string]interface{}
@@ -84,6 +85,16 @@ type HashInfo struct {
 	FileSize    int64
 	ProcessName string
 	PID         int
+}
+
+// ResourceInfo carries a host or process resource telemetry sample.
+type ResourceInfo struct {
+	PID         int
+	ProcessName string
+	CPUPercent  float64
+	MemoryBytes int64
+	ThreadCount int
+	HandleCount int64
 }
 
 // Config holds the pipeline tunables.

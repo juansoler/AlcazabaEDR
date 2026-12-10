@@ -43,6 +43,11 @@ func NewRuleScanner(maxFileBytes int64) *RuleScanner {
 	}
 }
 
+// EngineName identifies this backend.
+func (s *RuleScanner) EngineName() string {
+	return "pure-go"
+}
+
 // Enabled reports whether at least one YARA rule is loaded.
 func (s *RuleScanner) Enabled() bool {
 	s.mu.RLock()
@@ -110,27 +115,39 @@ func (s *RuleScanner) LoadRuleBytes(namespace string, content []byte) (loaded in
 // ScanFile reads path and evaluates all loaded YARA rules against its contents.
 // If path is a ZIP archive, bounded decompression inspects inner entries too.
 func (s *RuleScanner) ScanFile(ctx context.Context, path string) ([]Match, error) {
+	return scanFileWith(ctx, path, s.maxFileBytes, s.ScanBytes)
+}
+
+func scanFileWith(
+	ctx context.Context,
+	path string,
+	maxFileBytes int64,
+	scanBytes func(context.Context, []byte) ([]Match, error),
+) ([]Match, error) {
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
+	}
+	if maxFileBytes <= 0 {
+		maxFileBytes = defaultMaxScanBytes
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > s.maxFileBytes {
+	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > maxFileBytes {
 		return nil, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
-	matches, err := s.ScanBytes(ctx, data)
+	matches, err := scanBytes(ctx, data)
 	if err != nil {
 		return matches, err
 	}
 	if isZipPayload(path, data) {
 		budget := maxZipTotalExtractBytes
-		zipMatches := s.scanZipBytes(ctx, data, 0, &budget)
+		zipMatches := scanZipBytesWith(ctx, data, 0, &budget, scanBytes)
 		matches = deduplicateMatches(append(matches, zipMatches...))
 	}
 	return matches, nil
@@ -143,7 +160,13 @@ func isZipPayload(path string, data []byte) bool {
 	return strings.EqualFold(filepath.Ext(path), ".zip")
 }
 
-func (s *RuleScanner) scanZipBytes(ctx context.Context, data []byte, depth int, budget *int64) []Match {
+func scanZipBytesWith(
+	ctx context.Context,
+	data []byte,
+	depth int,
+	budget *int64,
+	scanBytes func(context.Context, []byte) ([]Match, error),
+) []Match {
 	if depth > 1 || *budget <= 0 || len(data) < 4 {
 		return nil
 	}
@@ -176,7 +199,7 @@ func (s *RuleScanner) scanZipBytes(ctx context.Context, data []byte, depth int, 
 		}
 		*budget -= int64(len(entryBytes))
 
-		mList, _ := s.ScanBytes(ctx, entryBytes)
+		mList, _ := scanBytes(ctx, entryBytes)
 		for _, m := range mList {
 			metaCopy := make(map[string]string, len(m.Meta)+1)
 			for k, v := range m.Meta {
@@ -187,7 +210,7 @@ func (s *RuleScanner) scanZipBytes(ctx context.Context, data []byte, depth int, 
 			out = append(out, m)
 		}
 		if depth == 0 && isZipPayload(f.Name, entryBytes) {
-			out = append(out, s.scanZipBytes(ctx, entryBytes, depth+1, budget)...)
+			out = append(out, scanZipBytesWith(ctx, entryBytes, depth+1, budget, scanBytes)...)
 		}
 	}
 	return out

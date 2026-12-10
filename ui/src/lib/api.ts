@@ -32,7 +32,7 @@ export async function apiFetchRelative(path: string, options: RequestInit = {}):
   return fetch(`/api/v1${path}`, { ...options, headers });
 }
 
-import type { Agent, AllowlistEntry, DashboardStats, IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus } from './types';
+import type { Agent, AllowlistEntry, DashboardStats, HostGroup, IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus } from './types';
 
 export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
   const engines = (raw.detection_engines || raw.detectionEngines) as Record<string, unknown> | undefined;
@@ -125,6 +125,18 @@ export function normalizeAgent(raw: Record<string, unknown>): Agent {
     eventsSent: raw.events_sent ? String(raw.events_sent) : undefined,
     quarantineCount: Number(raw.quarantine_count ?? 0),
     detectionsCount: Number(raw.detections_count ?? 0),
+    cpuPercent: raw.cpu_percent !== undefined ? Number(raw.cpu_percent) : undefined,
+    memPercent: raw.mem_percent !== undefined ? Number(raw.mem_percent) : undefined,
+    memUsedMb: raw.mem_used_mb !== undefined ? Number(raw.mem_used_mb) : undefined,
+    memTotalMb: raw.mem_total_mb !== undefined ? Number(raw.mem_total_mb) : undefined,
+    diskPercent: raw.disk_percent !== undefined ? Number(raw.disk_percent) : undefined,
+    diskUsedGb: raw.disk_used_gb !== undefined ? Number(raw.disk_used_gb) : undefined,
+    diskTotalGb: raw.disk_total_gb !== undefined ? Number(raw.disk_total_gb) : undefined,
+    osUptimeSec: raw.os_uptime_sec !== undefined ? Number(raw.os_uptime_sec) : undefined,
+    procCount: raw.proc_count !== undefined ? Number(raw.proc_count) : undefined,
+    osVersion: raw.os_version ? String(raw.os_version) : undefined,
+    cpuCores: raw.cpu_cores !== undefined ? Number(raw.cpu_cores) : undefined,
+    groups: Array.isArray(raw.groups) ? (raw.groups as HostGroup[]) : undefined,
     metadata: (raw.metadata as Record<string, string> | undefined) ?? undefined,
   };
 }
@@ -222,4 +234,39 @@ export function normalizeAllowlist(raw: Record<string, unknown>): AllowlistEntry
     addedBy: String(raw.added_by ?? raw.addedBy ?? ''),
     enabled: Boolean(raw.enabled ?? true),
   };
+}
+
+export async function fetchMaintenanceWindows(hostId?: string, activeOnly = false) {
+  const params = new URLSearchParams();
+  if (hostId) params.set('host_id', hostId);
+  if (activeOnly) params.set('active_only', 'true');
+  const qs = params.toString();
+  const res = await apiFetch(`/maintenance-windows${qs ? `?${qs}` : ''}`);
+  if (!res.ok) throw new Error(`Error cargando preavisos (${res.status})`);
+  return res.json();
+}
+
+export async function createMaintenanceWindow(payload: Record<string, unknown>) {
+  const res = await apiFetch('/maintenance-windows', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error creando preaviso (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function revokeMaintenanceWindow(id: string) {
+  const res = await apiFetch(`/maintenance-windows/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Error revocando preaviso (${res.status})`);
+  return res.json();
+}
+
+export async function fetchHostUEBAProfile(hostId: string) {
+  const res = await apiFetch(`/ueba/hosts/${encodeURIComponent(hostId)}`);
+  if (!res.ok) throw new Error(`Error cargando perfil UEBA (${res.status})`);
+  return res.json();
 }

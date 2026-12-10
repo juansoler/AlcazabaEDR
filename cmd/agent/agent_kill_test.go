@@ -11,17 +11,18 @@ import (
 // fakeContainment replaces the process primitives for one test and records
 // what was suspended and killed.
 type fakeContainment struct {
-	suspended, killed []uint32
+	suspended, resumed, killed []uint32
 }
 
 func useFakeContainment(t *testing.T, procs []collectors.ProcessEntry) *fakeContainment {
 	t.Helper()
 	fake := &fakeContainment{}
-	oldSnap, oldSuspend, oldKill := snapshotProcesses, suspendPID, killPID
+	oldSnap, oldSuspend, oldResume, oldKill := snapshotProcesses, suspendPID, resumePID, killPID
 	snapshotProcesses = func() ([]collectors.ProcessEntry, error) { return procs, nil }
 	suspendPID = func(pid uint32) error { fake.suspended = append(fake.suspended, pid); return nil }
+	resumePID = func(pid uint32) error { fake.resumed = append(fake.resumed, pid); return nil }
 	killPID = func(pid uint32) error { fake.killed = append(fake.killed, pid); return nil }
-	t.Cleanup(func() { snapshotProcesses, suspendPID, killPID = oldSnap, oldSuspend, oldKill })
+	t.Cleanup(func() { snapshotProcesses, suspendPID, resumePID, killPID = oldSnap, oldSuspend, oldResume, oldKill })
 	return fake
 }
 
@@ -82,5 +83,48 @@ func TestTerminateTree(t *testing.T) {
 				t.Fatalf("suspended = %v, want every killed process suspended first", fake.suspended)
 			}
 		})
+	}
+}
+
+func TestSuspendAndResumeTree(t *testing.T) {
+	protectedName := "lsass.exe"
+	if runtime.GOOS != "windows" {
+		protectedName = "sshd"
+	}
+	procs := []collectors.ProcessEntry{
+		{ProcessID: 2000, ParentProcessID: 1000, Name: "backup.exe", CreateTime: 200},
+		{ProcessID: 2001, ParentProcessID: 2000, Name: "worker.exe", CreateTime: 210},
+		{ProcessID: 2002, ParentProcessID: 2000, Name: protectedName, CreateTime: 220},
+	}
+
+	fake := useFakeContainment(t, procs)
+
+	res := suspendTree(ActionParameters{TargetID: "2000", NotAfter: 250})
+	if !res.Success {
+		t.Fatalf("suspendTree failed: %s", res.Message)
+	}
+	if len(fake.suspended) != 2 {
+		t.Fatalf("expected 2 suspended PIDs, got %v", fake.suspended)
+	}
+
+	// Refuse recycled PID
+	bad := suspendTree(ActionParameters{TargetID: "2000", NotAfter: 150})
+	if bad.Success || !strings.Contains(bad.Message, "PID reused") {
+		t.Fatalf("expected PID reused refusal, got %+v", bad)
+	}
+
+	// Refuse protected process
+	prot := suspendTree(ActionParameters{TargetID: "2002"})
+	if prot.Success || !strings.Contains(prot.Message, "protected") {
+		t.Fatalf("expected protected refusal, got %+v", prot)
+	}
+
+	// Resume
+	resumed := resumeTree(ActionParameters{TargetID: "2000", NotAfter: 250})
+	if !resumed.Success {
+		t.Fatalf("resumeTree failed: %s", resumed.Message)
+	}
+	if len(fake.resumed) != 2 {
+		t.Fatalf("expected 2 resumed PIDs, got %v", fake.resumed)
 	}
 }

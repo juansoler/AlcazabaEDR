@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"sentinel/pkg/common"
+	"sentinel/pkg/server/fleet"
 	"sentinel/pkg/server/rules"
 	"sentinel/pkg/server/storage"
 )
@@ -104,7 +105,7 @@ func toAlertResponse(a storage.AlertRecord) AlertResponse {
 // The /api/v1 group is protected by the API key middleware; /health is open.
 func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickHouseClient,
 	streamManager *AgentStreamManager, wsHub *WebSocketHub, responseServer *ResponseServer,
-	deployServer *DeployServer, apiKey string, allowedOrigins []string, tlsEnabled bool) {
+	deployServer *DeployServer, fleetServer *FleetServer, apiKey string, allowedOrigins []string, tlsEnabled bool) {
 
 	router.GET("/health", func(c *gin.Context) {
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
@@ -364,6 +365,20 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				sigCount, _ := strconv.Atoi(meta["signatures_count"])
 				quarCount, _ := strconv.Atoi(meta["quarantine_count"])
 				detCount, _ := strconv.Atoi(meta["detections_count"])
+				cpuPct, _ := strconv.ParseFloat(meta["cpu_percent"], 64)
+				memPct, _ := strconv.ParseFloat(meta["mem_percent"], 64)
+				memUsedMB, _ := strconv.ParseUint(meta["mem_used_mb"], 10, 64)
+				memTotalMB, _ := strconv.ParseUint(meta["mem_total_mb"], 10, 64)
+				diskPct, _ := strconv.ParseFloat(meta["disk_percent"], 64)
+				diskUsedGB, _ := strconv.ParseFloat(meta["disk_used_gb"], 64)
+				diskTotalGB, _ := strconv.ParseFloat(meta["disk_total_gb"], 64)
+				osUptimeSec, _ := strconv.ParseUint(meta["os_uptime_sec"], 10, 64)
+				procCount, _ := strconv.Atoi(meta["proc_count"])
+				cpuCores, _ := strconv.Atoi(meta["cpu_cores"])
+				var hostGroups []fleet.HostGroup
+				if fleetServer != nil && fleetServer.manager != nil {
+					hostGroups = fleetServer.manager.GroupsForHost(agent.HostID)
+				}
 
 				agents = append(agents, gin.H{
 					"host_id":               agent.HostID,
@@ -392,6 +407,18 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 					"events_sent":           meta["events_sent"],
 					"quarantine_count":      quarCount,
 					"detections_count":      detCount,
+					"cpu_percent":           cpuPct,
+					"mem_percent":           memPct,
+					"mem_used_mb":           memUsedMB,
+					"mem_total_mb":          memTotalMB,
+					"disk_percent":          diskPct,
+					"disk_used_gb":          diskUsedGB,
+					"disk_total_gb":         diskTotalGB,
+					"os_uptime_sec":         osUptimeSec,
+					"proc_count":            procCount,
+					"os_version":            meta["os_version"],
+					"cpu_cores":             cpuCores,
+					"groups":                hostGroups,
 				})
 			}
 			server.agentsMu.RUnlock()
@@ -645,6 +672,19 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 
 		// Agent deployment endpoints (install scripts, binaries, certs)
 		deployServer.SetupRoutes(api)
+
+		// Fleet management, software deployment, resources, services, updates, power
+		if fleetServer != nil {
+			fleetServer.SetupRoutes(api)
+		}
+
+		// Maintenance windows ("preavisos") and UEBA baselines
+		if server != nil && server.maintenanceServer != nil {
+			server.maintenanceServer.SetupRoutes(api)
+		}
+		if server != nil && server.uebaServer != nil {
+			server.uebaServer.SetupRoutes(api)
+		}
 
 		// External NIDS/NDR/Cloud sensor ingestion (Suricata, Zeek, Falco, Tetragon)
 		registerExternalIngestRoutes(api, server)

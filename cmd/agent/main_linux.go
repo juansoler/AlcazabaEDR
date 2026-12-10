@@ -32,6 +32,10 @@ func platformSuspendPID(pid uint32) error {
 	return syscall.Kill(int(pid), syscall.SIGSTOP)
 }
 
+func platformResumePID(pid uint32) error {
+	return syscall.Kill(int(pid), syscall.SIGCONT)
+}
+
 func platformKillPID(pid uint32) error {
 	return syscall.Kill(int(pid), syscall.SIGKILL)
 }

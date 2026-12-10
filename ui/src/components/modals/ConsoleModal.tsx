@@ -12,7 +12,7 @@ export function ConsoleModal({
 }) {
   const [command, setCommand] = useState('');
   const [history, setHistory] = useState<{cmd: string; output: string}[]>([
-    { cmd: 'help', output: 'Comandos disponibles: help, status, processes, network, update, sync-rules, isolate, unisolate, systeminfo, clear, exit' },
+    { cmd: 'help', output: 'Comandos disponibles: help, status, resources, apps, services, updates, posture, processes, network, update, sync-rules, isolate, unisolate, systeminfo, clear, exit' },
   ]);
   const [loading, setLoading] = useState(false);
 
@@ -55,7 +55,46 @@ export function ConsoleModal({
   const executeCommand = async (cmd: string): Promise<string> => {
     switch (cmd) {
       case 'help':
-        return 'Comandos disponibles:\n  help       - Muestra esta ayuda\n  status     - Estado del agente, versión y firmas\n  processes  - Lista procesos activos\n  network    - Conexiones de red\n  update     - Fuerza actualización del agente\n  sync-rules - Sincroniza firmas YARA en el endpoint\n  isolate    - Aísla el endpoint de la red\n  unisolate  - Quita el aislamiento de red\n  systeminfo - Información del sistema\n  clear      - Limpia la terminal\n  exit       - Cierra la consola';
+        return 'Comandos disponibles:\n  help       - Muestra esta ayuda\n  status     - Estado del agente, versión y firmas\n  resources  - CPU, RAM, discos y top procesos\n  apps       - Aplicaciones instaladas\n  services   - Servicios del sistema\n  updates    - Parches del SO pendientes\n  posture    - Escaneo CIS de seguridad\n  processes  - Lista procesos activos\n  network    - Conexiones de red\n  update     - Fuerza actualización del agente\n  sync-rules - Sincroniza firmas YARA en el endpoint\n  isolate    - Aísla el endpoint de la red\n  unisolate  - Quita el aislamiento de red\n  systeminfo - Información del sistema\n  clear      - Limpia la terminal\n  exit       - Cierra la consola';
+      case 'resources': {
+        const r = await apiFetch(`/agents/${agent.hostId}/resources`);
+        const d = await r.json().catch(() => ({}));
+        if (!d.resources) return d.error || 'No se pudieron obtener recursos.';
+        const res = d.resources;
+        return `CPU: ${res.cpu_percent}% (${res.cpu_cores} cores) | RAM: ${res.mem_used_mb}/${res.mem_total_mb} MB (${res.mem_percent}%)\nUptime OS: ${Math.floor((res.os_uptime_sec || 0) / 3600)}h | Procesos: ${res.process_count}\nDiscos:\n` +
+          (res.disks || []).map((dk: { mount: string; used_gb: number; total_gb: number; used_percent: number }) => `  ${dk.mount}: ${dk.used_gb}/${dk.total_gb} GB (${dk.used_percent}%)`).join('\n');
+      }
+      case 'apps': {
+        const r = await apiFetch(`/agents/${agent.hostId}/inventory`);
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) return d.error || 'Error obteniendo inventario.';
+        const list = (d.packages || []).slice(0, 30);
+        return `Total: ${d.count ?? list.length} aplicaciones (mostrando ${list.length}):\n` +
+          list.map((p: { name: string; version: string }) => `  - ${p.name} (${p.version || 'N/A'})`).join('\n');
+      }
+      case 'services': {
+        const r = await apiFetch(`/agents/${agent.hostId}/services`);
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) return d.error || 'Error obteniendo servicios.';
+        const list = (d.result?.services || []).slice(0, 30);
+        return `Servicios (${d.result?.count ?? list.length}, mostrando ${list.length}):\n` +
+          list.map((s: { name: string; status: string }) => `  [${s.status}] ${s.name}`).join('\n');
+      }
+      case 'updates': {
+        const r = await apiFetch(`/agents/${agent.hostId}/updates?refresh=true`);
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) return d.error || 'Error comprobando parches.';
+        const ups = d.report?.updates || [];
+        return `Gestor: ${d.report?.manager || agent.os} | Pendientes: ${ups.length}\n` +
+          ups.slice(0, 20).map((u: { id: string; title: string }) => `  - ${u.id}: ${u.title}`).join('\n');
+      }
+      case 'posture': {
+        const r = await apiFetch(`/agents/${agent.hostId}/posture`, { method: 'POST' });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) return d.error || 'Error ejecutando postura CIS.';
+        const rep = d.report;
+        return `Puntuación CIS: ${rep?.score ?? 0}/100 (${rep?.passed ?? 0} pass, ${rep?.failed ?? 0} fail, ${rep?.warned ?? 0} warn)`;
+      }
       case 'status':
         return `Estado: ${agent.status} (stream: ${agent.streamConnected ? 'activo' : 'desconectado'})\nHostname: ${agent.hostname}\nIP: ${agent.ip || 'N/A'}\nOS: ${agent.os} ${agent.arch}\nVersión: ${agent.version} (servidor: ${agent.serverVersion || 'N/A'})\nFirmas YARA: ${agent.signaturesCount ?? 0} reglas (${agent.signaturesStatus || 'N/A'})\nAislado: ${agent.isolated ? 'SÍ' : 'No'}\nUptime: ${agent.uptime || 'N/A'}`;
       case 'processes': {

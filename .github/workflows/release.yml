@@ -75,6 +75,13 @@ jobs:
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -ldflags "$LDFLAGS" \
             -o dist/attack-simulator-windows-amd64.exe ./cmd/attack_simulator
 
+          echo "Fetching YARA-X v1.25.0 Windows C-API runtime..."
+          curl -fsSL -o /tmp/yarax-capi.zip \
+            "https://github.com/VirusTotal/yara-x/releases/download/v1.25.0/yara-x-capi-v1.25.0-x86_64-pc-windows-msvc.zip"
+          echo "62a4072ffea85875f3df15a7c7dca1a115b4bc4db0fd54896e11bd8efa6881c1  /tmp/yarax-capi.zip" | sha256sum -c -
+          unzip -j /tmp/yarax-capi.zip yara_x_capi.dll -d dist/
+          rm -f /tmp/yarax-capi.zip
+
           ls -la dist/
 
       - name: Generate checksums
@@ -162,6 +169,13 @@ jobs:
           echo "## Release ${{ github.ref_name }} publicada" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### Artefactos" >> "$GITHUB_STEP_SUMMARY"
+          echo "Fetching YARA-X v1.25.0 Windows C-API runtime..."
+          curl -fsSL -o /tmp/yarax-capi.zip \
+            "https://github.com/VirusTotal/yara-x/releases/download/v1.25.0/yara-x-capi-v1.25.0-x86_64-pc-windows-msvc.zip"
+          echo "62a4072ffea85875f3df15a7c7dca1a115b4bc4db0fd54896e11bd8efa6881c1  /tmp/yarax-capi.zip" | sha256sum -c -
+          unzip -j /tmp/yarax-capi.zip yara_x_capi.dll -d dist/
+          rm -f /tmp/yarax-capi.zip
+
           ls -la dist/ >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo "### Docker" >> "$GITHUB_STEP_SUMMARY"

@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"sentinel/pkg/agent/posture"
+	"sentinel/pkg/agent/sysmgmt"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
@@ -23,21 +25,23 @@ import (
 
 // ResponseServer maneja los endpoints de respuesta a amenazas
 type ResponseServer struct {
-	responseMgr       *response.ResponseManager
-	prevention        *PreventionController
-	chClient          *storage.ClickHouseClient
-	streamManager     *AgentStreamManager
-	actionManager     *actions.ActionManager
-	knownHashes       *detection.KnownHashStore
-	wsHub             *WebSocketHub
-	apiKey            string
-	onAgentMeta       func(hostID, key, value string)
-	waitersMu         sync.Mutex
-	pendingWaiters    map[string]chan *pb.ActionResult
-	resultWaitTimeout time.Duration
-	postureMu         sync.RWMutex
-	postureReports    map[string]json.RawMessage
-	osvClient         *enrichment.OSVClient
+	responseMgr          *response.ResponseManager
+	prevention           *PreventionController
+	chClient             *storage.ClickHouseClient
+	streamManager        *AgentStreamManager
+	actionManager        *actions.ActionManager
+	knownHashes          *detection.KnownHashStore
+	wsHub                *WebSocketHub
+	apiKey               string
+	onAgentMeta          func(hostID, key, value string)
+	waitersMu            sync.Mutex
+	pendingWaiters       map[string]chan *pb.ActionResult
+	resultWaitTimeout    time.Duration
+	postureMu            sync.RWMutex
+	postureReports       map[string]json.RawMessage
+	osvClient            *enrichment.OSVClient
+	onFleetActionResult  func(*pb.ActionResult)
+	onInventoryCollected func(hostID, hostname, osName string, collectedAt int64, pkgs []posture.PackageInfo, vulns []enrichment.PackageVulnerability)
 }
 
 // NewResponseServer crea un nuevo servidor de respuesta
@@ -479,20 +483,27 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 }
 
 type actionDispatchParams struct {
-	TargetID        string `json:"target_id"`
-	TargetType      string `json:"target_type"`
-	AlertID         string `json:"alert_id"`
-	FilePath        string `json:"file_path,omitempty"`
-	NotAfter        int64  `json:"not_after,omitempty"`
-	QuarantineImage bool   `json:"quarantine_image,omitempty"`
-	Force           bool   `json:"force,omitempty"`
-	ServerURL       string `json:"server_url,omitempty"`
-	APIKey          string `json:"api_key,omitempty"`
-	QuarantineID    string `json:"quarantine_id,omitempty"`
-	QuarantinePath  string `json:"quarantine_path,omitempty"`
-	TargetPath      string `json:"target_path,omitempty"`
-	Query           string `json:"query,omitempty"`
-	Engine          string `json:"engine,omitempty"`
+	TargetID        string                   `json:"target_id"`
+	TargetType      string                   `json:"target_type"`
+	AlertID         string                   `json:"alert_id"`
+	FilePath        string                   `json:"file_path,omitempty"`
+	NotAfter        int64                    `json:"not_after,omitempty"`
+	QuarantineImage bool                     `json:"quarantine_image,omitempty"`
+	Force           bool                     `json:"force,omitempty"`
+	ServerURL       string                   `json:"server_url,omitempty"`
+	APIKey          string                   `json:"api_key,omitempty"`
+	QuarantineID    string                   `json:"quarantine_id,omitempty"`
+	QuarantinePath  string                   `json:"quarantine_path,omitempty"`
+	TargetPath      string                   `json:"target_path,omitempty"`
+	Query           string                   `json:"query,omitempty"`
+	Engine          string                   `json:"engine,omitempty"`
+	Software        *sysmgmt.SoftwareRequest `json:"software,omitempty"`
+	ServiceName     string                   `json:"service_name,omitempty"`
+	ServiceAction   string                   `json:"service_action,omitempty"`
+	PowerAction     string                   `json:"power_action,omitempty"`
+	DelaySeconds    int                      `json:"delay_seconds,omitempty"`
+	Message         string                   `json:"message,omitempty"`
+	Packages        []string                 `json:"packages,omitempty"`
 }
 
 func (rs *ResponseServer) dispatchConfirmedAndWait(ctx context.Context, actionID, hostID, actionType string, params actionDispatchParams, reason string, waitTimeout time.Duration) (string, string) {
@@ -744,6 +755,10 @@ func (rs *ResponseServer) unregisterWaiter(actionID string) {
 func (rs *ResponseServer) HandleActionResult(res *pb.ActionResult) {
 	if res == nil || res.ActionId == "" {
 		return
+	}
+
+	if rs.onFleetActionResult != nil {
+		rs.onFleetActionResult(res)
 	}
 
 	rs.waitersMu.Lock()

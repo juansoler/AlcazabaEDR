@@ -526,7 +526,7 @@ func (d *DetectionEngine) matchesLogSource(rule *SigmaRule, event *pb.Event, age
 		return n != nil && strings.EqualFold(n.Protocol, "dns")
 	case "file_event", "file_activity", "file_change", "file_delete":
 		h := event.GetHash()
-		return h != nil && !strings.HasPrefix(h.ProcessName, "reg:")
+		return h != nil && !strings.HasPrefix(h.ProcessName, "reg:") && !strings.HasPrefix(h.ProcessName, "beh:")
 	case "registry_event", "registry_set", "registry_add", "registry_delete":
 		h := event.GetHash()
 		return h != nil && strings.HasPrefix(h.ProcessName, "reg:")

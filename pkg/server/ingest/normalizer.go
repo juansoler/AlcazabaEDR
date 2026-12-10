@@ -110,6 +110,14 @@ func NormalizeEvent(event *pb.Event, receivedAt time.Time) (*pipeline.Normalized
 			return nil, errors.New("resource event without a resource payload")
 		}
 		normalized.Type = pipeline.EventTypeResource
+		normalized.Resource = &pipeline.ResourceInfo{
+			PID:         int(data.Resource.Pid),
+			ProcessName: data.Resource.ProcessName,
+			CPUPercent:  data.Resource.CpuPercent,
+			MemoryBytes: data.Resource.MemoryBytes,
+			ThreadCount: int(data.Resource.ThreadCount),
+			HandleCount: data.Resource.HandleCount,
+		}
 
 	case *pb.Event_Hash:
 		if data.Hash == nil {

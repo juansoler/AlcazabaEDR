@@ -17,6 +17,8 @@ import (
 
 	"sentinel/pkg/agent/livequery"
 	"sentinel/pkg/agent/posture"
+	"sentinel/pkg/agent/sysmgmt"
+	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 )
 
@@ -41,15 +43,23 @@ type ActionParameters struct {
 	PID         string `json:"pid,omitempty"`
 	FilePath    string `json:"file_path,omitempty"`
 	// Remote management & quarantine fields.
-	Force          bool   `json:"force,omitempty"`
-	ServerURL      string `json:"server_url,omitempty"`
-	APIKey         string `json:"api_key,omitempty"`
-	QuarantineID   string `json:"quarantine_id,omitempty"`
-	QuarantinePath string `json:"quarantine_path,omitempty"`
-	TargetPath     string `json:"target_path,omitempty"`
-	Mode           string `json:"mode,omitempty"`
-	Query          string `json:"query,omitempty"`
-	Engine         string `json:"engine,omitempty"`
+	Force           bool                           `json:"force,omitempty"`
+	ServerURL       string                         `json:"server_url,omitempty"`
+	APIKey          string                         `json:"api_key,omitempty"`
+	QuarantineID    string                         `json:"quarantine_id,omitempty"`
+	QuarantinePath  string                         `json:"quarantine_path,omitempty"`
+	TargetPath      string                         `json:"target_path,omitempty"`
+	Mode            string                         `json:"mode,omitempty"`
+	Query           string                         `json:"query,omitempty"`
+	Engine          string                         `json:"engine,omitempty"`
+	Software        *sysmgmt.SoftwareRequest       `json:"software,omitempty"`
+	ServiceName     string                         `json:"service_name,omitempty"`
+	ServiceAction   string                         `json:"service_action,omitempty"`
+	PowerAction     string                         `json:"power_action,omitempty"`
+	DelaySeconds    int                            `json:"delay_seconds,omitempty"`
+	Message         string                         `json:"message,omitempty"`
+	Packages        []string                       `json:"packages,omitempty"`
+	MaintenanceSync *common.MaintenanceSyncPayload `json:"maintenance_sync,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -70,22 +80,34 @@ func actionFail(format string, args ...interface{}) actionResult {
 // (including "isolate", which no agent implements yet) is refused rather than
 // acknowledged.
 var supportedActions = map[string]bool{
-	"kill":               true,
-	"terminate":          true,
-	"quarantine":         true,
-	"block":              true,
-	"allow":              true,
-	"isolate":            true,
-	"unisolate":          true,
-	"notify":             true,
-	"update":             true,
-	"update_rules":       true,
-	"restore_quarantine": true,
-	"delete_quarantine":  true,
-	"set_policy":         true,
-	"live_query":         true,
-	"posture_scan":       true,
-	"software_inventory": true,
+	"kill":                     true,
+	"terminate":                true,
+	"suspend":                  true,
+	"resume":                   true,
+	"quarantine":               true,
+	"block":                    true,
+	"allow":                    true,
+	"isolate":                  true,
+	"unisolate":                true,
+	"notify":                   true,
+	"update":                   true,
+	"update_rules":             true,
+	"restore_quarantine":       true,
+	"delete_quarantine":        true,
+	"set_policy":               true,
+	"sync_maintenance_windows": true,
+	"live_query":               true,
+	"posture_scan":             true,
+	"software_inventory":       true,
+	"system_resources":         true,
+	"software_install":         true,
+	"software_update":          true,
+	"software_uninstall":       true,
+	"list_services":            true,
+	"service_control":          true,
+	"check_os_updates":         true,
+	"apply_os_updates":         true,
+	"power_control":            true,
 }
 
 // parseAction validates an action and decodes its parameters.
@@ -106,7 +128,9 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 	params.TargetID = strings.TrimSpace(params.TargetID)
 	if params.TargetID == "" {
 		switch kind {
-		case "update", "update_rules", "unisolate", "isolate", "set_policy", "live_query", "posture_scan", "software_inventory":
+		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "live_query", "posture_scan", "software_inventory",
+			"system_resources", "software_install", "software_update", "software_uninstall",
+			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control":
 			params.TargetID = globalState.HostID()
 		case "restore_quarantine", "delete_quarantine":
 			if params.QuarantineID != "" {
@@ -138,6 +162,12 @@ func executeAction(action *pb.Action) actionResult {
 	switch strings.ToLower(action.ActionType) {
 	case "kill", "terminate":
 		return terminateTree(params)
+	case "suspend":
+		return suspendTree(params)
+	case "resume":
+		return resumeTree(params)
+	case "sync_maintenance_windows":
+		return applyMaintenanceSync(params.MaintenanceSync)
 	case "quarantine":
 		return quarantineFileWithMeta(params.TargetID, action.Reason, params.AlertID)
 	case "block":
@@ -208,6 +238,94 @@ func executeAction(action *pb.Action) actionResult {
 			return actionFail("software_inventory encode failed: %v", err)
 		}
 		return actionResult{Success: true, Message: string(raw)}
+	case "system_resources":
+		rCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res := sysmgmt.CollectResources(rCtx, globalState.HostID())
+		raw, err := json.Marshal(res)
+		if err != nil {
+			return actionFail("system_resources encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
+	case "software_install", "software_update", "software_uninstall":
+		if params.Software == nil {
+			return actionFail("missing software parameters")
+		}
+		req := *params.Software
+		if req.Operation == "" {
+			req.Operation = strings.TrimPrefix(strings.ToLower(action.ActionType), "software_")
+		}
+		if req.APIKey == "" {
+			req.APIKey = params.APIKey
+		}
+		if req.APIKey == "" {
+			req.APIKey = os.Getenv("SENTINEL_API_KEY")
+		}
+		if req.DownloadURL != "" && strings.HasPrefix(req.DownloadURL, "/") {
+			base := params.ServerURL
+			if base == "" {
+				base = resolvedHTTPURL()
+			}
+			req.DownloadURL = strings.TrimRight(base, "/") + req.DownloadURL
+		}
+		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+		defer cancel()
+		res := sysmgmt.ExecuteSoftware(sCtx, req)
+		raw, _ := json.Marshal(res)
+		return actionResult{Success: res.Success, Message: string(raw)}
+	case "list_services":
+		sCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		svcs, err := sysmgmt.ListServices(sCtx)
+		if err != nil {
+			return actionFail("list_services failed: %v", err)
+		}
+		raw, err := json.Marshal(map[string]interface{}{
+			"host_id":  globalState.HostID(),
+			"os":       runtime.GOOS,
+			"services": svcs,
+			"count":    len(svcs),
+		})
+		if err != nil {
+			return actionFail("list_services encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
+	case "service_control":
+		sCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		if err := sysmgmt.ControlService(sCtx, params.ServiceName, params.ServiceAction); err != nil {
+			return actionFail("%v", err)
+		}
+		return actionOK("service %s %s completed", params.ServiceName, params.ServiceAction)
+	case "check_os_updates":
+		uCtx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+		defer cancel()
+		rep := sysmgmt.CheckOSUpdates(uCtx, globalState.HostID())
+		raw, err := json.Marshal(rep)
+		if err != nil {
+			return actionFail("check_os_updates encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
+	case "apply_os_updates":
+		uCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		msg, err := sysmgmt.ApplyOSUpdates(uCtx, params.Packages)
+		if err != nil {
+			return actionFail("%v", err)
+		}
+		return actionOK("%s", msg)
+	case "power_control":
+		pCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		msg, err := sysmgmt.ExecutePower(pCtx, sysmgmt.PowerRequest{
+			Action:       params.PowerAction,
+			DelaySeconds: params.DelaySeconds,
+			Message:      params.Message,
+		})
+		if err != nil {
+			return actionFail("%v", err)
+		}
+		return actionOK("%s", msg)
 	}
 	return actionFail("unsupported action type %q", action.ActionType)
 }

@@ -53,6 +53,10 @@ type Options struct {
 	OnAlert func(alert detection.Alert)
 	// SequenceCorrelator optionally detects multi-event attack chains across a host.
 	SequenceCorrelator *pipeline.SequenceCorrelator
+	// UEBA optionally learns hourly resource baselines and process lineage.
+	UEBA *pipeline.UEBAEngine
+	// IsInMaintenanceWindow optionally suppresses resource-only UEBA anomalies when a preaviso is active.
+	IsInMaintenanceWindow func(hostID, processPath string, ts time.Time) bool
 }
 
 // DefaultEventTimeout is the processing budget of one event.
@@ -126,6 +130,7 @@ func (r Result) Alerted() bool { return len(r.Alerts) > 0 }
 type Service struct {
 	pipeline  *pipeline.Pipeline
 	sequences *pipeline.SequenceCorrelator
+	ueba      *pipeline.UEBAEngine
 	engine    Engine
 	alerts    AlertPublisher
 	events    EventSink
@@ -173,6 +178,7 @@ func New(eventPipeline *pipeline.Pipeline, engine Engine, alerts AlertPublisher,
 	return &Service{
 		pipeline:   eventPipeline,
 		sequences:  options.SequenceCorrelator,
+		ueba:       options.UEBA,
 		engine:     engine,
 		alerts:     alerts,
 		events:     events,
@@ -251,6 +257,85 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 					EngineVersion:   "1",
 					Source:          "pipeline",
 				})
+			}
+		}
+
+		if !result.Duplicate && s.ueba != nil {
+			if result.Normalized.Type == pipeline.EventTypeResource && result.Normalized.Resource != nil {
+				r := result.Normalized.Resource
+				findings := s.ueba.ObserveResource(result.Normalized.HostID, result.Normalized.Timestamp, r.CPUPercent, -1, -1)
+				for _, f := range findings {
+					if s.options.IsInMaintenanceWindow != nil && s.options.IsInMaintenanceWindow(f.HostID, r.ProcessName, result.Normalized.Timestamp) {
+						continue
+					}
+					alerts = append(alerts, detection.Alert{
+						ID:          fmt.Sprintf("ueba_%s_%s_%d", f.MetricName, f.HostID, time.Now().UnixNano()),
+						RuleID:      "ueba/hourly_resource_anomaly",
+						RuleTitle:   fmt.Sprintf("UEBA: Anomalía horaria de %s", f.MetricName),
+						Severity:    "high",
+						Description: fmt.Sprintf("Consumo anómalo de %s (%.1f vs media %.1f ± %.1f a las %02d:00h).", f.MetricName, f.Value, f.Mean, f.StdDev, f.HourOfDay),
+						HostID:      f.HostID,
+						EventID:     event.GetEventId(),
+						Timestamp:   time.Now(),
+						EventData: map[string]interface{}{
+							"metric":       f.MetricName,
+							"value":        f.Value,
+							"mean":         f.Mean,
+							"std_dev":      f.StdDev,
+							"threshold":    f.Threshold,
+							"hour_of_day":  f.HourOfDay,
+							"is_weekend":   f.IsWeekend,
+							"process_name": r.ProcessName,
+							"pid":          r.PID,
+						},
+						Category:        "ueba",
+						Tags:            []string{"ueba", "baseline_anomaly"},
+						Status:          "new",
+						Score:           75,
+						DetectionMethod: "ueba",
+						DetectionType:   "behavioral_baseline",
+						Engine:          "ueba_engine",
+						EngineVersion:   "1",
+						Source:          "pipeline",
+					})
+				}
+			} else if result.Normalized.Type == pipeline.EventTypeProcess && result.Normalized.Process != nil {
+				procRes := s.ueba.ObserveProcess(result.Normalized.HostID, result.Normalized.Process, result.Normalized.Timestamp)
+				if result.Normalized.EnrichedData == nil {
+					result.Normalized.EnrichedData = map[string]interface{}{}
+				}
+				result.Normalized.EnrichedData["ueba_first_seen"] = procRes.FirstSeenBinary
+				result.Normalized.EnrichedData["ueba_unseen_lineage"] = procRes.UnseenLineage
+				if procRes.UnseenLineage && procRes.SensitiveParent {
+					p := result.Normalized.Process
+					alerts = append(alerts, detection.Alert{
+						ID:          fmt.Sprintf("ueba_lineage_%s_%d", result.Normalized.HostID, time.Now().UnixNano()),
+						RuleID:      "ueba/sensitive_unseen_lineage",
+						RuleTitle:   "UEBA: Linaje Padre->Hijo inusual desde proceso crítico",
+						Severity:    "high",
+						Description: fmt.Sprintf("Proceso crítico %q lanzó por primera vez a %q (PID %d).", p.ParentName, p.Name, p.PID),
+						HostID:      result.Normalized.HostID,
+						EventID:     event.GetEventId(),
+						Timestamp:   time.Now(),
+						EventData: map[string]interface{}{
+							"pid":          p.PID,
+							"process_name": p.Name,
+							"path":         p.Path,
+							"parent_name":  p.ParentName,
+							"command_line": p.CommandLine,
+							"sha256":       p.Hash,
+						},
+						Category:        "ueba",
+						Tags:            []string{"ueba", "lineage"},
+						Status:          "new",
+						Score:           70,
+						DetectionMethod: "ueba",
+						DetectionType:   "lineage",
+						Engine:          "ueba_engine",
+						EngineVersion:   "1",
+						Source:          "pipeline",
+					})
+				}
 			}
 		}
 

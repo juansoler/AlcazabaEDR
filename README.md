@@ -229,5 +229,5 @@ CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o bin/sentinel-agent-linux-amd64
 ### Publicar una Release (CI/CD)
 Al hacer push de un tag semántico `v*`, `.github/workflows/release.yml` compila los binarios multiplataforma, genera checksums SHA-256, publica la imagen en GHCR y crea la GitHub Release:
 ```bash
-git tag v1.30.0 && git push origin v1.30.0
+git tag v1.40.0 && git push origin v1.40.0
 ```

@@ -64,3 +64,40 @@ func TestExfiltrationAndRansomwareBehavior(t *testing.T) {
 		t.Fatalf("allowlisted process should not trigger: %+v", got)
 	}
 }
+
+func TestBehaviorMonitor_SustainedCPUAndActiveWriters(t *testing.T) {
+	t0 := time.Unix(3000, 0)
+	mon := NewBehaviorMonitor(BehaviorThresholds{
+		DiskWriteBytesPerSec: 10 << 20,
+		CPUPercentFloor:      60.0,
+		CPUSustainedSamples:  3,
+		BaselineMultiplier:   3.0,
+	}, nil)
+
+	// 4 cores, 1s elapsed => 4s total capacity; 3.2s CPU time = 80%
+	var cpuNS uint64
+	mon.RecordProcessCPUTime(401, "miner.exe", `C:\Temp\miner.exe`, cpuNS, 4, t0)
+	for i := 1; i <= 2; i++ {
+		cpuNS += uint64(3200 * time.Millisecond)
+		if a := mon.RecordProcessCPUTime(401, "miner.exe", `C:\Temp\miner.exe`, cpuNS, 4, t0.Add(time.Duration(i)*time.Second)); a != nil {
+			t.Fatalf("did not expect CPU anomaly before sustained streak, got %+v", a)
+		}
+	}
+	cpuNS += uint64(3200 * time.Millisecond)
+	a := mon.RecordProcessCPUTime(401, "miner.exe", `C:\Temp\miner.exe`, cpuNS, 4, t0.Add(3*time.Second))
+	if a == nil || a.Kind != AnomalyCPUHigh || a.RateBps < 79 || a.RateBps > 81 {
+		t.Fatalf("expected ~80%% CPU anomaly, got %+v", a)
+	}
+
+	// RecentHighWritePIDs should return active writers sorted by rate
+	now := time.Now()
+	mon.RecordDiskBytes(501, "slow.exe", `C:\slow.exe`, 0, now.Add(-time.Second))
+	mon.RecordDiskBytes(501, "slow.exe", `C:\slow.exe`, 2<<20, now)
+	mon.RecordDiskBytes(502, "fast.exe", `C:\fast.exe`, 0, now.Add(-time.Second))
+	mon.RecordDiskBytes(502, "fast.exe", `C:\fast.exe`, 20<<20, now)
+
+	writers := mon.RecentHighWritePIDs(10 * time.Second)
+	if len(writers) < 2 || writers[0].PID != 502 {
+		t.Fatalf("expected PID 502 as top writer, got %+v", writers)
+	}
+}

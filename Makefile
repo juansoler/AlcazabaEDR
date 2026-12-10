@@ -1,6 +1,6 @@
 .PHONY: all build build-agent build-agent-linux build-agent-windows build-deploy \
         build-server build-ui test test-agent test-server run-docker stop-docker \
-        run-agent run-server run-ui lint generate-proto generate-certs deps clean help
+        run-agent run-server run-ui lint generate-proto generate-certs fetch-yarax deps clean help
 
 # Build commands
 build-agent-linux:
@@ -13,6 +13,10 @@ build-agent-windows:
 build-deploy:
 	go build -ldflags "-s -w" -o deploy/sentinel-agent-windows-amd64.exe ./cmd/agent
 	CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w" -o deploy/sentinel-agent-linux-amd64 ./cmd/agent
+	@if [ -f third_party/yarax/windows-amd64/yara_x_capi.dll ]; then cp third_party/yarax/windows-amd64/yara_x_capi.dll deploy/yara_x_capi.dll; fi
+
+fetch-yarax:
+	./scripts/fetch_yarax.sh amd64 --deploy
 
 build-agent:
 	go build -o bin/sentinel-agent ./cmd/agent

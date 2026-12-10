@@ -464,7 +464,7 @@ func (rm *ResponseManager) DeleteQuarantineRecord(quarantineID string) error {
 // (allow, investigate) do not.
 func ActionRequiresApproval(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "quarantine", "block", "isolate":
+	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "isolate":
 		return true
 	default:
 		return false
@@ -474,9 +474,9 @@ func ActionRequiresApproval(actionType string) bool {
 // AgentActionSupported reports whether the agent implements the action type.
 func AgentActionSupported(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "quarantine", "block", "allow",
+	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "allow",
 		"isolate", "unisolate", "update", "update_rules",
-		"restore_quarantine", "delete_quarantine", "set_policy":
+		"restore_quarantine", "delete_quarantine", "set_policy", "sync_maintenance_windows":
 		return true
 	default:
 		return false

@@ -1,14 +1,16 @@
 import { useState } from 'react';
 import {
   Server, RefreshCw, ShieldAlert, ShieldOff, Terminal as TerminalIcon,
-  ArrowUpCircle, FileCheck2, Wifi, WifiOff, AlertTriangle, Search, Flame
+  ArrowUpCircle, FileCheck2, Wifi, WifiOff, AlertTriangle, Search, Flame, Wrench
 } from 'lucide-react';
-import type { Agent } from '@/lib/types';
+import type { Agent, HostGroup } from '@/lib/types';
 
 export function AgentsView({
   agents,
+  groups = [],
   serverVersion,
   onAgentClick,
+  onManageAgent,
   onIsolate,
   onUnisolate,
   onForceUpdate,
@@ -17,8 +19,10 @@ export function AgentsView({
   actionInProgress
 }: {
   agents: Agent[];
+  groups?: HostGroup[];
   serverVersion?: string;
   onAgentClick: (agent: Agent) => void;
+  onManageAgent: (agent: Agent) => void;
   onIsolate: (hostId: string) => void;
   onUnisolate: (hostId: string) => void;
   onForceUpdate: (hostId: string) => void;
@@ -27,8 +31,12 @@ export function AgentsView({
   actionInProgress: string | null;
 }) {
   const [search, setSearch] = useState('');
+  const [groupFilter, setGroupFilter] = useState('');
 
   const filtered = agents.filter(a => {
+    if (groupFilter && !(a.groups || []).some(g => g.id === groupFilter)) {
+      return false;
+    }
     if (!search.trim()) return true;
     const q = search.toLowerCase();
     return (
@@ -104,15 +112,27 @@ export function AgentsView({
       </div>
 
       {/* Search */}
-      <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex items-center gap-2">
-        <Search className="w-4 h-4 text-slate-400" />
-        <input
-          type="text"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          placeholder="Filtrar por hostname, ID, IP, OS o versión..."
-          className="bg-transparent text-sm flex-1 focus:outline-none"
-        />
+      <div className="bg-slate-900 border border-slate-800 rounded-xl p-3 flex flex-wrap items-center gap-3">
+        <div className="flex items-center gap-2 flex-1 min-w-[200px]">
+          <Search className="w-4 h-4 text-slate-400" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Filtrar por hostname, ID, IP, OS o versión..."
+            className="bg-transparent text-sm flex-1 focus:outline-none"
+          />
+        </div>
+        {groups.length > 0 && (
+          <select
+            value={groupFilter}
+            onChange={(e) => setGroupFilter(e.target.value)}
+            className="bg-slate-950 border border-slate-700 rounded-lg px-2.5 py-1.5 text-xs text-slate-200"
+          >
+            <option value="">Todos los grupos</option>
+            {groups.map(g => <option key={g.id} value={g.id}>{g.name}</option>)}
+          </select>
+        )}
       </div>
 
       <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-5">
@@ -206,10 +226,58 @@ export function AgentsView({
                     Error actualización: {agent.updateError}
                   </div>
                 )}
+
+                {/* Compact Resource Telemetry & Group Badges */}
+                {(agent.memTotalMb ?? 0) > 0 && (
+                  <div className="pt-2 border-t border-slate-800/80 grid grid-cols-3 gap-2 text-[11px]">
+                    <div>
+                      <div className="flex justify-between text-slate-400">
+                        <span>CPU</span><span>{(agent.cpuPercent ?? 0).toFixed(0)}%</span>
+                      </div>
+                      <div className="h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
+                        <div className="h-full bg-emerald-500" style={{ width: `${Math.min(100, agent.cpuPercent ?? 0)}%` }} />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-slate-400">
+                        <span>RAM</span><span>{(agent.memPercent ?? 0).toFixed(0)}%</span>
+                      </div>
+                      <div className="h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
+                        <div className="h-full bg-blue-500" style={{ width: `${Math.min(100, agent.memPercent ?? 0)}%` }} />
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-slate-400">
+                        <span>Disco</span><span>{(agent.diskPercent ?? 0).toFixed(0)}%</span>
+                      </div>
+                      <div className="h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
+                        <div className="h-full bg-amber-500" style={{ width: `${Math.min(100, agent.diskPercent ?? 0)}%` }} />
+                      </div>
+                    </div>
+                  </div>
+                )}
+                {agent.groups && agent.groups.length > 0 && (
+                  <div className="flex flex-wrap gap-1 pt-1">
+                    {agent.groups.map(g => (
+                      <span key={g.id} className="px-2 py-0.5 text-[10px] rounded-full bg-slate-800 text-slate-200 border border-slate-700 flex items-center gap-1">
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: g.color || '#10b981' }} />
+                        {g.name}
+                      </span>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Remote Control Actions */}
               <div className="p-3 border-t border-slate-800 grid grid-cols-2 gap-2">
+                <button
+                  onClick={() => onManageAgent(agent)}
+                  className="col-span-2 flex items-center justify-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white transition-colors"
+                  title="Abrir panel de gestión: Recursos, Apps, Servicios, Parches, Energía"
+                >
+                  <Wrench className="w-3.5 h-3.5" />
+                  Gestionar Equipo (Apps / Recursos / Servicios)
+                </button>
                 <button
                   onClick={() => onForceUpdate(agent.hostId)}
                   disabled={!isStream || isUpdating}

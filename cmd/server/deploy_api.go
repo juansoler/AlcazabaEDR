@@ -97,17 +97,19 @@ func (d *DeployServer) SetupRoutes(router *gin.RouterGroup) {
 	router.GET("/deploy/agent.ps1", d.GetWindowsScript)
 	router.GET("/deploy/agent.sh", d.GetLinuxScript)
 	router.GET("/deploy/download/:platform", d.DownloadBinary)
+	router.GET("/deploy/lib/windows", d.DownloadYaraXLib)
 	router.GET("/deploy/certs/:name", d.DownloadCert)
 }
 
 // scriptData is the template context for install scripts.
 type scriptData struct {
-	ServerURL  string // e.g. http://192.168.1.5:8080
-	APIKey     string // key used by the installer for downloads
-	GRPCAddr   string // host:port agents connect to
-	TLSEnabled bool
-	Version    string
-	Checksums  Checksums
+	ServerURL          string // e.g. http://192.168.1.5:8080
+	APIKey             string // key used by the installer for downloads
+	GRPCAddr           string // host:port agents connect to
+	TLSEnabled         bool
+	Version            string
+	Checksums          Checksums
+	YaraXWindowsSHA256 string
 }
 
 // buildScriptData derives the script context from the incoming request so
@@ -128,13 +130,20 @@ func (d *DeployServer) buildScriptData(c *gin.Context) scriptData {
 		apiKey = c.Query("api_key")
 	}
 
+	var yaraXSHA string
+	if dllData, err := os.ReadFile(filepath.Join(d.deployDir, "yara_x_capi.dll")); err == nil {
+		digest := sha256.Sum256(dllData)
+		yaraXSHA = hex.EncodeToString(digest[:])
+	}
+
 	return scriptData{
-		ServerURL:  fmt.Sprintf("%s://%s", scheme, host),
-		APIKey:     apiKey,
-		GRPCAddr:   fmt.Sprintf("%s:%s", hostname, d.grpcPort),
-		TLSEnabled: d.tlsEnabled,
-		Version:    version,
-		Checksums:  d.computeChecksums(),
+		ServerURL:          fmt.Sprintf("%s://%s", scheme, host),
+		APIKey:             apiKey,
+		GRPCAddr:           fmt.Sprintf("%s:%s", hostname, d.grpcPort),
+		TLSEnabled:         d.tlsEnabled,
+		Version:            version,
+		Checksums:          d.computeChecksums(),
+		YaraXWindowsSHA256: yaraXSHA,
 	}
 }
 
@@ -174,6 +183,23 @@ func (d *DeployServer) DownloadBinary(c *gin.Context) {
 	}
 
 	log.Printf("DEPLOY: agent binary (%s) downloaded by %s", platform, c.ClientIP())
+	c.FileAttachment(path, file)
+}
+
+// DownloadYaraXLib serves the precompiled YARA-X C-API DLL for Windows agents.
+func (d *DeployServer) DownloadYaraXLib(c *gin.Context) {
+	const file = "yara_x_capi.dll"
+	path := filepath.Join(d.deployDir, file)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{
+			"error": "yara_x_capi.dll not available on this server",
+		})
+		return
+	}
+	digest := sha256.Sum256(data)
+	c.Header("X-File-SHA256", hex.EncodeToString(digest[:]))
+	log.Printf("DEPLOY: YARA-X runtime (%s) downloaded by %s", file, c.ClientIP())
 	c.FileAttachment(path, file)
 }
 
@@ -233,6 +259,7 @@ $ApiKey    = "{{.APIKey}}"
 $GrpcAddr  = "{{.GRPCAddr}}"
 $TlsOn     = {{if .TLSEnabled}}$true{{else}}$false{{end}}
 $ExpectedSHA256 = "{{.Checksums.Binaries.Windows.SHA256}}"
+$YaraXSHA256    = "{{.YaraXWindowsSHA256}}"
 $InstallDir = "$env:ProgramFiles\SentinelEDR"
 $CertDir    = "$InstallDir\certs"
 $Headers    = @{ "X-API-Key" = $ApiKey }
@@ -289,6 +316,19 @@ if ($downloaded.Hash.ToLower() -ne $expected.ToLower()) {
     exit 1
 }
 Write-Host "[2b/6] Checksum OK"
+
+# 2c. Download YARA-X native runtime DLL when available on server
+if ($YaraXSHA256 -ne "") {
+    Write-Host "[2c/6] Downloading YARA-X runtime (yara_x_capi.dll)..."
+    Invoke-WebRequest -Uri "$Server/api/v1/deploy/lib/windows" -Headers $Headers -OutFile "$InstallDir\yara_x_capi.dll"
+    $dllHash = (Get-FileHash -Path "$InstallDir\yara_x_capi.dll" -Algorithm SHA256).Hash.ToLower()
+    if ($dllHash -ne $YaraXSHA256.ToLower()) {
+        Remove-Item -Force "$InstallDir\yara_x_capi.dll" -ErrorAction SilentlyContinue
+        Write-Error "yara_x_capi.dll checksum mismatch. Expected $YaraXSHA256, got $dllHash. Aborting installation."
+        exit 1
+    }
+    Write-Host "[2c/6] YARA-X runtime OK"
+}
 
 # 3. Download certificates (mTLS)
 if ($TlsOn) {

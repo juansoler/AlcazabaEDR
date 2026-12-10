@@ -3,10 +3,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, Activity, AlertTriangle, Server, History, Settings,
-  RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX
+  RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
+  Package, Cpu, CalendarClock
 } from 'lucide-react';
 import type {
-  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats,
+  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats, HostGroup,
   Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus
 } from '@/lib/types';
 import {
@@ -22,19 +23,24 @@ import { EventsView } from '@/components/EventsView';
 import { QuarantineView } from '@/components/QuarantineView';
 import { DeployView } from '@/components/DeployView';
 import { SettingsView } from '@/components/SettingsView';
+import { SoftwareView } from '@/components/SoftwareView';
+import { FleetResourcesView } from '@/components/FleetResourcesView';
+import { MaintenanceWindowsView } from '@/components/MaintenanceWindowsView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
 import { ConsoleModal } from '@/components/modals/ConsoleModal';
+import { EndpointManageModal } from '@/components/modals/EndpointManageModal';
 
 export default function SentinelDashboard() {
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // Estado de datos
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
   const [agents, setAgents] = useState<Agent[]>([]);
+  const [groups, setGroups] = useState<HostGroup[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
   const [events, setEvents] = useState<SecurityEvent[]>([]);
   const [quarantine, setQuarantine] = useState<QuarantineRecord[]>([]);
@@ -48,6 +54,7 @@ export default function SentinelDashboard() {
   const [selectedAlert, setSelectedAlert] = useState<Alert | null>(null);
   const [selectedEvent, setSelectedEvent] = useState<SecurityEvent | null>(null);
   const [consoleAgent, setConsoleAgent] = useState<Agent | null>(null);
+  const [manageAgent, setManageAgent] = useState<Agent | null>(null);
   const [pendingAction, setPendingAction] = useState<PendingActionRequest | null>(null);
 
   // Estado de filtros
@@ -152,6 +159,10 @@ export default function SentinelDashboard() {
                 fetchQuarantine();
               } else if (kind === 'policy_updated') {
                 fetchSystemStatus();
+              } else if (kind === 'fleet_job_updated') {
+                if (msg.payload.status === 'completed' || msg.payload.status === 'failed' || msg.payload.status === 'partial') {
+                  addNotification(`Trabajo de software ${msg.payload.job_id}: ${msg.payload.status}`, msg.payload.status === 'completed' ? 'success' : 'warning');
+                }
               }
             }
           } catch {
@@ -181,6 +192,7 @@ export default function SentinelDashboard() {
         fetchStats(),
         fetchSystemStatus(),
         fetchAgents(),
+        fetchGroups(),
         fetchAlerts(),
         fetchEvents(),
         fetchQuarantine(),
@@ -225,6 +237,18 @@ export default function SentinelDashboard() {
       }
     } catch (error) {
       console.error('Error fetching agents:', error);
+    }
+  };
+
+  const fetchGroups = async () => {
+    try {
+      const response = await apiFetch('/fleet/groups');
+      if (response.ok) {
+        const data = await response.json();
+        setGroups(data.groups || []);
+      }
+    } catch (error) {
+      console.error('Error fetching groups:', error);
     }
   };
 
@@ -705,6 +729,9 @@ export default function SentinelDashboard() {
               { id: 'dashboard', icon: LayoutDashboard, label: 'Dashboard' },
               { id: 'alerts', icon: AlertTriangle, label: 'Alertas' },
               { id: 'agents', icon: Server, label: 'Agentes' },
+              { id: 'apps', icon: Package, label: 'Gestión de Apps' },
+              { id: 'fleet', icon: Cpu, label: 'Grupos y Recursos' },
+              { id: 'preavisos', icon: CalendarClock, label: 'Preavisos y UEBA' },
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
               { id: 'deploy', icon: Rocket, label: 'Desplegar' },
@@ -798,8 +825,10 @@ export default function SentinelDashboard() {
           {activeTab === 'agents' && (
             <AgentsView
               agents={agents}
+              groups={groups}
               serverVersion={systemStatus?.serverVersion || stats?.serverVersion}
               onAgentClick={setConsoleAgent}
+              onManageAgent={setManageAgent}
               onIsolate={isolateHost}
               onUnisolate={unisolateHost}
               onForceUpdate={forceUpdateAgent}
@@ -809,6 +838,30 @@ export default function SentinelDashboard() {
                 setActiveTab('alerts');
               }}
               actionInProgress={actionInProgress}
+            />
+          )}
+
+          {/* APPS */}
+          {activeTab === 'apps' && (
+            <SoftwareView
+              agents={agents}
+              groups={groups}
+              onNotify={addNotification}
+            />
+          )}
+
+          {/* FLEET GROUPS & RESOURCES */}
+          {activeTab === 'fleet' && (
+            <FleetResourcesView
+              agents={agents}
+              groups={groups}
+              onGroupsChanged={() => {
+                fetchGroups();
+                fetchAgents();
+              }}
+              onManageAgent={setManageAgent}
+              onGoToApps={() => setActiveTab('apps')}
+              onNotify={addNotification}
             />
           )}
 
@@ -836,6 +889,11 @@ export default function SentinelDashboard() {
           {/* DEPLOY */}
           {activeTab === 'deploy' && (
             <DeployView agents={agents} />
+          )}
+
+          {/* PREAVISOS Y UEBA */}
+          {activeTab === 'preavisos' && (
+            <MaintenanceWindowsView agents={agents} />
           )}
 
           {/* SETTINGS */}
@@ -896,6 +954,16 @@ export default function SentinelDashboard() {
         <ConsoleModal
           agent={consoleAgent}
           onClose={() => setConsoleAgent(null)}
+        />
+      )}
+
+      {/* Endpoint Manage Modal */}
+      {manageAgent && (
+        <EndpointManageModal
+          agent={manageAgent}
+          onClose={() => setManageAgent(null)}
+          onQuickAction={setPendingAction}
+          onNotify={addNotification}
         />
       )}
     </div>

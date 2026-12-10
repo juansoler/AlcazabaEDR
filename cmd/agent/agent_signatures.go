@@ -26,7 +26,7 @@ import (
 
 var (
 	scannerMu     sync.RWMutex
-	activeScanner *scanner.RuleScanner
+	activeScanner scanner.RuleEngine
 
 	yaraScannedMu sync.Mutex
 	yaraScanned   = make(map[string]time.Time)
@@ -44,16 +44,22 @@ func initLocalSignatures() {
 	rulesDir := filepath.Join(stateDirectory(), "rules")
 	meta := readBundleMeta(filepath.Join(rulesDir, "bundle.json"))
 
-	sc := scanner.NewRuleScanner(32 << 20)
+	sc := scanner.NewEngine(32 << 20)
+	globalState.SetYARAEngine(sc.EngineName())
 	loaded, _, err := sc.LoadDir(rulesDir)
 	if err != nil || loaded == 0 {
+		_ = sc.Close()
 		globalState.SetSignatureInfo(0, meta.SHA256, meta.Verified, "empty", "")
 		return
 	}
 
 	scannerMu.Lock()
+	old := activeScanner
 	activeScanner = sc
 	scannerMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 
 	globalState.SetSignatureInfo(loaded, meta.SHA256, meta.Verified, "ready", "")
 	if loaded > 0 {
@@ -63,7 +69,7 @@ func initLocalSignatures() {
 			sweepRecentWatchedFiles(context.Background())
 		}()
 	}
-	log.Printf("signatures: loaded %d cached YARA rules from %s", loaded, rulesDir)
+	log.Printf("signatures: loaded %d cached YARA rules from %s (engine=%s)", loaded, rulesDir, sc.EngineName())
 }
 
 func startSignatureSyncLoop(ctx context.Context) {
@@ -217,9 +223,20 @@ func syncSignaturesNow(ctx context.Context, baseURL, apiKey string) (int, string
 		return 0, "", err
 	}
 
-	sc := scanner.NewRuleScanner(32 << 20)
+	if runtime.GOOS == "windows" {
+		probe := scanner.NewEngine(32 << 20)
+		engName := probe.EngineName()
+		_ = probe.Close()
+		if engName != "yara-x" {
+			ensureYaraXRuntime(ctx, baseURL, apiKey)
+		}
+	}
+
+	sc := scanner.NewEngine(32 << 20)
+	globalState.SetYARAEngine(sc.EngineName())
 	loaded, skipped, err := sc.LoadDir(tmpDir)
 	if err != nil {
+		_ = sc.Close()
 		_ = os.RemoveAll(tmpDir)
 		globalState.SetSignatureInfo(snap.YARARuleCount, "", false, "error", err.Error())
 		return 0, "", err
@@ -237,6 +254,7 @@ func syncSignaturesNow(ctx context.Context, baseURL, apiKey string) (int, string
 
 	_ = os.RemoveAll(rulesDir)
 	if err := os.Rename(tmpDir, rulesDir); err != nil {
+		_ = sc.Close()
 		_ = os.RemoveAll(tmpDir)
 		globalState.SetSignatureInfo(snap.YARARuleCount, "", false, "error", err.Error())
 		return 0, "", err
@@ -244,11 +262,15 @@ func syncSignaturesNow(ctx context.Context, baseURL, apiKey string) (int, string
 
 	scannerMu.Lock()
 	wasEmpty := activeScanner == nil || !activeScanner.Enabled()
+	old := activeScanner
 	activeScanner = sc
 	scannerMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
 
 	globalState.SetSignatureInfo(loaded, actualSHA, verified, "up_to_date", "")
-	log.Printf("signatures: synced %d YARA rules (skipped %d) sha256=%s", loaded, skipped, actualSHA[:12])
+	log.Printf("signatures: synced %d YARA rules (skipped %d) engine=%s sha256=%s", loaded, skipped, sc.EngineName(), actualSHA[:12])
 	if wasEmpty && loaded > 0 {
 		go sweepRecentWatchedFiles(context.Background())
 	}
@@ -468,4 +490,68 @@ func yaraMatchSeverity(m scanner.Match) string {
 		}
 	}
 	return "high"
+}
+
+// ensureYaraXRuntime downloads yara_x_capi.dll from the server on Windows when
+// the agent does not already have it locally, enabling automatic upgrade to
+// YARA-X without reinstalling the agent binary.
+func ensureYaraXRuntime(ctx context.Context, baseURL, apiKey string) {
+	if runtime.GOOS != "windows" || baseURL == "" || apiKey == "" {
+		return
+	}
+	pref := strings.ToLower(strings.TrimSpace(os.Getenv("SENTINEL_YARA_ENGINE")))
+	if pref == "purego" || pref == "pure-go" {
+		return
+	}
+
+	dest := filepath.Join(stateDirectory(), "lib", "yara_x_capi.dll")
+	if info, err := os.Stat(dest); err == nil && info.Size() > 0 {
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		return
+	}
+
+	url := strings.TrimRight(baseURL, "/") + "/api/v1/deploy/lib/windows"
+	reqCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, url, nil)
+	if err != nil {
+		return
+	}
+	req.Header.Set("X-API-Key", apiKey)
+	resp, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	if err != nil || resp.StatusCode != http.StatusOK {
+		if resp != nil {
+			resp.Body.Close()
+		}
+		return
+	}
+	defer resp.Body.Close()
+
+	tmp := dest + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
+		return
+	}
+	h := sha256.New()
+	_, copyErr := io.Copy(io.MultiWriter(f, h), io.LimitReader(resp.Body, 64<<20))
+	closeErr := f.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+
+	actualSHA := hex.EncodeToString(h.Sum(nil))
+	if expectedSHA := strings.ToLower(strings.TrimSpace(resp.Header.Get("X-File-SHA256"))); expectedSHA != "" && expectedSHA != actualSHA {
+		_ = os.Remove(tmp)
+		log.Printf("signatures: yara_x_capi.dll SHA-256 mismatch: got %s, want %s", actualSHA, expectedSHA)
+		return
+	}
+
+	if err := os.Rename(tmp, dest); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	log.Printf("signatures: downloaded yara_x_capi.dll (%s)", actualSHA[:12])
 }

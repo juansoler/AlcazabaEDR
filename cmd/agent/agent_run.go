@@ -80,6 +80,7 @@ func runAgent(hooks agentHooks) {
 	hostID := loadAgentID()
 	initAgentState(hostID)
 	initLocalSignatures()
+	initLocalMaintenanceWindows()
 	hooks.agentID(hostID)
 
 	creds, err := loadTransportCredentials()

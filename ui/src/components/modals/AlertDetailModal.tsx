@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import {
   Bell, AlertTriangle, Info, Shield, Radar as RadarIcon, X,
-  Skull, FileLock, Ban, ShieldAlert, ShieldCheck, CheckCircle2, RefreshCw
+  Skull, FileLock, Ban, ShieldAlert, ShieldCheck, CheckCircle2, RefreshCw,
+  Copy, Check, PauseCircle, PlayCircle, CalendarClock
 } from 'lucide-react';
 import type { Alert, PendingActionRequest } from '@/lib/types';
-import { formatTimestamp } from '@/lib/utils';
+import { createMaintenanceWindow } from '@/lib/api';
+import { copyToClipboard, formatAlertForAI, formatTimestamp } from '@/lib/utils';
 import { extractAlertTargets } from '../AlertRow';
 
 export function AlertDetailModal({
@@ -21,8 +23,50 @@ export function AlertDetailModal({
   actionInProgress: string | null;
 }) {
   const [activeTab, setActiveTab] = useState<'details' | 'actions' | 'mitre'>('details');
+  const [copiedForAI, setCopiedForAI] = useState(false);
+  const [preavisoMsg, setPreavisoMsg] = useState<string | null>(null);
   const { pid, processName, filePath, remoteIp } = extractAlertTargets(alert);
   const isResolved = alert.status && alert.status !== 'new';
+  const ed = (alert.eventData || {}) as Record<string, unknown>;
+  const isBehaviorAlert = Boolean(ed.behavior_kind) || (alert.ruleId || '').startsWith('behavior/');
+
+  const handleResumeAndPreaviso = async () => {
+    try {
+      const nowSec = Math.floor(Date.now() / 1000);
+      await createMaintenanceWindow({
+        host_id: alert.hostId,
+        name: `Preaviso rápido: ${processName || 'proceso'}`,
+        process_path: String(ed.path || filePath || processName || ''),
+        expected_sha256: String(ed.sha256 || ''),
+        starts_at: nowSec - 60,
+        ends_at: nowSec + 4 * 3600,
+        max_cpu_percent: 95,
+        max_disk_mbps: 500,
+      });
+      setPreavisoMsg('Preaviso de 4h creado');
+      if (pid) {
+        onRequestAction({
+          alertId: alert.id,
+          actionType: 'resume',
+          targetId: pid,
+          targetType: 'process',
+          hostId: alert.hostId,
+          processName,
+          ruleTitle: alert.ruleTitle,
+        });
+      }
+    } catch (e) {
+      setPreavisoMsg(e instanceof Error ? e.message : 'Error creando preaviso');
+    }
+  };
+
+  const handleCopyForAI = async () => {
+    const copied = await copyToClipboard(formatAlertForAI(alert));
+    if (copied) {
+      setCopiedForAI(true);
+      setTimeout(() => setCopiedForAI(false), 2000);
+    }
+  };
 
   return (
     <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4">
@@ -89,6 +133,56 @@ export function AlertDetailModal({
                 Terminar Proceso (PID {pid})
               </button>
             )}
+            {pid && (
+              <>
+                <button
+                  onClick={() =>
+                    onRequestAction({
+                      alertId: alert.id,
+                      actionType: 'suspend',
+                      targetId: pid,
+                      targetType: 'process',
+                      hostId: alert.hostId,
+                      processName,
+                      ruleTitle: alert.ruleTitle,
+                    })
+                  }
+                  disabled={actionInProgress !== null}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-600 hover:bg-amber-700 text-white flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <PauseCircle className="w-3.5 h-3.5" />
+                  Congelar
+                </button>
+                <button
+                  onClick={() =>
+                    onRequestAction({
+                      alertId: alert.id,
+                      actionType: 'resume',
+                      targetId: pid,
+                      targetType: 'process',
+                      hostId: alert.hostId,
+                      processName,
+                      ruleTitle: alert.ruleTitle,
+                    })
+                  }
+                  disabled={actionInProgress !== null}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-700 hover:bg-emerald-800 text-white flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <PlayCircle className="w-3.5 h-3.5" />
+                  Reanudar
+                </button>
+                {(ed.path || filePath || processName) && (
+                  <button
+                    onClick={handleResumeAndPreaviso}
+                    disabled={actionInProgress !== null}
+                    className="px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-600 hover:bg-indigo-700 text-white flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <CalendarClock className="w-3.5 h-3.5" />
+                    Reanudar y crear preaviso
+                  </button>
+                )}
+              </>
+            )}
             {filePath && (
               <button
                 onClick={() =>
@@ -147,16 +241,39 @@ export function AlertDetailModal({
               <ShieldAlert className="w-3.5 h-3.5" />
               Aislar Host
             </button>
+            {preavisoMsg && (
+              <span className="px-2.5 py-1 rounded text-xs bg-indigo-500/20 text-indigo-300 border border-indigo-500/30">
+                {preavisoMsg}
+              </span>
+            )}
           </div>
-          {!isResolved && (
+          <div className="flex flex-wrap items-center gap-2">
             <button
-              onClick={() => onUpdateStatus([alert.id], 'resolved', 'Resuelta manualmente por operador')}
-              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5"
+              onClick={handleCopyForAI}
+              className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5 transition-colors"
             >
-              <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-              Marcar resuelta
+              {copiedForAI ? (
+                <>
+                  <Check className="w-3.5 h-3.5 text-emerald-400" />
+                  Copiado para IA
+                </>
+              ) : (
+                <>
+                  <Copy className="w-3.5 h-3.5 text-sky-400" />
+                  Copiar para preguntar a un agente de IA
+                </>
+              )}
             </button>
-          )}
+            {!isResolved && (
+              <button
+                onClick={() => onUpdateStatus([alert.id], 'resolved', 'Resuelta manualmente por operador')}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 flex items-center gap-1.5"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                Marcar resuelta
+              </button>
+            )}
+          </div>
         </div>
 
         {/* Tabs */}
@@ -205,6 +322,11 @@ export function AlertDetailModal({
 }
 
 function AlertDetailsContent({ alert }: { alert: Alert }) {
+  const ed = (alert.eventData || {}) as Record<string, unknown>;
+  const isBehavior = Boolean(ed.behavior_kind) || (alert.ruleId || '').startsWith('behavior/');
+  const samplePaths = Array.isArray(ed.sample_paths) ? (ed.sample_paths as string[]) : [];
+  const reasons = Array.isArray(ed.reasons) ? (ed.reasons as string[]) : [];
+
   return (
     <div className="space-y-6">
       {/* Description */}
@@ -212,6 +334,56 @@ function AlertDetailsContent({ alert }: { alert: Alert }) {
         <h3 className="text-sm font-medium text-slate-400 mb-2">Descripción</h3>
         <p className="text-white">{alert.description}</p>
       </div>
+
+      {/* Behavioral / Anti-Ransomware Evidence */}
+      {isBehavior && (
+        <div className="bg-amber-950/25 border border-amber-500/30 rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-amber-300">Evidencia Anti-Ransomware / Comportamiento</h3>
+            {Boolean(ed.auto_suspended) && (
+              <span className="px-2 py-0.5 rounded text-xs font-medium bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                Proceso Auto-Congelado
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+            <div className="bg-slate-900/60 rounded p-2.5">
+              <div className="text-slate-400">Score Compuesto</div>
+              <div className="text-base font-bold text-amber-400">{String(ed.risk_score ?? alert.score ?? '-')}</div>
+            </div>
+            <div className="bg-slate-900/60 rounded p-2.5">
+              <div className="text-slate-400">Archivos Afectados</div>
+              <div className="text-base font-bold text-white">{String(ed.files_affected ?? 0)}</div>
+            </div>
+            <div className="bg-slate-900/60 rounded p-2.5">
+              <div className="text-slate-400">Carpetas Tocadas</div>
+              <div className="text-base font-bold text-white">{String(ed.dirs_affected ?? 0)}</div>
+            </div>
+            <div className="bg-slate-900/60 rounded p-2.5">
+              <div className="text-slate-400">Δ Entropía Media</div>
+              <div className="text-base font-bold text-rose-400">
+                {typeof ed.avg_entropy_delta === 'number' ? `+${ed.avg_entropy_delta.toFixed(2)}` : '-'}
+              </div>
+            </div>
+          </div>
+          {reasons.length > 0 && (
+            <div>
+              <div className="text-xs text-slate-400 mb-1">Factores detectados:</div>
+              <ul className="text-xs text-slate-200 list-disc list-inside space-y-0.5">
+                {reasons.map((r, i) => <li key={i}>{r}</li>)}
+              </ul>
+            </div>
+          )}
+          {samplePaths.length > 0 && (
+            <div>
+              <div className="text-xs text-slate-400 mb-1">Muestras de archivos:</div>
+              <div className="text-xs font-mono text-slate-300 bg-slate-900/70 rounded p-2 space-y-0.5">
+                {samplePaths.map((p, i) => <div key={i} className="truncate">{p}</div>)}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Scoring */}
       {alert.score !== undefined && (

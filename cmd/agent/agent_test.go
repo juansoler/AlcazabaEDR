@@ -330,3 +330,40 @@ func TestPumpEvents_StopsWithContext(t *testing.T) {
 		t.Fatal("pumpEvents did not stop when the context was cancelled")
 	}
 }
+
+func TestExecuteAction_SysmgmtDryRunAndValidation(t *testing.T) {
+	redirectState(t)
+	globalState.mu.Lock()
+	globalState.hostID = "host-rmm-1"
+	globalState.mu.Unlock()
+
+	newActions := []string{
+		"system_resources",
+		"software_install",
+		"software_update",
+		"software_uninstall",
+		"list_services",
+		"service_control",
+		"check_os_updates",
+		"apply_os_updates",
+		"power_control",
+	}
+	for _, act := range newActions {
+		res := executeAction(&pb.Action{ActionType: act, DryRun: true})
+		if !res.Success || !strings.Contains(res.Message, "dry run") {
+			t.Errorf("dry_run %s failed: %+v", act, res)
+		}
+	}
+
+	// Missing software payload must fail
+	if res := executeAction(&pb.Action{ActionType: "software_install"}); res.Success {
+		t.Errorf("expected failure for missing software parameters")
+	}
+	// Protected service stop must fail
+	if res := executeAction(&pb.Action{
+		ActionType: "service_control",
+		Parameters: []byte(`{"service_name":"sentinel-agent","service_action":"stop"}`),
+	}); res.Success {
+		t.Errorf("expected failure stopping protected service")
+	}
+}

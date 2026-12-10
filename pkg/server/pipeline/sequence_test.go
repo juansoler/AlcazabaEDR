@@ -76,3 +76,34 @@ func TestSequenceCorrelator_OfficeShellNetworkAndDropperExec(t *testing.T) {
 		t.Fatalf("expected seq-dropper-exec, got %+v", dropMatches)
 	}
 }
+
+func TestSequenceCorrelator_RansomwarePrecursor(t *testing.T) {
+	sc := NewSequenceCorrelator()
+	base := time.Now()
+
+	sc.Evaluate(&NormalizedEvent{
+		ID:        "p-vss",
+		HostID:    "host-ransom",
+		Type:      EventTypeProcess,
+		Timestamp: base,
+		Process: &ProcessInfo{
+			PID:         401,
+			Name:        "vssadmin.exe",
+			CommandLine: "vssadmin.exe delete shadows /all /quiet",
+		},
+	})
+
+	matches := sc.Evaluate(&NormalizedEvent{
+		ID:        "beh-1",
+		HostID:    "host-ransom",
+		Type:      EventTypeHash,
+		Timestamp: base.Add(20 * time.Second),
+		Hash: &HashInfo{
+			FilePath:    `C:\Temp\evil.exe`,
+			ProcessName: `beh:{"kind":"entropy_burst","pid":402,"risk_score":85}`,
+		},
+	})
+	if len(matches) != 1 || matches[0].RuleID != "seq-ransomware-precursor" {
+		t.Fatalf("expected seq-ransomware-precursor, got %+v", matches)
+	}
+}

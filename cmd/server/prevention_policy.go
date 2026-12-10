@@ -40,6 +40,7 @@ type PreventionController struct {
 	recentTargets   map[string]time.Time
 	autoQuarantined atomic.Int64
 	autoTerminated  atomic.Int64
+	autoSuspended   atomic.Int64
 }
 
 func NewPreventionController(dataDir string) *PreventionController {
@@ -119,6 +120,7 @@ func (p *PreventionController) Stats() map[string]interface{} {
 		"updated_at":       updatedAt,
 		"auto_quarantined": p.autoQuarantined.Load(),
 		"auto_terminated":  p.autoTerminated.Load(),
+		"auto_suspended":   p.autoSuspended.Load(),
 	}
 }
 
@@ -362,7 +364,53 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		return false
 	}
 
-	// 2. Strict containment mode: also auto-terminate critical behavioral/Sigma alerts on non-protected executables.
+	// 2. Behavioral / Anti-ransomware tiered containment (score 65-84 => suspend; >=85 or canary => terminate + quarantine [+ isolate in strict]).
+	isBehaviorOrPrecursor := strings.HasPrefix(strings.ToLower(alert.RuleID), "behavior/") ||
+		strings.EqualFold(alert.RuleID, "seq-ransomware-precursor")
+	if isBehaviorOrPrecursor {
+		alreadySuspended := false
+		if alert.EventData != nil {
+			if v, ok := alert.EventData["auto_suspended"].(bool); ok && v {
+				alreadySuspended = true
+			}
+		}
+		isCanary := strings.EqualFold(alert.RuleID, "behavior/canary_hit")
+		score := alert.Score
+		if score >= 85 || isCanary {
+			acted := false
+			if pidStr != "" && !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
+				if rs.prevention.reserveAutoTarget(alert.HostID, "beh_term:"+pidStr) {
+					quarImage := filePath != "" && !isProtectedAutoQuarantinePath(filePath)
+					if rs.dispatchAutoAction(alert, "terminate", pidStr, "process", filePath, quarImage) {
+						rs.prevention.autoTerminated.Add(1)
+						if quarImage {
+							rs.prevention.autoQuarantined.Add(1)
+						}
+						acted = true
+					}
+				}
+			}
+			if mode == PreventionStrictContainment && rs.prevention.reserveAutoTarget(alert.HostID, "isolate:"+alert.HostID) {
+				if rs.dispatchAutoAction(alert, "isolate", alert.HostID, "host", "", false) {
+					acted = true
+				}
+			}
+			if acted {
+				return true
+			}
+		} else if score >= 65 && pidStr != "" && !alreadySuspended {
+			if !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
+				if rs.prevention.reserveAutoTarget(alert.HostID, "beh_susp:"+pidStr) {
+					if rs.dispatchAutoAction(alert, "suspend", pidStr, "process", filePath, false) {
+						rs.prevention.autoSuspended.Add(1)
+						return true
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Strict containment mode: also auto-terminate critical behavioral/Sigma alerts on non-protected executables.
 	if mode == PreventionStrictContainment && strings.EqualFold(alert.Severity, "critical") && pidStr != "" {
 		if isProtectedAutoTerminateProcess(procName) || isProtectedAutoTerminateProcess(filePath) {
 			return false

@@ -160,3 +160,52 @@ func TestBuildScriptDataStripsPort(t *testing.T) {
 		t.Errorf("ServerURL = %q, want http://server.local:8080", data.ServerURL)
 	}
 }
+
+func TestDownloadYaraXLibAndScriptBlock(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+	d := NewDeployServer(dir, "certs", "50051", true)
+
+	// Missing DLL -> 404
+	r := gin.New()
+	api := r.Group("/api/v1")
+	d.SetupRoutes(api)
+
+	reqMissing := httptest.NewRequest("GET", "/api/v1/deploy/lib/windows", nil)
+	wMissing := httptest.NewRecorder()
+	r.ServeHTTP(wMissing, reqMissing)
+	if wMissing.Code != 404 {
+		t.Fatalf("missing DLL status = %d, want 404", wMissing.Code)
+	}
+
+	// Present DLL -> 200 with X-File-SHA256 and script includes download block
+	payload := []byte("fake-dll-bytes")
+	if err := os.WriteFile(filepath.Join(dir, "yara_x_capi.dll"), payload, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	reqOK := httptest.NewRequest("GET", "/api/v1/deploy/lib/windows", nil)
+	wOK := httptest.NewRecorder()
+	r.ServeHTTP(wOK, reqOK)
+	if wOK.Code != 200 {
+		t.Fatalf("present DLL status = %d, want 200", wOK.Code)
+	}
+	wantSum := sha256.Sum256(payload)
+	if got := wOK.Header().Get("X-File-SHA256"); got != hex.EncodeToString(wantSum[:]) {
+		t.Fatalf("X-File-SHA256 = %q, want %q", got, hex.EncodeToString(wantSum[:]))
+	}
+
+	reqScript := httptest.NewRequest("GET", "/api/v1/deploy/agent.ps1?api_key=k", nil)
+	reqScript.Host = "192.168.1.5:8080"
+	wScript := httptest.NewRecorder()
+	r.ServeHTTP(wScript, reqScript)
+	if wScript.Code != 200 {
+		t.Fatalf("script status = %d, want 200", wScript.Code)
+	}
+	body := wScript.Body.String()
+	if !strings.Contains(body, `$YaraXSHA256    = "`+hex.EncodeToString(wantSum[:])+`"`) {
+		t.Errorf("windows install script missing populated $YaraXSHA256")
+	}
+	if !strings.Contains(body, `/api/v1/deploy/lib/windows`) {
+		t.Errorf("windows install script missing /api/v1/deploy/lib/windows")
+	}
+}

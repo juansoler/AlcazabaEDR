@@ -21,11 +21,14 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/reflection"
 
+	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enrichment"
+	"sentinel/pkg/server/fleet"
 	"sentinel/pkg/server/ingest"
+	"sentinel/pkg/server/maintenance"
 	"sentinel/pkg/server/notify"
 	"sentinel/pkg/server/pipeline"
 	"sentinel/pkg/server/reputation"
@@ -378,6 +381,17 @@ func main() {
 	}
 	server.onAlert = onAlertFn
 
+	maintenanceMgr := maintenance.NewManager(pgClient, "data")
+	maintenanceServer := NewMaintenanceServer(maintenanceMgr, streamManager, wsHub)
+	server.maintenanceServer = maintenanceServer
+
+	var uebaStore pipeline.UEBAStore
+	if pgClient != nil {
+		uebaStore = postgresUEBAStore{pg: pgClient}
+	}
+	uebaEngine := pipeline.NewUEBAEngine(pipeline.DefaultUEBAConfig(), "data", uebaStore)
+	server.uebaServer = NewUEBAServer(uebaEngine)
+
 	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsHub, detection.DefaultAlertServiceOptions())
 	ingestService, err := ingest.New(eventPipeline, detectionEngine, alertService, eventWriter, ingest.Options{
 		EventTimeout:       cfg.EventTimeout,
@@ -385,6 +399,15 @@ func main() {
 		SeverityFor:        eventPipeline.SeverityFor,
 		OnAlert:            onAlertFn,
 		SequenceCorrelator: pipeline.NewSequenceCorrelator(),
+		UEBA:               uebaEngine,
+		IsInMaintenanceWindow: func(hostID, processPath string, ts time.Time) bool {
+			_, ok := maintenanceMgr.MatchForHost(common.WindowMatchInput{
+				HostID:      hostID,
+				ProcessPath: processPath,
+				Now:         ts,
+			})
+			return ok
+		},
 	})
 	if err != nil {
 		log.Fatalf("Failed to build the ingest service: %v", err)
@@ -447,6 +470,18 @@ func main() {
 	// Agent deployment endpoints (install scripts, binaries, certs)
 	deployServer := NewDeployServer(cfg.DeployDir, cfg.MTLSCertDir, cfg.GRPCPort, tlsEnabled)
 
+	// Fleet & RMM manager (groups, software catalog, jobs, policies, resource history)
+	fleetMgr := fleet.NewManager("data")
+	fleetServer := NewFleetServer(fleetMgr, server, responseServer, wsHub, apiKey)
+	responseServer.onFleetActionResult = fleetServer.HandleActionResult
+	responseServer.onInventoryCollected = fleetServer.RecordInventoryAndEvaluate
+	server.onHeartbeat = fleetMgr.RecordResourceSample
+
+	server.onStreamConnected = func(hostID string) {
+		fleetServer.DispatchQueuedJobsForHost(hostID)
+		maintenanceServer.SyncHost(hostID)
+	}
+
 	server.sysStatus = &SystemStatusProvider{
 		startedAt:             time.Now(),
 		tlsEnabled:            tlsEnabled,
@@ -466,7 +501,7 @@ func main() {
 		server.sysStatus.policyCount = 1
 	}
 
-	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, apiKey, cfg.CORSOrigins, tlsEnabled)
+	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, fleetServer, apiKey, cfg.CORSOrigins, tlsEnabled)
 
 	go func() {
 		log.Println("HTTP server starting on port " + cfg.HTTPPort)

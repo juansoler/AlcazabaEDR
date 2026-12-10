@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import {
-  Skull, FileLock, Ban, ShieldCheck, ShieldAlert, ShieldOff, X, RefreshCw, CheckCircle2, AlertCircle, Wifi, WifiOff
+  Skull, FileLock, Ban, ShieldCheck, ShieldAlert, ShieldOff, X, RefreshCw, CheckCircle2, AlertCircle, Wifi, WifiOff, PauseCircle, PlayCircle
 } from 'lucide-react';
 import type { ActionResult, Agent, PendingActionRequest } from '@/lib/types';
 
@@ -26,6 +26,20 @@ export function ConfirmActionModal({
       color: 'text-red-400 bg-red-500/15 border-red-500/30',
       btn: 'bg-red-600 hover:bg-red-700',
       summary: 'Finalizará el proceso y sus procesos hijos en el endpoint.',
+    },
+    suspend: {
+      title: 'Congelar Proceso (Suspender)',
+      icon: PauseCircle,
+      color: 'text-amber-400 bg-amber-500/15 border-amber-500/30',
+      btn: 'bg-amber-600 hover:bg-amber-700',
+      summary: 'Congelará todos los hilos del proceso sin matarlo para detener cifrado y preservar memoria.',
+    },
+    resume: {
+      title: 'Reanudar Proceso Congelado',
+      icon: PlayCircle,
+      color: 'text-emerald-400 bg-emerald-500/15 border-emerald-500/30',
+      btn: 'bg-emerald-600 hover:bg-emerald-700',
+      summary: 'Reanudará la ejecución de un proceso previamente suspendido.',
     },
     quarantine: {
       title: 'Poner en Cuarentena',
