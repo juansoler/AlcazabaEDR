@@ -157,7 +157,9 @@ func TestExecuteAction_ConfirmedBypassesDryRunAndWaitsForAgentResult(t *testing.
 	rs.streamManager = NewAgentStreamManager()
 	rs.streamManager.RegisterStream("host-1", stream)
 
+	handled := make(chan struct{})
 	go func() {
+		defer close(handled)
 		for len(stream.sentActions()) == 0 {
 			// wait briefly for SendAction
 		}
@@ -180,6 +182,9 @@ func TestExecuteAction_ConfirmedBypassesDryRunAndWaitsForAgentResult(t *testing.
 	if len(sent) != 1 || sent[0].DryRun {
 		t.Fatalf("expected non-dry-run action sent to agent, got %+v", sent)
 	}
+	// Espera a que la goroutine termine: HandleActionResult escribe en el
+	// directorio temporal y el cleanup de t.TempDir no debe competir con ello.
+	<-handled
 }
 
 // A request that is not about an alert carries the moment its target was
