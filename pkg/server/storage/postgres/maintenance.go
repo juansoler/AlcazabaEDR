@@ -76,7 +76,6 @@ func (c *Client) ListMaintenanceWindows(ctx context.Context, hostID string, acti
 	if activeOnly {
 		query += fmt.Sprintf(" AND enabled = TRUE AND revoked_at = 0 AND (cron_expr <> '' OR ends_at >= $%d)", idx)
 		args = append(args, time.Now().Unix())
-		idx++
 	}
 	query += " ORDER BY created_at DESC"
 

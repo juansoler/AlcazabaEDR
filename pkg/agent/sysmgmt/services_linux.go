@@ -31,7 +31,7 @@ func ListServices(ctx context.Context) ([]ServiceInfo, error) {
 		}
 		unit := fields[0]
 		sub := fields[3]
-		status := "stopped"
+		var status string
 		switch sub {
 		case "running":
 			status = "running"

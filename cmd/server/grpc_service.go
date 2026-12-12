@@ -269,6 +269,13 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 	hostID := event.HostId
 	log.Printf("Agent connected: %s", hostID)
 
+	// With per-host mTLS certificates the claimed host_id must match the
+	// certificate CN; with the shared agent certificate this is a no-op.
+	if err := verifyAgentIdentity(stream.Context(), hostID); err != nil {
+		log.Printf("Stream rejected for %s: %v", hostID, err)
+		return err
+	}
+
 	// Register stream
 	s.streamManager.RegisterStream(hostID, stream)
 	if s.onStreamConnected != nil {

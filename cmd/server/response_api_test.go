@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,15 +17,26 @@ import (
 )
 
 // fakeAgentStream is a minimal gRPC bidirectional stream that records the
-// actions sent to the agent.
+// actions sent to the agent. Send can be called from the handler goroutine
+// while the test goroutine reads the slice, so access is mutex-guarded.
 type fakeAgentStream struct {
 	grpc.ServerStream
+	mu   sync.Mutex
 	sent []*pb.Action
 }
 
 func (f *fakeAgentStream) Send(action *pb.Action) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
 	f.sent = append(f.sent, action)
 	return nil
+}
+
+// sentActions returns a copy of the actions recorded so far.
+func (f *fakeAgentStream) sentActions() []*pb.Action {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]*pb.Action(nil), f.sent...)
 }
 
 func (f *fakeAgentStream) Recv() (*pb.Event, error) {
@@ -106,11 +118,12 @@ func TestExecuteAction_SendsAllowedActionToAgent(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"sent"`) {
 		t.Errorf("expected status sent, got %s", w.Body.String())
 	}
-	if len(stream.sent) != 1 {
-		t.Fatalf("agent received %d actions, want 1", len(stream.sent))
+	sent := stream.sentActions()
+	if len(sent) != 1 {
+		t.Fatalf("agent received %d actions, want 1", len(sent))
 	}
-	if stream.sent[0].ActionType != "allow" {
-		t.Errorf("action type = %q, want allow", stream.sent[0].ActionType)
+	if sent[0].ActionType != "allow" {
+		t.Errorf("action type = %q, want allow", sent[0].ActionType)
 	}
 }
 
@@ -145,11 +158,12 @@ func TestExecuteAction_ConfirmedBypassesDryRunAndWaitsForAgentResult(t *testing.
 	rs.streamManager.RegisterStream("host-1", stream)
 
 	go func() {
-		for len(stream.sent) == 0 {
+		for len(stream.sentActions()) == 0 {
 			// wait briefly for SendAction
 		}
+		sent := stream.sentActions()
 		rs.HandleActionResult(&pb.ActionResult{
-			ActionId: stream.sent[0].ActionId,
+			ActionId: sent[0].ActionId,
 			Success:  true,
 			Result:   []byte("terminated 1 process(es): malware.exe(1234)"),
 		})
@@ -162,8 +176,9 @@ func TestExecuteAction_ConfirmedBypassesDryRunAndWaitsForAgentResult(t *testing.
 	if !strings.Contains(w.Body.String(), `"completed"`) {
 		t.Errorf("expected status completed, got %s", w.Body.String())
 	}
-	if len(stream.sent) != 1 || stream.sent[0].DryRun {
-		t.Fatalf("expected non-dry-run action sent to agent, got %+v", stream.sent)
+	sent := stream.sentActions()
+	if len(sent) != 1 || sent[0].DryRun {
+		t.Fatalf("expected non-dry-run action sent to agent, got %+v", sent)
 	}
 }
 
@@ -179,12 +194,12 @@ func TestExecuteAction_ForwardsNotAfterForANonAlertRequest(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		for deadline := time.Now().Add(3 * time.Second); len(stream.sent) == 0; {
+		for deadline := time.Now().Add(3 * time.Second); len(stream.sentActions()) == 0; {
 			if time.Now().After(deadline) {
 				return
 			}
 		}
-		sent = stream.sent[0]
+		sent = stream.sentActions()[0]
 		rs.HandleActionResult(&pb.ActionResult{ActionId: sent.ActionId, Success: true})
 	}()
 

@@ -3,17 +3,11 @@ package collectors
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"io"
 	"os"
 	"sync"
 	"time"
 )
-
-// errFileChanged is returned when the file changed between the stat and the
-// read: the digest of a prefix is not the digest of the file, so nothing is
-// returned and nothing is cached.
-var errFileChanged = errors.New("file changed while it was being hashed")
 
 // hashEntry remembers the digest of one file identity: the same path with
 // the same size and modification time is the same content.
