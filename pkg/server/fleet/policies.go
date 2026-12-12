@@ -176,7 +176,7 @@ func (m *Manager) CreatePolicy(p SoftwarePolicy) (SoftwarePolicy, error) {
 	}
 	now := time.Now().Unix()
 	if p.ID == "" {
-		p.ID = fmt.Sprintf("pol_%d", time.Now().UnixNano())
+		p.ID = newID("pol")
 	}
 	p.GroupIDs = dedupStrings(p.GroupIDs)
 	p.CreatedAt = now

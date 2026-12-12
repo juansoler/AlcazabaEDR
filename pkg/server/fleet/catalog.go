@@ -81,7 +81,7 @@ func (m *Manager) AddPackage(pkg SoftwarePackage) (SoftwarePackage, error) {
 		pkg.OS = "windows"
 	}
 	if pkg.ID == "" {
-		pkg.ID = fmt.Sprintf("pkg_%d", time.Now().UnixNano())
+		pkg.ID = newID("pkg")
 	}
 	pkg.CreatedAt = time.Now().Unix()
 
@@ -110,7 +110,7 @@ func (m *Manager) SaveUploadedInstaller(meta SoftwarePackage, fileName string, r
 	}
 
 	if meta.ID == "" {
-		meta.ID = fmt.Sprintf("pkg_%d", time.Now().UnixNano())
+		meta.ID = newID("pkg")
 	}
 	if meta.Name == "" {
 		meta.Name = strings.TrimSuffix(safeName, ext)

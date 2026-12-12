@@ -117,7 +117,7 @@ func (m *Manager) CreateJob(job DeploymentJob) (DeploymentJob, error) {
 
 	now := time.Now().Unix()
 	if job.ID == "" {
-		job.ID = fmt.Sprintf("job_%d", time.Now().UnixNano())
+		job.ID = newID("job")
 	}
 	job.HostIDs = hosts
 	job.GroupIDs = dedupStrings(job.GroupIDs)

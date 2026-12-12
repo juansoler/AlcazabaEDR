@@ -2,9 +2,12 @@ package fleet
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
+	"time"
 )
 
 type actionJobRef struct {
@@ -106,6 +109,17 @@ func readJSONFile(path string, dst interface{}) bool {
 		return false
 	}
 	return json.Unmarshal(data, dst) == nil
+}
+
+// idSeq makes generated IDs unique even when the platform clock granularity
+// is coarse: on Windows two UnixNano calls microseconds apart can return the
+// same value, which would make two entities created back to back collide on
+// the same ID and silently overwrite each other.
+var idSeq atomic.Uint64
+
+// newID returns a collision-proof ID with the given prefix.
+func newID(prefix string) string {
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), idSeq.Add(1))
 }
 
 func writeJSONFile(path string, v interface{}) error {

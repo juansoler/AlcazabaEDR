@@ -80,7 +80,7 @@ func (m *Manager) CreateGroup(g HostGroup) (HostGroup, error) {
 	}
 	now := time.Now().Unix()
 	if g.ID == "" {
-		g.ID = fmt.Sprintf("grp_%d", time.Now().UnixNano())
+		g.ID = newID("grp")
 	}
 	if g.Color == "" {
 		g.Color = "#10b981"
