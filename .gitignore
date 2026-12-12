@@ -127,3 +127,5 @@ pid/
 
 # Kubernetes
 *.kubeconfig
+# Next.js build info
+ui/tsconfig.tsbuildinfo

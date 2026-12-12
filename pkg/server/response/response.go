@@ -10,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sentinel/pkg/common"
 )
 
 // ResponseActionType define el tipo de acción de respuesta
@@ -74,6 +76,79 @@ type AllowlistEntry struct {
 	AddedAt     time.Time  `json:"added_at"`
 	ExpiresAt   *time.Time `json:"expires_at,omitempty"`
 	Enabled     bool       `json:"enabled"`
+	// Condiciones opcionales de ámbito (falso positivo acotado). Si están
+	// vacías no restringen: la entrada coincide por su valor tal cual. Cada
+	// condición presente debe cumplirse además de la coincidencia del valor.
+	// Ej.: dominio + proceso evita que una tarea legítima (rclone -> S3)
+	// abra la puerta a cualquier otro proceso exfiltrando por ese dominio.
+	ProcessName string `json:"process_name,omitempty"`
+	ProcessPath string `json:"process_path,omitempty"`
+	SHA256      string `json:"sha256,omitempty"`
+	URLPrefix   string `json:"url_prefix,omitempty"` // prefijo de URL (p. ej. bucket S3)
+	AccessKey   string `json:"access_key,omitempty"` // access key ID presente en URL o línea de comandos
+	HostID      string `json:"host_id,omitempty"`    // "" = todos los endpoints
+}
+
+// HasScope indica si la entrada lleva alguna condición de ámbito.
+func (e AllowlistEntry) HasScope() bool {
+	return e.ProcessName != "" || e.ProcessPath != "" || e.SHA256 != "" ||
+		e.URLPrefix != "" || e.AccessKey != "" || e.HostID != ""
+}
+
+// Expired indica si la entrada tiene un TTL vencido.
+func (e AllowlistEntry) Expired(now time.Time) bool {
+	return e.ExpiresAt != nil && now.After(*e.ExpiresAt)
+}
+
+// AllowContext contexto del evento observado que se contrasta con las
+// condiciones de ámbito de una entrada. Un contexto vacío solo puede
+// satisfacer entradas sin condiciones.
+type AllowContext struct {
+	ProcessName string
+	ProcessPath string
+	SHA256      string
+	HostID      string
+	RawURL      string // URL completa observada (para URLPrefix y AccessKey)
+	CommandLine string // línea de comandos del proceso (para AccessKey)
+}
+
+// matchesScope informa si las condiciones de la entrada se cumplen en el
+// contexto dado. El valor (dominio/URL) se valida aparte en IsAllowedCtx.
+func (e AllowlistEntry) matchesScope(ctx AllowContext, now time.Time) bool {
+	if e.Expired(now) {
+		return false
+	}
+	if e.ProcessName != "" && !processNameMatches(ctx.ProcessName, e.ProcessName) {
+		return false
+	}
+	if e.ProcessPath != "" && !strings.EqualFold(strings.TrimSpace(ctx.ProcessPath), e.ProcessPath) &&
+		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(ctx.ProcessPath)), strings.ToLower(e.ProcessPath)) {
+		return false
+	}
+	if e.SHA256 != "" && !strings.EqualFold(strings.TrimSpace(ctx.SHA256), e.SHA256) {
+		return false
+	}
+	if e.URLPrefix != "" && !strings.HasPrefix(ctx.RawURL, e.URLPrefix) {
+		return false
+	}
+	if e.AccessKey != "" && !strings.Contains(ctx.RawURL, e.AccessKey) && !strings.Contains(ctx.CommandLine, e.AccessKey) {
+		return false
+	}
+	if e.HostID != "" && !strings.EqualFold(strings.TrimSpace(ctx.HostID), e.HostID) {
+		return false
+	}
+	return true
+}
+
+// processNameMatches compara nombres de proceso permitiendo coincidencia por
+// nombre base: la entrada "rclone" casa con el contexto "/usr/bin/rclone".
+func processNameMatches(ctxName, entryName string) bool {
+	ctxName = strings.TrimSpace(ctxName)
+	entryName = strings.TrimSpace(entryName)
+	if strings.EqualFold(ctxName, entryName) {
+		return true
+	}
+	return strings.EqualFold(filepath.Base(ctxName), entryName)
 }
 
 // ResponseAction acción de respuesta para una amenaza
@@ -185,19 +260,95 @@ func NewResponseManager(basePath string) *ResponseManager {
 
 // IsAllowed verifica si un elemento está en la lista de permitidos
 func (rm *ResponseManager) IsAllowed(entryType, value string) (bool, *AllowlistEntry) {
-	entries, _ := rm.LoadAllowlist()
+	return rm.IsAllowedCtx(entryType, value, AllowContext{})
+}
 
-	for _, entry := range entries {
-		if entry.Enabled && entry.EntryType == entryType && entry.Value == value {
+// IsAllowedCtx verifica si un elemento está permitido contrastando además las
+// condiciones de ámbito de cada entrada con el contexto del evento. Con un
+// contexto vacío solo casan entradas sin condiciones: las acotadas nunca se
+// degradan a coincidencia amplia.
+func (rm *ResponseManager) IsAllowedCtx(entryType, value string, ctx AllowContext) (bool, *AllowlistEntry) {
+	entries, _ := rm.LoadAllowlist()
+	now := time.Now()
+
+	switch entryType {
+	case "domain":
+		d := common.NormalizeDomain(value)
+		if d == "" {
+			return false, nil
+		}
+		for _, entry := range entries {
+			if !entry.Enabled || entry.EntryType != "domain" || entry.Expired(now) {
+				continue
+			}
+			ed := common.NormalizeDomain(entry.Value)
+			if ed == "" || (d != ed && !strings.HasSuffix(d, "."+ed)) {
+				continue
+			}
+			if !entry.matchesScope(ctx, now) {
+				continue
+			}
 			return true, &entry
 		}
+		return false, nil
+	case "url":
+		normURL, host, ok := common.NormalizeURL(value)
+		if ctx.RawURL == "" {
+			// El valor consultado es la URL observada: úsala para las
+			// condiciones de prefijo y access key si el llamador no aportó
+			// una URL más completa.
+			ctx.RawURL = value
+		}
+		for _, entry := range entries {
+			if !entry.Enabled || entry.Expired(now) {
+				continue
+			}
+			if entry.EntryType == "url" {
+				if (func() bool {
+					if eNorm, _, eOk := common.NormalizeURL(entry.Value); (ok && eOk && normURL == eNorm) || entry.Value == value {
+						return entry.matchesScope(ctx, now)
+					}
+					return false
+				})() {
+					return true, &entry
+				}
+			}
+			if entry.EntryType == "domain" && host != "" {
+				ed := common.NormalizeDomain(entry.Value)
+				if ed != "" && (host == ed || strings.HasSuffix(host, "."+ed)) && entry.matchesScope(ctx, now) {
+					return true, &entry
+				}
+			}
+		}
+		return false, nil
+	default:
+		for _, entry := range entries {
+			if entry.Enabled && entry.EntryType == entryType && entry.Value == value && entry.matchesScope(ctx, now) {
+				return true, &entry
+			}
+		}
+		return false, nil
 	}
-	return false, nil
 }
 
 // AddToAllowlist añade un elemento a la lista de permitidos
 func (rm *ResponseManager) AddToAllowlist(entry AllowlistEntry) error {
 	entries, _ := rm.LoadAllowlist()
+	switch entry.EntryType {
+	case "domain":
+		if nd := common.NormalizeDomain(entry.Value); nd != "" {
+			entry.Value = nd
+		}
+	case "url":
+		if nu, _, ok := common.NormalizeURL(entry.Value); ok {
+			entry.Value = nu
+		}
+	}
+	for _, existing := range entries {
+		if existing.Enabled && existing.EntryType == entry.EntryType && strings.EqualFold(existing.Value, entry.Value) {
+			return nil
+		}
+	}
 	entry.EntryID = fmt.Sprintf("allow_%d", time.Now().UnixNano())
 	entry.AddedAt = time.Now()
 	entry.Enabled = true
@@ -464,7 +615,7 @@ func (rm *ResponseManager) DeleteQuarantineRecord(quarantineID string) error {
 // (allow, investigate) do not.
 func ActionRequiresApproval(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "isolate":
+	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "block_domain", "block_url", "isolate":
 		return true
 	default:
 		return false
@@ -475,6 +626,7 @@ func ActionRequiresApproval(actionType string) bool {
 func AgentActionSupported(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
 	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "allow",
+		"block_domain", "unblock_domain", "block_url", "unblock_url", "sync_url_blocklist",
 		"isolate", "unisolate", "update", "update_rules",
 		"restore_quarantine", "delete_quarantine", "set_policy", "sync_maintenance_windows":
 		return true

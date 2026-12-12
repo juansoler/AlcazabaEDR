@@ -172,3 +172,79 @@ func TestEvaluateAutoPrevention_TieredBehaviorContainment(t *testing.T) {
 		t.Fatalf("expected terminate then isolate, got %s, %s", stream.sent[1].ActionType, stream.sent[2].ActionType)
 	}
 }
+
+func TestEvaluateAutoPrevention_BlocksMaliciousURLAndEmail(t *testing.T) {
+	dir := t.TempDir()
+	sm := NewAgentStreamManager()
+	stream := &fakeAgentStream{}
+	sm.RegisterStream("host-1", stream)
+
+	rs := NewResponseServer(nil, dir, sm, actions.NewActionManager())
+
+	// 1. Malicious URL alert -> dispatches block_domain
+	urlAlert := detection.Alert{
+		ID:              "al-url-1",
+		HostID:          "host-1",
+		RuleID:          "url_intel/urlhaus",
+		Severity:        "critical",
+		Score:           95,
+		DetectionMethod: "url_reputation",
+		IOCType:         "domain",
+		IOCValue:        "evil-c2.example",
+		EventData: map[string]interface{}{
+			"url":    "https://evil-c2.example/drop.exe",
+			"domain": "evil-c2.example",
+		},
+		Timestamp: time.Now(),
+	}
+	if !rs.EvaluateAutoPrevention(urlAlert) {
+		t.Fatal("expected smart_quarantine to auto-block malicious domain")
+	}
+	if len(stream.sent) != 1 || stream.sent[0].ActionType != "block_domain" {
+		t.Fatalf("expected 1 block_domain action, got %+v", stream.sent)
+	}
+
+	// 2. Shared hosting domain must NOT be sinkholed via block_domain,
+	// instead it dispatches block_url with the exact URL
+	sharedAlert := urlAlert
+	sharedAlert.ID = "al-url-shared"
+	sharedAlert.EventData = map[string]interface{}{
+		"url":    "https://drive.google.com/uc?id=bad",
+		"domain": "drive.google.com",
+	}
+	if !rs.EvaluateAutoPrevention(sharedAlert) {
+		t.Fatal("shared hosting exact URL should dispatch block_url")
+	}
+	if len(stream.sent) != 2 || stream.sent[1].ActionType != "block_url" {
+		t.Fatalf("expected block_url for shared host exact URL, got %+v", stream.sent)
+	}
+
+	// 3. Malicious Email alert -> quarantines .eml and blocks malicious_domains
+	emailAlert := detection.Alert{
+		ID:              "al-email-1",
+		HostID:          "host-1",
+		RuleID:          "email/malicious_email",
+		Severity:        "critical",
+		Score:           90,
+		DetectionMethod: "email_inspection",
+		EventData: map[string]interface{}{
+			"file_path":         `C:\Users\Admin\Downloads\phish.eml`,
+			"malicious_domains": []string{"phish-drop.example"},
+		},
+		Timestamp: time.Now(),
+	}
+	if !rs.EvaluateAutoPrevention(emailAlert) {
+		t.Fatal("expected smart_quarantine to contain malicious email")
+	}
+	if len(stream.sent) != 4 || stream.sent[2].ActionType != "quarantine" || stream.sent[3].ActionType != "block_domain" {
+		t.Fatalf("expected quarantine + block_domain, got %+v", stream.sent)
+	}
+
+	stats := rs.prevention.Stats()
+	if stats["auto_blocked_urls"].(int64) != 3 {
+		t.Fatalf("expected auto_blocked_urls=3, got %v", stats["auto_blocked_urls"])
+	}
+	if stats["auto_blocked_emails"].(int64) != 1 {
+		t.Fatalf("expected auto_blocked_emails=1, got %v", stats["auto_blocked_emails"])
+	}
+}

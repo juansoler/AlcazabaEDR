@@ -312,6 +312,50 @@ func (rs *ResponseServer) AddToAllowlist(c *gin.Context) {
 		return
 	}
 
+	if (entry.EntryType == "domain" || entry.EntryType == "url") && rs.streamManager != nil {
+		unblockAction := "unblock_domain"
+		if entry.EntryType == "url" {
+			unblockAction = "unblock_url"
+		}
+		for _, hostID := range rs.streamManager.ConnectedHosts() {
+			allowRaw, _ := json.Marshal(actionDispatchParams{
+				TargetID:   entry.Value,
+				TargetType: entry.EntryType,
+			})
+			_ = rs.streamManager.SendAction(hostID, &pb.Action{
+				ActionId:   fmt.Sprintf("allow_%d", time.Now().UnixNano()),
+				ActionType: "allow",
+				Parameters: allowRaw,
+				Reason:     "Added to Sentinel allowlist",
+			})
+			unblkRaw, _ := json.Marshal(actionDispatchParams{
+				TargetID:   entry.Value,
+				TargetType: "network",
+			})
+			actID := fmt.Sprintf("unblk_allow_%d", time.Now().UnixNano())
+			if err := rs.streamManager.SendAction(hostID, &pb.Action{
+				ActionId:   actID,
+				ActionType: unblockAction,
+				Parameters: unblkRaw,
+				Reason:     "Allowlisted in Sentinel console",
+			}); err == nil {
+				now := time.Now()
+				_ = rs.responseMgr.SaveResponseAction(response.ResponseAction{
+					ActionID:   actID,
+					AlertID:    "allowlist",
+					HostID:     hostID,
+					ActionType: response.ResponseActionType(unblockAction),
+					TargetID:   entry.Value,
+					TargetType: "network",
+					Status:     "completed",
+					ExecutedAt: &now,
+					ExecutedBy: c.ClientIP(),
+					Result:     "success",
+				})
+			}
+		}
+	}
+
 	log.Printf("ALLOWLIST ADDED: %s = %s", entry.EntryType, entry.Value)
 
 	c.JSON(http.StatusOK, gin.H{
@@ -483,27 +527,28 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 }
 
 type actionDispatchParams struct {
-	TargetID        string                   `json:"target_id"`
-	TargetType      string                   `json:"target_type"`
-	AlertID         string                   `json:"alert_id"`
-	FilePath        string                   `json:"file_path,omitempty"`
-	NotAfter        int64                    `json:"not_after,omitempty"`
-	QuarantineImage bool                     `json:"quarantine_image,omitempty"`
-	Force           bool                     `json:"force,omitempty"`
-	ServerURL       string                   `json:"server_url,omitempty"`
-	APIKey          string                   `json:"api_key,omitempty"`
-	QuarantineID    string                   `json:"quarantine_id,omitempty"`
-	QuarantinePath  string                   `json:"quarantine_path,omitempty"`
-	TargetPath      string                   `json:"target_path,omitempty"`
-	Query           string                   `json:"query,omitempty"`
-	Engine          string                   `json:"engine,omitempty"`
-	Software        *sysmgmt.SoftwareRequest `json:"software,omitempty"`
-	ServiceName     string                   `json:"service_name,omitempty"`
-	ServiceAction   string                   `json:"service_action,omitempty"`
-	PowerAction     string                   `json:"power_action,omitempty"`
-	DelaySeconds    int                      `json:"delay_seconds,omitempty"`
-	Message         string                   `json:"message,omitempty"`
-	Packages        []string                 `json:"packages,omitempty"`
+	TargetID         string                      `json:"target_id"`
+	TargetType       string                      `json:"target_type"`
+	AlertID          string                      `json:"alert_id"`
+	FilePath         string                      `json:"file_path,omitempty"`
+	NotAfter         int64                       `json:"not_after,omitempty"`
+	QuarantineImage  bool                        `json:"quarantine_image,omitempty"`
+	Force            bool                        `json:"force,omitempty"`
+	ServerURL        string                      `json:"server_url,omitempty"`
+	APIKey           string                      `json:"api_key,omitempty"`
+	QuarantineID     string                      `json:"quarantine_id,omitempty"`
+	QuarantinePath   string                      `json:"quarantine_path,omitempty"`
+	TargetPath       string                      `json:"target_path,omitempty"`
+	Query            string                      `json:"query,omitempty"`
+	Engine           string                      `json:"engine,omitempty"`
+	Software         *sysmgmt.SoftwareRequest    `json:"software,omitempty"`
+	ServiceName      string                      `json:"service_name,omitempty"`
+	ServiceAction    string                      `json:"service_action,omitempty"`
+	PowerAction      string                      `json:"power_action,omitempty"`
+	DelaySeconds     int                         `json:"delay_seconds,omitempty"`
+	Message          string                      `json:"message,omitempty"`
+	Packages         []string                    `json:"packages,omitempty"`
+	URLBlocklistSync *pb.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
 }
 
 func (rs *ResponseServer) dispatchConfirmedAndWait(ctx context.Context, actionID, hostID, actionType string, params actionDispatchParams, reason string, waitTimeout time.Duration) (string, string) {

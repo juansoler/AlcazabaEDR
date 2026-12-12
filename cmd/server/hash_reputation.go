@@ -2,11 +2,13 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"time"
 
+	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/reputation"
 	"sentinel/pkg/server/storage/postgres"
 )
@@ -110,4 +112,67 @@ func pruneHashVerdicts(ctx context.Context, interval time.Duration, prune func(c
 			timer.Reset(interval)
 		}
 	}
+}
+
+type postgresURLVerdictStore struct {
+	db *postgres.Client
+}
+
+var _ enrichment.URLVerdictStore = postgresURLVerdictStore{}
+
+func (s postgresURLVerdictStore) Get(ctx context.Context, urlHash string) (*enrichment.URLRiskReport, error) {
+	if s.db == nil {
+		return nil, enrichment.ErrCachedURLNotFound
+	}
+	row, err := s.db.GetURLVerdict(ctx, urlHash)
+	if err != nil {
+		if errors.Is(err, postgres.ErrURLVerdictNotFound) {
+			return nil, enrichment.ErrCachedURLNotFound
+		}
+		return nil, err
+	}
+	var sources []string
+	var factors []enrichment.URLScoreFactor
+	_ = json.Unmarshal([]byte(row.SourcesJSON), &sources)
+	_ = json.Unmarshal([]byte(row.FactorsJSON), &factors)
+	var reasons []string
+	for _, f := range factors {
+		if f.Detail != "" {
+			reasons = append(reasons, f.Detail)
+		}
+	}
+	return &enrichment.URLRiskReport{
+		URL:            row.NormalizedURL,
+		Domain:         row.Domain,
+		URLHash:        row.URLHash,
+		Score:          row.Score,
+		RiskLevel:      row.RiskLevel,
+		Verdict:        row.Verdict,
+		Confidence:     row.Confidence,
+		Sources:        sources,
+		ScoreBreakdown: factors,
+		Reasons:        reasons,
+		CheckedAt:      row.CheckedAt,
+	}, nil
+}
+
+func (s postgresURLVerdictStore) Put(ctx context.Context, report enrichment.URLRiskReport, expiresAt time.Time) error {
+	if s.db == nil {
+		return nil
+	}
+	srcJSON, _ := json.Marshal(report.Sources)
+	facJSON, _ := json.Marshal(report.ScoreBreakdown)
+	return s.db.PutURLVerdict(ctx, postgres.URLVerdict{
+		URLHash:       report.URLHash,
+		NormalizedURL: report.URL,
+		Domain:        report.Domain,
+		Score:         report.Score,
+		RiskLevel:     report.RiskLevel,
+		Verdict:       report.Verdict,
+		Confidence:    report.Confidence,
+		SourcesJSON:   string(srcJSON),
+		FactorsJSON:   string(facJSON),
+		CheckedAt:     report.CheckedAt,
+		ExpiresAt:     expiresAt,
+	})
 }

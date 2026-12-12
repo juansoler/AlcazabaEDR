@@ -40,6 +40,8 @@ export interface SystemStatus {
     autoQuarantined: number;
     autoTerminated: number;
     autoSuspended?: number;
+    autoBlockedUrls?: number;
+    autoBlockedEmails?: number;
   };
   databases: {
     clickhouse: string;
@@ -56,6 +58,9 @@ export interface SystemStatus {
     yaraSigned: boolean;
     knownGoodHashes: number;
     threatfoxIocs: number;
+    maliciousUrls?: number;
+    maliciousDomains?: number;
+    blockedEmails?: number;
   };
   integrations: IntegrationStatus[];
 }
@@ -534,7 +539,7 @@ export interface ActionResult {
 
 export interface PendingActionRequest {
   alertId: string;
-  actionType: 'terminate' | 'suspend' | 'resume' | 'quarantine' | 'block' | 'allow' | 'isolate' | 'unisolate';
+  actionType: 'terminate' | 'suspend' | 'resume' | 'quarantine' | 'block' | 'block_domain' | 'allow' | 'isolate' | 'unisolate';
   targetId: string;
   targetType: 'process' | 'file' | 'network' | 'host';
   hostId?: string;
@@ -602,4 +607,192 @@ export interface Notification {
   message: string;
   type: 'success' | 'error' | 'warning' | 'info';
   timestamp: number;
+}
+
+export interface URLFeedStatus {
+  enabled: boolean;
+  total_urls: number;
+  total_domains: number;
+  total_ips?: number;
+  custom_count: number;
+  source_counts?: Record<string, number>;
+  source_errors?: Record<string, string>;
+  last_refresh?: string;
+}
+
+export interface URLBlockEntry {
+  id: string;
+  url?: string;
+  domain?: string;
+  source: string;
+  category: string;
+  reason?: string;
+  added_by?: string;
+  added_at?: string;
+}
+
+export interface ActiveURLBlockEntry {
+  target: string;
+  target_type: 'domain' | 'url';
+  host_id: string;
+  source: string;
+  reason?: string;
+  blocked_at?: string;
+  custom_id?: string;
+}
+
+export interface URLAllowlistEntry {
+  entry_id: string;
+  entry_type: 'domain' | 'url';
+  value: string;
+  description?: string;
+  reason?: string;
+  added_by?: string;
+  added_at?: string;
+  enabled: boolean;
+  /** Condiciones opcionales de ámbito (falso positivo acotado) */
+  process_name?: string;
+  process_path?: string;
+  sha256?: string;
+  url_prefix?: string;
+  access_key?: string;
+  host_id?: string;
+  expires_at?: string | number | null;
+}
+
+/** Ámbito elegible al marcar un falso positivo desde una alerta */
+export interface URLAllowlistScope {
+  processName?: boolean;
+  urlPrefix?: boolean;
+  accessKey?: boolean;
+  hostId?: boolean;
+  expiresAtHours?: number; // 0 = nunca
+}
+
+export interface URLScoreFactor {
+  factor: string;
+  points: number;
+  detail: string;
+}
+
+export interface OnlineURLResult {
+  source: string;
+  malicious: boolean;
+  category?: string;
+  threat_type?: string;
+  detections?: number;
+  total?: number;
+  detail?: string;
+  screenshot?: string;
+  asn_name?: string;
+  country?: string;
+  server_ip?: string;
+  error?: string;
+}
+
+export interface TyposquattingFinding {
+  matched_brand: string;
+  domain_label: string;
+  distance: number;
+  homoglyph_normalized: string;
+  reason: string;
+}
+
+export interface URLEvaluationResult {
+  url: string;
+  domain: string;
+  url_hash?: string;
+  verdict: 'allow' | 'suspicious' | 'block' | string;
+  risk_level?: 'low' | 'suspicious' | 'high' | 'critical' | string;
+  malicious: boolean;
+  score: number;
+  confidence?: number;
+  sources: string[];
+  category?: string;
+  reasons: string[];
+  score_breakdown?: URLScoreFactor[];
+  typosquatting?: TyposquattingFinding;
+  process_context?: string;
+  online_results?: OnlineURLResult[];
+  privacy_skipped_online?: boolean;
+  privacy_reason?: string;
+  cached?: boolean;
+  alert_id?: string;
+  blocked_on_host?: boolean;
+}
+
+export interface EmailAttachmentFinding {
+  filename: string;
+  content_type?: string;
+  size: number;
+  sha256: string;
+  sha1?: string;
+  md5?: string;
+  entropy: number;
+  magic_hex: string;
+  detected_type: string;
+  expected_type: string;
+  header_mismatch: boolean;
+  dangerous_mismatch: boolean;
+  double_extension: boolean;
+  rtl_override: boolean;
+  has_macros: boolean;
+  has_suspicious_pdf: boolean;
+  encrypted_archive: boolean;
+  html_smuggling: boolean;
+  inner_dangerous_files?: string[];
+  inner_hashes?: string[];
+  risk_score: number;
+  reasons?: string[];
+}
+
+export interface EmailAnalysisResult {
+  message_id?: string;
+  file_path?: string;
+  from?: string;
+  reply_to?: string;
+  return_path?: string;
+  to?: string;
+  subject?: string;
+  spf_status?: string;
+  dkim_status?: string;
+  dmarc_status?: string;
+  spoofing_indicators?: string[];
+  phishing_indicators?: string[];
+  extracted_urls?: string[];
+  malicious_urls?: Array<{ url: string; domain: string; source: string; category: string }>;
+  attachments?: EmailAttachmentFinding[];
+  risk_score: number;
+  severity: string;
+  verdict: 'allow' | 'suspicious' | 'block' | string;
+  action_taken?: string;
+  reasons?: string[];
+  timestamp: number;
+}
+
+export interface EmailInspectionResult {
+  verdict: string;
+  blocked: boolean;
+  alert_id?: string;
+  analysis: EmailAnalysisResult;
+}
+
+export interface QuarantinedEmailRecord {
+  id: string;
+  host_id?: string;
+  from: string;
+  reply_to?: string;
+  to?: string;
+  subject: string;
+  verdict: string;
+  severity: string;
+  risk_score: number;
+  spf_status?: string;
+  dkim_status?: string;
+  dmarc_status?: string;
+  reasons?: string[];
+  malicious_urls?: Array<{ url: string; domain: string; source: string; category: string }>;
+  attachments?: EmailAttachmentFinding[];
+  alert_id?: string;
+  blocked_at: number;
 }

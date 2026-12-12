@@ -65,6 +65,9 @@ export function normalizeSystemStatus(raw: Record<string, unknown>): SystemStatu
     preventionStats: {
       autoQuarantined: Number(pStats.auto_quarantined ?? 0),
       autoTerminated: Number(pStats.auto_terminated ?? 0),
+      autoSuspended: Number(pStats.auto_suspended ?? 0),
+      autoBlockedUrls: Number(pStats.auto_blocked_urls ?? 0),
+      autoBlockedEmails: Number(pStats.auto_blocked_emails ?? 0),
     },
     databases: {
       clickhouse: String(dbs.clickhouse ?? 'unknown'),
@@ -81,6 +84,9 @@ export function normalizeSystemStatus(raw: Record<string, unknown>): SystemStatu
       yaraSigned: Boolean(sigs.yara_signed ?? false),
       knownGoodHashes: Number(sigs.known_good_hashes ?? 0),
       threatfoxIocs: Number(sigs.threatfox_iocs ?? 0),
+      maliciousUrls: Number(sigs.malicious_urls ?? 0),
+      maliciousDomains: Number(sigs.malicious_domains ?? 0),
+      blockedEmails: Number(sigs.blocked_emails ?? 0),
     },
     integrations: rawInt.map((item) => {
       const i = item as Record<string, unknown>;
@@ -268,5 +274,142 @@ export async function revokeMaintenanceWindow(id: string) {
 export async function fetchHostUEBAProfile(hostId: string) {
   const res = await apiFetch(`/ueba/hosts/${encodeURIComponent(hostId)}`);
   if (!res.ok) throw new Error(`Error cargando perfil UEBA (${res.status})`);
+  return res.json();
+}
+
+export async function fetchProtectionStatus() {
+  const res = await apiFetch('/protection/status');
+  if (!res.ok) throw new Error(`Error cargando estado Web/Correo (${res.status})`);
+  return res.json();
+}
+
+export async function refreshURLFeeds() {
+  const res = await apiFetch('/protection/feeds/refresh', { method: 'POST' });
+  if (!res.ok) throw new Error(`Error refrescando feeds URL (${res.status})`);
+  return res.json();
+}
+
+export async function evaluateURL(payload: {
+  url: string;
+  host_id?: string;
+  process_name?: string;
+  include_online?: boolean;
+  block?: boolean;
+}) {
+  const res = await apiFetch('/evaluate/url', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) throw new Error(`Error evaluando URL (${res.status})`);
+  return res.json();
+}
+
+export async function fetchURLBlocklist() {
+  const res = await apiFetch('/protection/url-blocklist');
+  if (!res.ok) throw new Error(`Error cargando lista de bloqueo URL (${res.status})`);
+  return res.json();
+}
+
+export async function addURLBlockEntry(payload: { target: string; category?: string; reason?: string; push_to_agents?: boolean }) {
+  const res = await apiFetch('/protection/url-blocklist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error bloqueando URL/dominio (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function removeURLBlockEntry(id: string) {
+  const res = await apiFetch(`/protection/url-blocklist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Error eliminando bloqueo (${res.status})`);
+  return res.json();
+}
+
+export async function fetchActiveURLBlocks() {
+  const res = await apiFetch('/protection/active-blocks');
+  if (!res.ok) throw new Error(`Error cargando bloqueos activos (${res.status})`);
+  return res.json();
+}
+
+export async function unblockURLTarget(payload: {
+  target: string;
+  host_id?: string;
+  add_to_allowlist?: boolean;
+  reason?: string;
+}) {
+  const res = await apiFetch('/protection/unblock', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error desbloqueando objetivo (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchURLAllowlist() {
+  const res = await apiFetch('/protection/url-allowlist');
+  if (!res.ok) throw new Error(`Error cargando lista blanca (${res.status})`);
+  return res.json();
+}
+
+export async function addURLAllowlistEntry(payload: {
+  target: string;
+  reason?: string;
+  process_name?: string;
+  process_path?: string;
+  sha256?: string;
+  url_prefix?: string;
+  access_key?: string;
+  host_id?: string;
+  expires_at?: number;
+}) {
+  const res = await apiFetch('/protection/url-allowlist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error añadiendo a lista blanca (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function removeURLAllowlistEntry(id: string) {
+  const res = await apiFetch(`/protection/url-allowlist/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Error eliminando de lista blanca (${res.status})`);
+  return res.json();
+}
+
+export async function inspectEmail(rawEML: string, hostId?: string) {
+  const res = await apiFetch('/email/inspect', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ raw_eml: rawEML, host_id: hostId || '' }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error inspeccionando correo (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchEmailQuarantine() {
+  const res = await apiFetch('/email/quarantine');
+  if (!res.ok) throw new Error(`Error cargando correos en cuarentena (${res.status})`);
+  return res.json();
+}
+
+export async function deleteEmailQuarantine(id: string) {
+  const res = await apiFetch(`/email/quarantine/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw new Error(`Error eliminando correo (${res.status})`);
   return res.json();
 }

@@ -15,6 +15,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/response"
@@ -32,15 +33,17 @@ type PreventionPolicyState struct {
 }
 
 type PreventionController struct {
-	mu              sync.RWMutex
-	path            string
-	mode            string
-	updatedAt       int64
-	recentMu        sync.Mutex
-	recentTargets   map[string]time.Time
-	autoQuarantined atomic.Int64
-	autoTerminated  atomic.Int64
-	autoSuspended   atomic.Int64
+	mu                sync.RWMutex
+	path              string
+	mode              string
+	updatedAt         int64
+	recentMu          sync.Mutex
+	recentTargets     map[string]time.Time
+	autoQuarantined   atomic.Int64
+	autoTerminated    atomic.Int64
+	autoSuspended     atomic.Int64
+	autoBlockedURLs   atomic.Int64
+	autoBlockedEmails atomic.Int64
 }
 
 func NewPreventionController(dataDir string) *PreventionController {
@@ -116,11 +119,13 @@ func (p *PreventionController) Stats() map[string]interface{} {
 	updatedAt := p.updatedAt
 	p.mu.RUnlock()
 	return map[string]interface{}{
-		"mode":             mode,
-		"updated_at":       updatedAt,
-		"auto_quarantined": p.autoQuarantined.Load(),
-		"auto_terminated":  p.autoTerminated.Load(),
-		"auto_suspended":   p.autoSuspended.Load(),
+		"mode":                mode,
+		"updated_at":          updatedAt,
+		"auto_quarantined":    p.autoQuarantined.Load(),
+		"auto_terminated":     p.autoTerminated.Load(),
+		"auto_suspended":      p.autoSuspended.Load(),
+		"auto_blocked_urls":   p.autoBlockedURLs.Load(),
+		"auto_blocked_emails": p.autoBlockedEmails.Load(),
 	}
 }
 
@@ -203,6 +208,12 @@ var protectedAutoKillBinaries = map[string]bool{
 	"explorer.exe": true, "sentinel-agent.exe": true, "sentinel-agent": true,
 	"powershell.exe": true, "pwsh.exe": true, "cmd.exe": true, "conhost.exe": true,
 	"openconsole.exe": true, "systemd": true, "init": true, "sshd": true, "bash": true, "sh": true,
+}
+
+var protectedBrowserBinaries = map[string]bool{
+	"chrome.exe": true, "msedge.exe": true, "firefox.exe": true, "brave.exe": true,
+	"opera.exe": true, "iexplore.exe": true, "chromium": true, "firefox": true,
+	"google-chrome": true, "safari": true,
 }
 
 func isProtectedAutoTerminateProcess(nameOrPath string) bool {
@@ -328,6 +339,103 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		}
 	}
 
+	var domainVal, urlVal, actionTaken string
+	allowCtx := response.AllowContext{HostID: alert.HostID, ProcessName: procName, ProcessPath: filePath, SHA256: sha}
+	if alert.EventData != nil {
+		if v, ok := alert.EventData["command_line"]; ok {
+			allowCtx.CommandLine = strings.TrimSpace(fmt.Sprintf("%v", v))
+		}
+		if v, ok := alert.EventData["domain"]; ok {
+			domainVal = common.NormalizeDomain(fmt.Sprintf("%v", v))
+		}
+		if v, ok := alert.EventData["url"]; ok {
+			urlVal = strings.TrimSpace(fmt.Sprintf("%v", v))
+			allowCtx.RawURL = urlVal
+			if domainVal == "" && urlVal != "" {
+				_, domainVal, _ = common.NormalizeURL(urlVal)
+			}
+		}
+		if v, ok := alert.EventData["action_taken"]; ok {
+			actionTaken = strings.TrimSpace(fmt.Sprintf("%v", v))
+		}
+	}
+	if domainVal != "" {
+		if allowed, _ := rs.responseMgr.IsAllowedCtx("domain", domainVal, allowCtx); allowed {
+			return false
+		}
+	}
+	if urlVal != "" {
+		if allowed, _ := rs.responseMgr.IsAllowedCtx("url", urlVal, allowCtx); allowed {
+			return false
+		}
+	}
+
+	// 0a. Malicious URL / Domain alerts => block domain/URL on endpoint (never kill user browsers)
+	isURLAlert := strings.EqualFold(alert.DetectionMethod, "url_reputation") ||
+		strings.EqualFold(alert.DetectionMethod, "url_heuristic") ||
+		strings.HasPrefix(strings.ToLower(alert.RuleID), "url_intel/") ||
+		strings.HasPrefix(strings.ToLower(alert.RuleID), "url_heuristic/") ||
+		((strings.EqualFold(alert.IOCType, "domain") || strings.EqualFold(alert.IOCType, "url")) && alert.Score >= 70)
+	if isURLAlert && alert.Score >= 70 {
+		if domainVal != "" && !common.IsSharedHostingDomain(domainVal) {
+			if rs.prevention.reserveAutoTarget(alert.HostID, "url:"+domainVal) {
+				if rs.dispatchAutoAction(alert, "block_domain", domainVal, "network", "", false) {
+					rs.prevention.autoBlockedURLs.Add(1)
+					return true
+				}
+			}
+		} else if urlVal != "" {
+			if rs.prevention.reserveAutoTarget(alert.HostID, "url:"+urlVal) {
+				if rs.dispatchAutoAction(alert, "block_url", urlVal, "network", "", false) {
+					rs.prevention.autoBlockedURLs.Add(1)
+					return true
+				}
+			}
+		}
+		return false
+	}
+
+	// 0b. Malicious Email / Attachment alerts => quarantine file + block any malicious domains
+	isEmailAlert := strings.EqualFold(alert.DetectionMethod, "email_inspection") ||
+		strings.HasPrefix(strings.ToLower(alert.RuleID), "email/")
+	if isEmailAlert && alert.Score >= 70 {
+		acted := false
+		if filePath != "" && actionTaken != "quarantined" && !isProtectedAutoQuarantinePath(filePath) {
+			if rs.prevention.reserveAutoTarget(alert.HostID, "email_quar:"+filePath) {
+				if rs.dispatchAutoAction(alert, "quarantine", filePath, "file", filePath, false) {
+					rs.prevention.autoQuarantined.Add(1)
+					acted = true
+				}
+			}
+		}
+		if alert.EventData != nil {
+			if rawDoms, ok := alert.EventData["malicious_domains"].([]string); ok {
+				for _, d := range rawDoms {
+					if d != "" && !common.IsSharedHostingDomain(d) && rs.prevention.reserveAutoTarget(alert.HostID, "url:"+d) {
+						if rs.dispatchAutoAction(alert, "block_domain", d, "network", "", false) {
+							rs.prevention.autoBlockedURLs.Add(1)
+							acted = true
+						}
+					}
+				}
+			} else if rawIface, ok := alert.EventData["malicious_domains"].([]interface{}); ok {
+				for _, item := range rawIface {
+					d := common.NormalizeDomain(fmt.Sprintf("%v", item))
+					if d != "" && !common.IsSharedHostingDomain(d) && rs.prevention.reserveAutoTarget(alert.HostID, "url:"+d) {
+						if rs.dispatchAutoAction(alert, "block_domain", d, "network", "", false) {
+							rs.prevention.autoBlockedURLs.Add(1)
+							acted = true
+						}
+					}
+				}
+			}
+		}
+		if acted || actionTaken == "quarantined" {
+			rs.prevention.autoBlockedEmails.Add(1)
+		}
+		return acted
+	}
+
 	// 1. High-certainty malware artifact (YARA, ThreatFox IOC, VirusTotal/MalwareBazaar/CIRCL)
 	if isHighCertaintyFileAlert(alert) && filePath != "" && !isProtectedAutoQuarantinePath(filePath) {
 		if !rs.prevention.reserveAutoTarget(alert.HostID, filePath) {
@@ -412,7 +520,8 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 
 	// 3. Strict containment mode: also auto-terminate critical behavioral/Sigma alerts on non-protected executables.
 	if mode == PreventionStrictContainment && strings.EqualFold(alert.Severity, "critical") && pidStr != "" {
-		if isProtectedAutoTerminateProcess(procName) || isProtectedAutoTerminateProcess(filePath) {
+		baseProc := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(procName), `\`, "/")))
+		if isProtectedAutoTerminateProcess(procName) || isProtectedAutoTerminateProcess(filePath) || protectedBrowserBinaries[baseProc] {
 			return false
 		}
 		if !rs.prevention.reserveAutoTarget(alert.HostID, "pid:"+pidStr) {

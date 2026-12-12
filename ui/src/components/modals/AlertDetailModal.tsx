@@ -2,10 +2,10 @@ import { useState } from 'react';
 import {
   Bell, AlertTriangle, Info, Shield, Radar as RadarIcon, X,
   Skull, FileLock, Ban, ShieldAlert, ShieldCheck, CheckCircle2, RefreshCw,
-  Copy, Check, PauseCircle, PlayCircle, CalendarClock
+  Copy, Check, PauseCircle, PlayCircle, CalendarClock, KeyRound, Server, Clock, AlertOctagon
 } from 'lucide-react';
 import type { Alert, PendingActionRequest } from '@/lib/types';
-import { createMaintenanceWindow } from '@/lib/api';
+import { createMaintenanceWindow, addURLAllowlistEntry } from '@/lib/api';
 import { copyToClipboard, formatAlertForAI, formatTimestamp } from '@/lib/utils';
 import { extractAlertTargets } from '../AlertRow';
 
@@ -19,16 +19,122 @@ export function AlertDetailModal({
   alert: Alert;
   onClose: () => void;
   onRequestAction: (req: PendingActionRequest) => void;
-  onUpdateStatus: (alertIds: string[], status: 'resolved' | 'dismissed' | 'new', resolution?: string) => void;
+  onUpdateStatus: (alertIds: string[], status: 'resolved' | 'dismissed' | 'new', resolution?: string) => void | Promise<void>;
   actionInProgress: string | null;
 }) {
   const [activeTab, setActiveTab] = useState<'details' | 'actions' | 'mitre'>('details');
   const [copiedForAI, setCopiedForAI] = useState(false);
   const [preavisoMsg, setPreavisoMsg] = useState<string | null>(null);
-  const { pid, processName, filePath, remoteIp } = extractAlertTargets(alert);
+  const [fpInProgress, setFpInProgress] = useState(false);
+  const [fpMessage, setFpMessage] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [fpOpen, setFpOpen] = useState(false);
+  const [fpDomainConfirm, setFpDomainConfirm] = useState(false);
+  const [fpScopeProcess, setFpScopeProcess] = useState(true);
+  const [fpScopePrefix, setFpScopePrefix] = useState(true);
+  const [fpScopeKey, setFpScopeKey] = useState(true);
+  const [fpScopeHost, setFpScopeHost] = useState(false);
+  const [fpExpiryHours, setFpExpiryHours] = useState(0);
+  const { pid, processName, filePath, remoteIp, domain, url } = extractAlertTargets(alert);
   const isResolved = alert.status && alert.status !== 'new';
   const ed = (alert.eventData || {}) as Record<string, unknown>;
   const isBehaviorAlert = Boolean(ed.behavior_kind) || (alert.ruleId || '').startsWith('behavior/');
+
+  const allowDomain = (() => {
+    if (domain) return domain;
+    const candidate = url || (alert.iocType === 'domain' ? alert.iocValue : '') || '';
+    if (!candidate) return '';
+    try {
+      const parsed = new URL(candidate.includes('://') ? candidate : `https://${candidate}`);
+      return parsed.hostname;
+    } catch {
+      return '';
+    }
+  })();
+
+  // Contexto disponible en la alerta para acotar el falso positivo. Todo se
+  // deriva de la propia alerta: funciona aunque el proceso ya haya terminado.
+  const processPath = String(ed.path || ed.file_path || filePath || '');
+  const sha256 = String(ed.sha256 || ed.hash || '');
+  const commandLine = String(ed.command_line || '');
+
+  const urlPrefix = (() => {
+    const candidate = url || (alert.iocType === 'url' ? alert.iocValue : '') || '';
+    if (!candidate) return '';
+    try {
+      const parsed = new URL(candidate.includes('://') ? candidate : `https://${candidate}`);
+      const path = parsed.pathname;
+      if (!path || path === '/') return '';
+      return `${parsed.protocol}//${parsed.host}${path.slice(0, path.lastIndexOf('/') + 1)}`;
+    } catch {
+      return '';
+    }
+  })();
+
+  const accessKey = (() => {
+    const haystacks = [url, commandLine].filter(Boolean);
+    if (haystacks.length === 0) return '';
+    const joined = haystacks.join(' ');
+    const direct = joined.match(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/);
+    if (direct) return direct[0];
+    const rclone = joined.match(/access[_-]?key[_-]?id[=:''"\s]+([A-Za-z0-9]{16,128})/i);
+    if (rclone) return rclone[1];
+    const presigned = joined.match(/X-Amz-Credential=([A-Za-z0-9/=%._-]+?)\//i);
+    if (presigned) {
+      const cred = presigned[1];
+      const keyMatch = cred.match(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/) || cred.match(/^([A-Za-z0-9]{16,128})/);
+      if (keyMatch) return keyMatch[1];
+    }
+    return '';
+  })();
+
+  const scopeParts: string[] = [];
+  if (fpScopeProcess && (processName || processPath)) scopeParts.push(`proceso ${processName || processPath}${fpScopeProcess && sha256 ? ` (sha256 ${sha256.slice(0, 12)}…)` : ''}`);
+  if (fpScopePrefix && urlPrefix) scopeParts.push(`ruta ${urlPrefix}`);
+  if (fpScopeKey && accessKey) scopeParts.push(`access key ${accessKey.slice(0, 8)}…`);
+  if (fpScopeHost && alert.hostId) scopeParts.push(`host ${alert.hostId}`);
+  const scopeLabel = scopeParts.length > 0 ? scopeParts.join(' + ') : 'sin ámbito (dominio completo)';
+
+  const handleMarkFalsePositive = async (domainWide: boolean) => {
+    if (!allowDomain || fpInProgress) return;
+    setFpInProgress(true);
+    setFpMessage(null);
+    try {
+      const payload: Parameters<typeof addURLAllowlistEntry>[0] = {
+        target: allowDomain,
+        reason: domainWide
+          ? `Falso positivo de DOMINIO COMPLETO confirmado desde alerta ${alert.id}`
+          : `Falso positivo acotado marcado desde alerta ${alert.id}`,
+      };
+      if (!domainWide) {
+        if (fpScopeProcess && processName) payload.process_name = processName;
+        if (fpScopeProcess && !processName && processPath) payload.process_path = processPath;
+        if (fpScopeProcess && sha256) payload.sha256 = sha256;
+        if (fpScopePrefix && urlPrefix) payload.url_prefix = urlPrefix;
+        if (fpScopeKey && accessKey) payload.access_key = accessKey;
+        if (fpScopeHost && alert.hostId) payload.host_id = alert.hostId;
+        if (fpExpiryHours > 0) payload.expires_at = Math.floor(Date.now() / 1000) + fpExpiryHours * 3600;
+      }
+      await addURLAllowlistEntry(payload);
+      setFpMessage({
+        type: 'ok',
+        text: domainWide
+          ? `Dominio ${allowDomain} permitido para CUALQUIER proceso; no volverá a alertar`
+          : `Permitido con ámbito: ${scopeLabel}. No volverá a alertar dentro de ese ámbito`,
+      });
+      setFpOpen(false);
+      setFpDomainConfirm(false);
+      if (!isResolved) {
+        await onUpdateStatus([alert.id], 'dismissed', `Falso positivo (${scopeLabel}): ${allowDomain}`);
+      }
+    } catch (e) {
+      setFpMessage({
+        type: 'err',
+        text: e instanceof Error ? e.message : 'Error permitiendo dominio',
+      });
+    } finally {
+      setFpInProgress(false);
+    }
+  };
 
   const handleResumeAndPreaviso = async () => {
     try {
@@ -223,6 +329,26 @@ export function AlertDetailModal({
                 Bloquear IP {remoteIp}
               </button>
             )}
+            {(domain || url) && (
+              <button
+                onClick={() =>
+                  onRequestAction({
+                    alertId: alert.id,
+                    actionType: 'block_domain',
+                    targetId: domain || url,
+                    targetType: 'network',
+                    hostId: alert.hostId,
+                    processName,
+                    ruleTitle: alert.ruleTitle,
+                  })
+                }
+                disabled={actionInProgress !== null}
+                className="px-3 py-1.5 rounded-lg text-xs font-medium bg-purple-700 hover:bg-purple-800 text-white flex items-center gap-1.5 disabled:opacity-50"
+              >
+                <Ban className="w-3.5 h-3.5" />
+                Bloquear Dominio
+              </button>
+            )}
             <button
               onClick={() =>
                 onRequestAction({
@@ -264,6 +390,173 @@ export function AlertDetailModal({
                 </>
               )}
             </button>
+            {allowDomain && (
+              <div className="relative">
+                <button
+                  onClick={() => { setFpOpen(!fpOpen); setFpDomainConfirm(false); }}
+                  disabled={fpInProgress || actionInProgress !== null}
+                  title={`Marcar como falso positivo: elige el ámbito exacto que permitir`}
+                  className="px-3 py-1.5 rounded-lg text-xs font-medium bg-emerald-700 hover:bg-emerald-600 text-white flex items-center gap-1.5 disabled:opacity-50"
+                >
+                  <ShieldCheck className="w-3.5 h-3.5" />
+                  {fpInProgress ? 'Permitiendo...' : 'Falso positivo…'}
+                </button>
+                {fpOpen && (
+                  <div className="absolute right-0 top-full mt-2 w-96 max-w-[90vw] bg-slate-900 border border-slate-700 rounded-xl p-4 z-30 shadow-2xl space-y-3 text-xs">
+                    <div className="flex items-center justify-between">
+                      <div className="font-semibold text-white text-sm">Permitir {allowDomain}</div>
+                      <button onClick={() => setFpOpen(false)} className="text-slate-400 hover:text-white">
+                        <X className="w-4 h-4" />
+                      </button>
+                    </div>
+                    <p className="text-slate-400 leading-relaxed">
+                      Elige qué condiciones exactas se permiten. Lo que no encaje en el ámbito
+                      <strong className="text-amber-300"> seguirá alertando y bloqueándose</strong> (p. ej. otro
+                      proceso o bucket distinto).
+                    </p>
+                    <div className="space-y-2">
+                      {(processName || processPath) && (
+                        <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={fpScopeProcess}
+                            onChange={(e) => setFpScopeProcess(e.target.checked)}
+                            className="mt-0.5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
+                          />
+                          <span className="text-slate-200">
+                            Solo este proceso
+                            <span className="block font-mono text-[10px] text-emerald-300 truncate">
+                              {processName || processPath}{sha256 ? ` · ${sha256.slice(0, 16)}…` : ''}
+                            </span>
+                          </span>
+                        </label>
+                      )}
+                      {urlPrefix && (
+                        <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={fpScopePrefix}
+                            onChange={(e) => setFpScopePrefix(e.target.checked)}
+                            className="mt-0.5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
+                          />
+                          <span className="text-slate-200">
+                            Solo esta ruta/bucket
+                            <span className="block font-mono text-[10px] text-emerald-300 break-all">
+                              {urlPrefix}
+                            </span>
+                          </span>
+                        </label>
+                      )}
+                      {accessKey && (
+                        <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                          <input
+                            type="checkbox"
+                            checked={fpScopeKey}
+                            onChange={(e) => setFpScopeKey(e.target.checked)}
+                            className="mt-0.5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
+                          />
+                          <span className="text-slate-200 flex items-start gap-1.5">
+                            <KeyRound className="w-3.5 h-3.5 mt-0.5 text-emerald-300" />
+                            <span>
+                              Solo esta access key
+                              <span className="block font-mono text-[10px] text-emerald-300 truncate">
+                                {accessKey.slice(0, 12)}…
+                              </span>
+                            </span>
+                          </span>
+                        </label>
+                      )}
+                      <label className="flex items-start gap-2.5 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={fpScopeHost}
+                          onChange={(e) => setFpScopeHost(e.target.checked)}
+                          className="mt-0.5 rounded border-slate-600 bg-slate-800 text-emerald-500 focus:ring-emerald-500"
+                        />
+                        <span className="text-slate-200 flex items-start gap-1.5">
+                          <Server className="w-3.5 h-3.5 mt-0.5 text-emerald-300" />
+                          <span>
+                            Solo este endpoint
+                            <span className="block font-mono text-[10px] text-emerald-300">{alert.hostId}</span>
+                          </span>
+                        </span>
+                      </label>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <Clock className="w-3.5 h-3.5 text-slate-400" />
+                      <select
+                        value={fpExpiryHours}
+                        onChange={(e) => setFpExpiryHours(Number(e.target.value))}
+                        className="bg-slate-800 border border-slate-700 rounded px-2 py-1 text-slate-200"
+                      >
+                        <option value={0}>Sin caducidad</option>
+                        <option value={24}>24 horas</option>
+                        <option value={168}>7 días</option>
+                        <option value={720}>30 días</option>
+                      </select>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/70 border border-slate-800 p-2 text-[10px] text-slate-300">
+                      Ámbito resultante: <span className="text-emerald-300 font-medium">{scopeLabel}</span>
+                    </div>
+                    <button
+                      onClick={() => handleMarkFalsePositive(false)}
+                      disabled={fpInProgress}
+                      className="w-full px-3 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white disabled:opacity-50"
+                    >
+                      Permitir con este ámbito
+                    </button>
+                    <div className="flex items-center gap-2 text-[10px] text-slate-500">
+                      <div className="flex-1 border-t border-slate-800" />
+                      o
+                      <div className="flex-1 border-t border-slate-800" />
+                    </div>
+                    {!fpDomainConfirm ? (
+                      <button
+                        onClick={() => setFpDomainConfirm(true)}
+                        className="w-full px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 text-red-300 border border-red-900/60"
+                      >
+                        Permitir dominio completo (todas las apps)…
+                      </button>
+                    ) : (
+                      <div className="rounded-lg bg-red-950/60 border border-red-700 p-2.5 space-y-2">
+                        <div className="flex items-start gap-2 text-red-300">
+                          <AlertOctagon className="w-4 h-4 mt-0.5 flex-shrink-0" />
+                          <p className="leading-relaxed">
+                            Se permitirá <strong>{allowDomain}</strong> para <strong>cualquier proceso y
+                            cualquier ruta</strong> en todos los endpoints, y se desbloqueará en la red.
+                            Un atacante podría exfiltrar datos por este dominio sin que salte alerta.
+                          </p>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() => setFpDomainConfirm(false)}
+                            className="flex-1 px-2 py-1.5 rounded-lg text-[11px] bg-slate-800 hover:bg-slate-700 text-slate-300"
+                          >
+                            Cancelar
+                          </button>
+                          <button
+                            onClick={() => handleMarkFalsePositive(true)}
+                            disabled={fpInProgress}
+                            className="flex-1 px-2 py-1.5 rounded-lg text-[11px] font-semibold bg-red-600 hover:bg-red-700 text-white disabled:opacity-50"
+                          >
+                            Sí, permitir dominio completo
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+            )}
+            {fpMessage && (
+              <span className={`px-2.5 py-1 rounded text-xs border max-w-xs ${
+                fpMessage.type === 'ok'
+                  ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30'
+                  : 'bg-red-500/20 text-red-300 border-red-500/30'
+              }`}>
+                {fpMessage.text}
+              </span>
+            )}
             {!isResolved && (
               <button
                 onClick={() => onUpdateStatus([alert.id], 'resolved', 'Resuelta manualmente por operador')}
@@ -324,6 +617,8 @@ export function AlertDetailModal({
 function AlertDetailsContent({ alert }: { alert: Alert }) {
   const ed = (alert.eventData || {}) as Record<string, unknown>;
   const isBehavior = Boolean(ed.behavior_kind) || (alert.ruleId || '').startsWith('behavior/');
+  const isEmail = alert.detectionMethod === 'email_inspection' || Array.isArray(ed.attachments);
+  const emailAttachments = Array.isArray(ed.attachments) ? (ed.attachments as Array<Record<string, unknown>>) : [];
   const samplePaths = Array.isArray(ed.sample_paths) ? (ed.sample_paths as string[]) : [];
   const reasons = Array.isArray(ed.reasons) ? (ed.reasons as string[]) : [];
 
@@ -334,6 +629,57 @@ function AlertDetailsContent({ alert }: { alert: Alert }) {
         <h3 className="text-sm font-medium text-slate-400 mb-2">Descripción</h3>
         <p className="text-white">{alert.description}</p>
       </div>
+
+      {/* Email & Attachment Forensic Evidence */}
+      {isEmail && (
+        <div className="bg-orange-950/20 border border-orange-500/30 rounded-lg p-4 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h3 className="text-sm font-semibold text-orange-300">Inspección de Correo y Adjuntos</h3>
+            <div className="flex gap-2 text-xs font-mono">
+              {Boolean(ed.spf) && <span className="px-2 py-0.5 rounded bg-slate-900 text-slate-300">SPF: {String(ed.spf)}</span>}
+              {Boolean(ed.dkim) && <span className="px-2 py-0.5 rounded bg-slate-900 text-slate-300">DKIM: {String(ed.dkim)}</span>}
+              {Boolean(ed.dmarc) && <span className="px-2 py-0.5 rounded bg-slate-900 text-slate-300">DMARC: {String(ed.dmarc)}</span>}
+            </div>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2 text-xs">
+            {Boolean(ed.from) && <div><span className="text-slate-400">Remitente:</span> <span className="font-mono text-slate-200">{String(ed.from)}</span></div>}
+            {Boolean(ed.subject) && <div><span className="text-slate-400">Asunto:</span> <span className="text-slate-200">{String(ed.subject)}</span></div>}
+          </div>
+          {emailAttachments.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-xs text-left border border-slate-800">
+                <thead className="bg-slate-900 text-slate-400">
+                  <tr>
+                    <th className="p-2">Adjunto</th>
+                    <th className="p-2">Tipo Esperado / Real</th>
+                    <th className="p-2">Magic Header</th>
+                    <th className="p-2">Entropía</th>
+                    <th className="p-2">SHA-256</th>
+                    <th className="p-2">Score</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800">
+                  {emailAttachments.map((att, idx) => (
+                    <tr key={idx}>
+                      <td className="p-2 font-mono text-white">
+                        {String(att.filename || 'adjunto')}
+                        {Boolean(att.dangerous_mismatch) && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-red-500/20 text-red-400 text-[10px]">SUPLANTADO</span>}
+                        {Boolean(att.has_macros) && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-orange-500/20 text-orange-400 text-[10px]">MACROS</span>}
+                        {Boolean(att.encrypted_archive) && <span className="ml-1.5 px-1.5 py-0.5 rounded bg-purple-500/20 text-purple-400 text-[10px]">ZIP CIFRADO</span>}
+                      </td>
+                      <td className="p-2 font-mono">{String(att.expected_type || '?')} / {String(att.detected_type || '?')}</td>
+                      <td className="p-2 font-mono text-slate-400">{String(att.magic_hex || '').slice(0, 16)}</td>
+                      <td className="p-2 font-mono">{typeof att.entropy === 'number' ? att.entropy.toFixed(2) : String(att.entropy || 0)}</td>
+                      <td className="p-2 font-mono text-slate-400">{String(att.sha256 || '').slice(0, 16)}...</td>
+                      <td className="p-2 font-bold text-orange-400">{String(att.risk_score ?? 0)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Behavioral / Anti-Ransomware Evidence */}
       {isBehavior && (
@@ -501,7 +847,7 @@ function ResponseActionsContent({
   onRequestAction: (req: PendingActionRequest) => void;
   actionInProgress: string | null;
 }) {
-  const { pid, processName, filePath, remoteIp } = extractAlertTargets(alert);
+  const { pid, processName, filePath, remoteIp, domain, url } = extractAlertTargets(alert);
 
   const actions: Array<{
     type: PendingActionRequest['actionType'];

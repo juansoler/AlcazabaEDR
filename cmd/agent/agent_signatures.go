@@ -340,7 +340,7 @@ func extractYaraBundle(gzData []byte, destDir string) error {
 		if err != nil {
 			return err
 		}
-		_, copyErr := io.Copy(f, io.LimitReader(tr, 4<<20))
+		_, copyErr := io.Copy(f, io.LimitReader(tr, 32<<20))
 		f.Close()
 		if copyErr != nil {
 			return copyErr

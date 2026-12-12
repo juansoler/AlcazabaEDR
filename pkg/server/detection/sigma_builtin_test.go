@@ -310,6 +310,213 @@ detection:
 	}
 }
 
+func TestSigma_NonFileHashEnvelopesIgnoredByFileRules(t *testing.T) {
+	engine := loadedBuiltinEngine(t)
+	ctx := context.Background()
+
+	// Regression: Chrome browser-history Google search URL containing "model"
+	// (*del* substring) transported over EVENT_TYPE_HASH must produce 0 alerts.
+	googleURL := "https://www.google.com/search?q=ollama+error+llama_init_from_model"
+	urlPayload, err := pb.EncodeURLPayload(pb.URLTelemetryPayload{
+		URL:         googleURL,
+		Domain:      "www.google.com",
+		ProcessName: "chrome.exe",
+		Source:      "browser_history",
+		Timestamp:   1796907323,
+	})
+	if err != nil {
+		t.Fatalf("EncodeURLPayload: %v", err)
+	}
+	urlEvent := &pb.Event{
+		EventId:   "url-regression-1",
+		HostId:    "casa-8ad633391e19",
+		EventType: pb.EventType_EVENT_TYPE_HASH,
+		Timestamp: 1796907323,
+		EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+			FilePath:    googleURL,
+			ProcessName: urlPayload,
+			Timestamp:   1796907323,
+		}},
+	}
+	alerts, err := engine.EvaluateEvent(ctx, urlEvent, "windows")
+	if err != nil {
+		t.Fatalf("EvaluateEvent(url): %v", err)
+	}
+	if len(alerts) != 0 {
+		t.Fatalf("expected 0 alerts for benign browser_history url event, got %v", alertIDs(alerts))
+	}
+
+	// All synthetic EVENT_TYPE_HASH envelopes must be ignored by file_* rules
+	// even if FilePath ends with ".locked" (which matches edr-006 on real files).
+	syntheticPrefixes := []string{
+		pb.URLEventPrefix + `{"url":"https://example.com/doc.locked"}`,
+		pb.EmailEventPrefix + `{"subject":"doc.locked"}`,
+		pb.BehaviorEventPrefix + `{"kind":"entropy_burst"}`,
+		"fim:modified|high|abc123",
+		"yara:TestRule|high|TestThreat",
+		"reg:set|high|details",
+	}
+	for _, proc := range syntheticPrefixes {
+		ev := &pb.Event{
+			EventId:   "synth-" + proc[:4],
+			HostId:    "host-1",
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    `C:\Users\bob\doc.locked`,
+				ProcessName: proc,
+			}},
+		}
+		got, err := engine.EvaluateEvent(ctx, ev, "windows")
+		if err != nil {
+			t.Fatalf("EvaluateEvent(%q): %v", proc, err)
+		}
+		for _, a := range got {
+			if a.RuleID == "edr-006" || a.RuleID == "edr-015" {
+				t.Errorf("synthetic envelope %q triggered file rule %s", proc, a.RuleID)
+			}
+		}
+	}
+
+	// Category-less Sigma rule referencing TargetFilename must also ignore url: envelopes.
+	noCatEngine := engineWith(t, parseRule(t, `
+title: Category-less file check
+id: test-nocat-file
+level: high
+detection:
+    selection:
+        TargetFilename|contains: 'google.com'
+    condition: selection
+`))
+	got, err := noCatEngine.EvaluateEvent(ctx, urlEvent, "windows")
+	if err != nil {
+		t.Fatalf("EvaluateEvent(noCat): %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("expected 0 alerts for category-less rule on url: envelope, got %v", alertIDs(got))
+	}
+
+	// Genuine file hash event (no synthetic prefix) must still trigger edr-006.
+	realFileEv := &pb.Event{
+		EventId:   "real-file-1",
+		HostId:    "host-1",
+		EventType: pb.EventType_EVENT_TYPE_HASH,
+		EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+			FilePath:    `C:\Users\bob\doc.locked`,
+			ProcessName: "ransom.exe",
+		}},
+	}
+	got, err = engine.EvaluateEvent(ctx, realFileEv, "windows")
+	if err != nil {
+		t.Fatalf("EvaluateEvent(realFile): %v", err)
+	}
+	if !equalStrings(alertIDs(got), []string{"edr-006"}) {
+		t.Fatalf("expected [edr-006] for real .locked file event, got %v", alertIDs(got))
+	}
+
+	// Genuine reg: event must still trigger edr-017.
+	regEv := &pb.Event{
+		EventId:   "real-reg-1",
+		HostId:    "host-1",
+		EventType: pb.EventType_EVENT_TYPE_HASH,
+		EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+			FilePath:    `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Evil`,
+			ProcessName: `reg:set|high|C:\Temp\evil.exe`,
+		}},
+	}
+	got, err = engine.EvaluateEvent(ctx, regEv, "windows")
+	if err != nil {
+		t.Fatalf("EvaluateEvent(reg): %v", err)
+	}
+	if !equalStrings(alertIDs(got), []string{"edr-017"}) {
+		t.Fatalf("expected [edr-017] for reg event, got %v", alertIDs(got))
+	}
+}
+
+func TestSigma_EDR015DestructiveTools(t *testing.T) {
+	engine := loadedBuiltinEngine(t)
+	ctx := context.Background()
+
+	// Negative: real file hash events with "del" or "rm" substrings must not trigger edr-015.
+	for _, path := range []string{
+		`C:\Users\Admin\Downloads\llama-model.gguf`,
+		`C:\Users\Admin\Downloads\firmware.bin`,
+	} {
+		ev := &pb.Event{
+			EventId:   "file-benign",
+			HostId:    "host-1",
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    path,
+				ProcessName: "chrome.exe",
+			}},
+		}
+		alerts, err := engine.EvaluateEvent(ctx, ev, "windows")
+		if err != nil {
+			t.Fatalf("EvaluateEvent(%s): %v", path, err)
+		}
+		for _, a := range alerts {
+			if a.RuleID == "edr-015" {
+				t.Errorf("benign file %s triggered edr-015", path)
+			}
+		}
+	}
+
+	// Negative: benign administrative invocations.
+	benignProcs := []struct {
+		name string
+		path string
+		cmd  string
+	}{
+		{"vssadmin.exe", `C:\Windows\System32\vssadmin.exe`, `vssadmin.exe list shadows`},
+		{"wbadmin.exe", `C:\Windows\System32\wbadmin.exe`, `wbadmin.exe get versions`},
+		{"cipher.exe", `C:\Windows\System32\cipher.exe`, `cipher.exe /c C:\Users\bob\doc.txt`},
+		{"bcdedit.exe", `C:\Windows\System32\bcdedit.exe`, `bcdedit.exe /enum`},
+		{"cmd.exe", `C:\Windows\System32\cmd.exe`, `cmd.exe /c dir`},
+	}
+	for _, p := range benignProcs {
+		ev := processEvent(p.name, p.path, p.cmd, "services.exe")
+		alerts, err := engine.EvaluateEvent(ctx, ev, "windows")
+		if err != nil {
+			t.Fatalf("EvaluateEvent(%s): %v", p.cmd, err)
+		}
+		for _, a := range alerts {
+			if a.RuleID == "edr-015" {
+				t.Errorf("benign command %q triggered edr-015", p.cmd)
+			}
+		}
+	}
+
+	// Positive: destructive deletion / recovery inhibition commands must trigger edr-015.
+	maliciousProcs := []struct {
+		name string
+		path string
+		cmd  string
+	}{
+		{"vssadmin.exe", `C:\Windows\System32\vssadmin.exe`, `vssadmin.exe delete shadows /all /quiet`},
+		{"wbadmin.exe", `C:\Windows\System32\wbadmin.exe`, `wbadmin.exe delete catalog -quiet`},
+		{"wmic.exe", `C:\Windows\System32\wbem\wmic.exe`, `wmic.exe shadowcopy delete`},
+		{"cipher.exe", `C:\Windows\System32\cipher.exe`, `cipher.exe /w:C:\`},
+		{"sdelete64.exe", `C:\Tools\sdelete64.exe`, `sdelete64.exe -p 3 C:\secret.docx`},
+		{"bcdedit.exe", `C:\Windows\System32\bcdedit.exe`, `bcdedit.exe /set {default} recoveryenabled no`},
+	}
+	for _, p := range maliciousProcs {
+		ev := processEvent(p.name, p.path, p.cmd, "cmd.exe")
+		alerts, err := engine.EvaluateEvent(ctx, ev, "windows")
+		if err != nil {
+			t.Fatalf("EvaluateEvent(%s): %v", p.cmd, err)
+		}
+		found := false
+		for _, a := range alerts {
+			if a.RuleID == "edr-015" {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("destructive command %q did not trigger edr-015 (got %v)", p.cmd, alertIDs(alerts))
+		}
+	}
+}
+
 func upper(s string) string {
 	out := []byte(s)
 	for i, c := range out {

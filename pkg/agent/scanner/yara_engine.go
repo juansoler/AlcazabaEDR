@@ -19,6 +19,7 @@ import (
 
 const (
 	defaultMaxScanBytes     int64 = 32 << 20 // 32 MiB
+	maxPureGoRuleFileBytes  int64 = 1 << 20  // 1 MiB (skip monolithic bundles in linear pure-Go engine)
 	maxZipEntries                 = 32
 	maxZipEntryBytes        int64 = 8 << 20  // 8 MiB per entry
 	maxZipTotalExtractBytes int64 = 16 << 20 // 16 MiB total across archive
@@ -82,6 +83,10 @@ func (s *RuleScanner) LoadDir(dir string) (loaded int, skipped int, err error) {
 		}
 		ext := strings.ToLower(filepath.Ext(d.Name()))
 		if ext != ".yar" && ext != ".yara" {
+			return nil
+		}
+		if info, infoErr := d.Info(); infoErr == nil && info.Size() > maxPureGoRuleFileBytes {
+			skipped++
 			return nil
 		}
 		data, readErr := os.ReadFile(path)

@@ -59,7 +59,7 @@ export function formatActionFeedback(status: string, message?: string): string {
     return 'El gestor de acciones está deshabilitado en el servidor.';
   }
   if (lower.includes('not running')) {
-    return 'El proceso ya no está en ejecución en el endpoint.';
+    return 'El proceso ya no está en ejecución (terminó por sí solo). Puedes marcar la alerta como falso positivo con ámbito para evitar avisos futuros.';
   }
   if (lower.includes('protected system process')) {
     return 'Operación denegada: el proceso es un proceso protegido del sistema.';

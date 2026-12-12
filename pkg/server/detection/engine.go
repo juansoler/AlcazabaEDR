@@ -29,6 +29,8 @@ import (
 type MasterEngine struct {
 	sigmaEngine *DetectionEngine
 	iocEngine   *IOCEngine
+	urlMatcher  URLMatcher
+	urlRep      URLReputationEvaluator
 	enabled     bool
 	mu          sync.RWMutex
 }
@@ -53,6 +55,12 @@ func (m *MasterEngine) Initialize() error {
 func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]Alert, error) {
 	m.mu.RLock()
 	enabled := m.enabled
+	urlMatcher := m.urlMatcher
+	urlRep := m.urlRep
+	var hashMatcher FileIOCMatcher
+	if m.iocEngine != nil && m.iocEngine.IsEnabled() {
+		hashMatcher = m.iocEngine.matcher
+	}
 	m.mu.RUnlock()
 	if !enabled || event == nil {
 		return nil, nil
@@ -71,11 +79,13 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 			allAlerts = append(allAlerts, i)
 		}
 	}
-	// Agent-side YARA, FIM, Registry, and Behavior matches are reported via HashEvent.ProcessName.
+	// Agent-side YARA, FIM, Registry, Behavior, URL, and Email matches.
 	allAlerts = append(allAlerts, evaluateAgentYARAHit(event)...)
 	allAlerts = append(allAlerts, evaluateAgentFIMEvent(event)...)
 	allAlerts = append(allAlerts, evaluateAgentRegistryEvent(event)...)
 	allAlerts = append(allAlerts, evaluateAgentBehaviorEvent(event)...)
+	allAlerts = append(allAlerts, evaluateURLAndDNSEvent(ctx, event, urlMatcher, urlRep)...)
+	allAlerts = append(allAlerts, evaluateAgentEmailEvent(event, urlMatcher, hashMatcher)...)
 	return allAlerts, nil
 }
 
@@ -362,12 +372,17 @@ func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
 }
 
 func (m *MasterEngine) GetEngineStats() map[string]interface{} {
+	m.mu.RLock()
+	urlEnabled := m.urlMatcher != nil
+	m.mu.RUnlock()
 	return map[string]interface{}{
-		"sigma":   m.sigmaEngine.GetRuleStats(),
-		"yara":    map[string]interface{}{"enabled": true, "source": "agent_bundle"},
-		"ioc":     map[string]interface{}{"enabled": m.iocEngine != nil && m.iocEngine.IsEnabled()},
-		"engines": 3,
-		"enabled": m.IsEnabled(),
+		"sigma":       m.sigmaEngine.GetRuleStats(),
+		"yara":        map[string]interface{}{"enabled": true, "source": "agent_bundle"},
+		"ioc":         map[string]interface{}{"enabled": m.iocEngine != nil && m.iocEngine.IsEnabled()},
+		"url_intel":   map[string]interface{}{"enabled": urlEnabled},
+		"email_guard": map[string]interface{}{"enabled": true},
+		"engines":     5,
+		"enabled":     m.IsEnabled(),
 	}
 }
 
@@ -403,6 +418,20 @@ func (m *MasterEngine) SetFileIOCMatcher(matcher FileIOCMatcher) *IOCEngine {
 	defer m.mu.Unlock()
 	m.iocEngine = NewIOCEngine(matcher)
 	return m.iocEngine
+}
+
+// SetURLMatcher attaches the URL/domain threat-intel feed matcher.
+func (m *MasterEngine) SetURLMatcher(matcher URLMatcher) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.urlMatcher = matcher
+}
+
+// SetURLReputationEngine attaches the full 0-100 URL reputation and scoring engine.
+func (m *MasterEngine) SetURLReputationEngine(rep URLReputationEvaluator) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.urlRep = rep
 }
 
 // SigmaRuleCount reports how many Sigma rules are loaded.

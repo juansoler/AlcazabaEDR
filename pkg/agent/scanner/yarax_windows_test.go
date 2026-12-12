@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestYaraX_AvailableAndEngineSelection(t *testing.T) {
@@ -204,6 +205,7 @@ func TestYaraX_LoadRepoWindowsAndMultiCorpus(t *testing.T) {
 		t.Skip("yara_x_capi.dll not available")
 	}
 
+	start := time.Now()
 	loadedMulti, skippedMulti, err := eng.LoadDir(filepath.Join("..", "..", "..", "rules", "yara"))
 	if err != nil {
 		t.Fatalf("LoadDir rules/yara: %v", err)
@@ -214,9 +216,12 @@ func TestYaraX_LoadRepoWindowsAndMultiCorpus(t *testing.T) {
 	}
 
 	total := eng.RuleCount()
-	t.Logf("YARA-X loaded %d rules (multi=%d skipped=%d, windows=%d skipped=%d)", total, loadedMulti, skippedMulti, loadedWin, skippedWin)
-	if total < 1000 {
-		t.Fatalf("expected >= 1000 compiled rules from repo corpus, got %d", total)
+	t.Logf("YARA-X loaded %d rules in %s (multi=%d skipped=%d, windows=%d skipped=%d)", total, time.Since(start).Round(time.Millisecond), loadedMulti, skippedMulti, loadedWin, skippedWin)
+	if skippedMulti != 0 || skippedWin != 0 {
+		t.Fatalf("expected 0 skipped rules, got multi=%d windows=%d", skippedMulti, skippedWin)
+	}
+	if total < 6000 {
+		t.Fatalf("expected >= 6000 compiled rules from repo corpus (Elastic + YARA Forge Core), got %d", total)
 	}
 
 	// Verify concurrent scans across goroutines work safely.

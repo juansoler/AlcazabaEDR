@@ -54,7 +54,7 @@ func BuildYaraBundle(rulesRoot, platform string) ([]byte, string, int, error) {
 			if _, err := tw.Write(data); err != nil {
 				return err
 			}
-			count++
+			count += countYaraRules(data)
 			return nil
 		})
 		if err != nil {
@@ -73,4 +73,52 @@ func BuildYaraBundle(rulesRoot, platform string) ([]byte, string, int, error) {
 
 	sum := sha256.Sum256(buf.Bytes())
 	return buf.Bytes(), hex.EncodeToString(sum[:]), count, nil
+}
+
+// countYaraRules counts non-comment YARA rule declarations in a .yar file.
+func countYaraRules(data []byte) int {
+	count := 0
+	inBlockComment := false
+	lines := strings.Split(string(data), "\n")
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		if inBlockComment {
+			if idx := strings.Index(line, "*/"); idx >= 0 {
+				inBlockComment = false
+				line = strings.TrimSpace(line[idx+2:])
+			} else {
+				continue
+			}
+		}
+		for strings.HasPrefix(line, "/*") {
+			if idx := strings.Index(line, "*/"); idx >= 0 {
+				line = strings.TrimSpace(line[idx+2:])
+			} else {
+				inBlockComment = true
+				line = ""
+				break
+			}
+		}
+		if line == "" || strings.HasPrefix(line, "//") {
+			continue
+		}
+		for {
+			if strings.HasPrefix(line, "private ") || strings.HasPrefix(line, "private\t") {
+				line = strings.TrimSpace(line[len("private"):])
+				continue
+			}
+			if strings.HasPrefix(line, "global ") || strings.HasPrefix(line, "global\t") {
+				line = strings.TrimSpace(line[len("global"):])
+				continue
+			}
+			break
+		}
+		if strings.HasPrefix(line, "rule ") || strings.HasPrefix(line, "rule\t") {
+			count++
+		}
+	}
+	if count == 0 && len(bytes.TrimSpace(data)) > 0 {
+		return 1
+	}
+	return count
 }

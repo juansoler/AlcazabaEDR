@@ -25,6 +25,7 @@ import (
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/emailproxy"
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/fleet"
 	"sentinel/pkg/server/ingest"
@@ -138,6 +139,23 @@ func main() {
 		log.Println("ThreatFox IOC feed enabled")
 	} else {
 		log.Println("ThreatFox IOC feed disabled (set THREATFOX_ENABLED=true to enable)")
+	}
+
+	urlFeeds := enrichment.NewURLFeedManager(enrichment.URLFeedConfigFromEnv("data"), nil)
+	if threatFoxClient != nil {
+		urlFeeds.SetThreatFox(threatFoxClient)
+	}
+	urlRepEngine := enrichment.NewURLReputationEngine(urlFeeds, enrichment.URLOnlineConfigFromEnv(), nil)
+	if pgClient != nil {
+		urlRepEngine.SetStore(postgresURLVerdictStore{db: pgClient})
+		log.Println("URL reputation verdicts are kept in PostgreSQL")
+	}
+	if urlFeeds.Config().Enabled {
+		detectionEngine.SetURLMatcher(urlFeeds)
+		detectionEngine.SetURLReputationEngine(urlRepEngine)
+		log.Println("Malicious URL feeds & reputation engine enabled (URLhaus/OpenPhish/PhishTank/Phishunt)")
+	} else {
+		log.Println("Malicious URL feeds disabled (URL_PROTECTION_ENABLED=false)")
 	}
 
 	// Initialize event pipeline
@@ -436,6 +454,12 @@ func main() {
 	if threatFoxClient != nil {
 		go refreshThreatFoxIOCs(threatIntelCtx, threatFoxClient, cfg.ThreatFoxRefresh)
 	}
+	if urlFeeds != nil && urlFeeds.Config().Enabled {
+		go refreshURLFeeds(threatIntelCtx, urlFeeds, urlFeeds.Config().RefreshInterval)
+	}
+	if pgClient != nil {
+		go pruneHashVerdicts(threatIntelCtx, hashVerdictPruneInterval, pgClient.DeleteExpiredURLVerdicts)
+	}
 	if hashReputation != nil {
 		go hashReputation.Start(threatIntelCtx)
 		if pgClient != nil {
@@ -477,9 +501,48 @@ func main() {
 	responseServer.onInventoryCollected = fleetServer.RecordInventoryAndEvaluate
 	server.onHeartbeat = fleetMgr.RecordResourceSample
 
+	protectionServer := NewProtectionServer(urlFeeds, server, responseServer, streamManager, wsHub, "data")
+	protectionServer.urlRep = urlRepEngine
+	urlRepEngine.SetAllowlistCheck(func(req enrichment.URLRiskRequest, domain, rawURL string) bool {
+		if responseServer == nil || responseServer.responseMgr == nil {
+			return false
+		}
+		allowCtx := response.AllowContext{
+			ProcessName: req.ProcessName,
+			ProcessPath: req.ProcessPath,
+			SHA256:      req.SHA256,
+			HostID:      req.HostID,
+			RawURL:      firstNonEmptyStr(rawURL, domain),
+			CommandLine: req.CommandLine,
+		}
+		if domain != "" {
+			if allowed, _ := responseServer.responseMgr.IsAllowedCtx("domain", domain, allowCtx); allowed {
+				return true
+			}
+		}
+		if rawURL != "" {
+			if allowed, _ := responseServer.responseMgr.IsAllowedCtx("url", rawURL, allowCtx); allowed {
+				return true
+			}
+		}
+		return false
+	})
+	server.protectionServer = protectionServer
+	if smtpListen := strings.TrimSpace(os.Getenv("EMAIL_SMTP_PROXY_ADDR")); smtpListen != "" {
+		smtpUpstream := strings.TrimSpace(os.Getenv("EMAIL_SMTP_UPSTREAM_ADDR"))
+		protectionServer.smtpProxyAddr = smtpListen
+		proxy := emailproxy.NewSMTPProxy(smtpListen, smtpUpstream, protectionServer.InspectSMTPMessage)
+		go func() {
+			if err := proxy.Start(threatIntelCtx); err != nil {
+				log.Printf("smtp proxy error: %v", err)
+			}
+		}()
+	}
+
 	server.onStreamConnected = func(hostID string) {
 		fleetServer.DispatchQueuedJobsForHost(hostID)
 		maintenanceServer.SyncHost(hostID)
+		protectionServer.SyncHost(hostID)
 	}
 
 	server.sysStatus = &SystemStatusProvider{
@@ -488,6 +551,9 @@ func main() {
 		deployServer:          deployServer,
 		prevention:            responseServer.prevention,
 		threatFox:             threatFoxClient,
+		urlFeeds:              urlFeeds,
+		urlRep:                urlRepEngine,
+		emailQuarantineCount:  protectionServer.EmailQuarantineCount,
 		threatIntelCfg:        threatIntelCfg,
 		smtpEnabled:           notifier != nil,
 		smtpHost:              strings.TrimSpace(os.Getenv("SMTP_HOST")),
@@ -581,6 +647,28 @@ func refreshThreatFoxIOCs(ctx context.Context, client *enrichment.ThreatFoxClien
 				log.Printf("threatfox: refresh failed: %v", err)
 			} else {
 				log.Printf("threatfox: %d indicators cached", len(client.IOCs()))
+			}
+			timer.Reset(interval)
+		}
+	}
+}
+
+func refreshURLFeeds(ctx context.Context, mgr *enrichment.URLFeedManager, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Hour
+	}
+	timer := time.NewTimer(0)
+	defer timer.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if err := mgr.RefreshAll(ctx); err != nil {
+				log.Printf("url_feeds: refresh warning: %v", err)
+			} else {
+				st := mgr.Stats()
+				log.Printf("url_feeds: %d malicious URLs and %d domains cached", st.TotalURLs, st.TotalDomains)
 			}
 			timer.Reset(interval)
 		}

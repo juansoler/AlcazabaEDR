@@ -22,6 +22,7 @@ import (
 var (
 	eventSequence   atomic.Uint64
 	agentEventsChan atomic.Pointer[chan *pb.Event]
+	notifyThreatFn  = platformNotifyThreat
 )
 
 // eventID returns a unique event identifier. The nanosecond timestamp plus a
@@ -100,6 +101,22 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 		if proc == "" {
 			proc = d.ProcessName
 		}
+		if matched, blocked := isLocallyBlockedURLOrDomain("", d.QueryName); blocked {
+			snap := globalState.Snapshot()
+			if snap.PreventionMode != "detect_only" {
+				_ = blockDomainOrURL(d.QueryName)
+			}
+			globalState.AddDetection(LocalDetection{
+				Severity:    "high",
+				Source:      "url_blocklist",
+				RuleID:      "url_intel/local_block",
+				Title:       "Acceso a dominio malicioso bloqueado: " + d.QueryName,
+				Description: fmt.Sprintf("Dominio %s bloqueado localmente (coincide con %s)", d.QueryName, matched),
+				ProcessName: proc,
+				PID:         fmt.Sprintf("%d", d.PID),
+				Status:      "mitigated",
+			})
+		}
 		return &pb.Event{
 			EventId:   eventID("dns"),
 			HostId:    hostID,
@@ -112,6 +129,124 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 				Pid:           int32(d.PID),
 				ProcessName:   proc,
 				Timestamp:     d.Timestamp,
+			}},
+		}, true
+
+	case *collectors.URLAccessData:
+		blocked := false
+		actionTaken := ""
+		if matched, ok := isLocallyBlockedURLOrDomain(d.URL, d.Domain); ok {
+			blocked = true
+			if globalState.Snapshot().PreventionMode != "detect_only" {
+				target := d.Domain
+				if target == "" || common.IsSharedHostingDomain(target) {
+					target = d.URL
+				}
+				if res := blockDomainOrURL(target); res.Success {
+					actionTaken = "blocked"
+				}
+			}
+			globalState.AddDetection(LocalDetection{
+				Severity:    "high",
+				Source:      "url_blocklist",
+				RuleID:      "url_intel/local_block",
+				Title:       "Acceso a URL maliciosa bloqueado",
+				Description: fmt.Sprintf("URL %s bloqueada (coincide con %s)", d.URL, matched),
+				ProcessName: d.ProcessName,
+				PID:         fmt.Sprintf("%d", d.PID),
+				Status:      "mitigated",
+			})
+		}
+		encoded, err := common.EncodeURLPayload(common.URLTelemetryPayload{
+			URL:         d.URL,
+			Domain:      d.Domain,
+			PID:         uint32(d.PID),
+			ProcessName: d.ProcessName,
+			ProcessPath: d.ProcessPath,
+			Source:      d.Source,
+			Blocked:     blocked,
+			ActionTaken: actionTaken,
+			Timestamp:   d.Timestamp,
+		})
+		if err != nil {
+			return nil, false
+		}
+		return &pb.Event{
+			EventId:   eventID("url"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    d.URL,
+				ProcessName: encoded,
+				Pid:         int32(d.PID),
+				Timestamp:   d.Timestamp,
+			}},
+		}, true
+
+	case *collectors.EmailEventData:
+		if d.Result == nil {
+			return nil, false
+		}
+		var firstSHA string
+		var firstSize int64
+		for _, att := range d.Result.Attachments {
+			if firstSHA == "" && att.SHA256 != "" {
+				firstSHA = att.SHA256
+				firstSize = att.Size
+			}
+		}
+		snap := globalState.Snapshot()
+		if d.Result.RiskScore >= 70 && snap.PreventionMode != "detect_only" && d.FilePath != "" &&
+			!isProtectedOfflineAutoPath(d.FilePath) && !isAllowlistedLocally(d.FilePath, firstSHA) {
+			res := quarantineFileWithMeta(d.FilePath, "Auto-cuarentena local por correo/adjunto malicioso", "")
+			if res.Success {
+				d.Result.ActionTaken = "quarantined"
+				log.Printf("EMAIL AUTO-QUARANTINE: %s (score=%d)", d.FilePath, d.Result.RiskScore)
+			}
+		}
+		if d.Result.RiskScore >= 40 {
+			detStatus := "active"
+			if d.Result.ActionTaken == "quarantined" {
+				detStatus = "mitigated"
+			}
+			globalState.AddDetection(LocalDetection{
+				Severity:    d.Result.Severity,
+				Source:      "email_guard",
+				RuleID:      "email/malicious_email",
+				Title:       fmt.Sprintf("Correo/adjunto sospechoso (%s)", filepath.Base(d.FilePath)),
+				Description: strings.Join(d.Result.Reasons[:min(len(d.Result.Reasons), 3)], "; "),
+				FilePath:    d.FilePath,
+				SHA256:      firstSHA,
+				Status:      detStatus,
+			})
+			if d.Result.Severity == "critical" || d.Result.Severity == "high" {
+				go notifyThreatFn(
+					"Correo o adjunto malicioso bloqueado",
+					fmt.Sprintf("Archivo: %s\nVeredicto: %s (score %d)\n%s",
+						filepath.Base(d.FilePath), d.Result.Verdict, d.Result.RiskScore,
+						strings.Join(d.Result.Reasons[:min(len(d.Result.Reasons), 3)], "\n")),
+					d.Result.Severity,
+					"",
+					"",
+				)
+			}
+		}
+		encoded, err := common.EncodeEmailPayload(*d.Result)
+		if err != nil {
+			return nil, false
+		}
+		return &pb.Event{
+			EventId:   eventID("mail"),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_HASH,
+			Timestamp: now,
+			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+				FilePath:    d.FilePath,
+				Sha256:      firstSHA,
+				FileSize:    firstSize,
+				ProcessName: encoded,
+				Timestamp:   d.Timestamp,
 			}},
 		}, true
 	case *collectors.RegistryData:
@@ -305,6 +440,9 @@ func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
 	behMon := getBehaviorMonitor()
 	canaries := collectors.NewCanaryCollector(hostID, nil, behMon.RecentHighWritePIDs)
 	entropyMon := collectors.NewRansomwareEntropyMonitor(nil, behMon.RecentHighWritePIDs)
+	emails := collectors.NewEmailCollector()
+	urls := collectors.NewURLMonitor()
+	browsers := collectors.NewBrowserHistoryMonitor()
 
 	go processes.Start(ctx, items)
 	go connections.Start(ctx, items)
@@ -313,6 +451,9 @@ func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
 	go fim.Start(ctx, items)
 	go canaries.Start(ctx, items)
 	go entropyMon.Start(ctx, items)
+	go emails.Start(ctx, items)
+	go urls.Start(ctx, items)
+	go browsers.Start(ctx, items)
 
 	pumpEvents(ctx, items, hostID, buffer)
 }
@@ -446,6 +587,20 @@ func pumpEvents(ctx context.Context, items <-chan interface{}, hostID string, bu
 			case *collectors.ProcessData:
 				if d.Path != "" {
 					go scanAndEmitYARA(ctx, hostID, d.Path, d.Hash, 0, int32(d.ID), buffer)
+				}
+				if d.CommandLine != "" && globalState.Snapshot().PreventionMode != "detect_only" {
+					for _, u := range common.ExtractURLsFromText(d.CommandLine) {
+						if _, blocked := isLocallyBlockedURLOrDomain(u, ""); blocked {
+							_, host, _ := common.NormalizeURL(u)
+							if host != "" && !common.IsSharedHostingDomain(host) {
+								_ = blockDomainOrURL(host)
+							}
+						}
+					}
+				}
+			case *collectors.EmailEventData:
+				if d.FilePath != "" && (d.Result == nil || d.Result.ActionTaken != "quarantined") {
+					go scanAndEmitYARA(ctx, hostID, d.FilePath, "", 0, 0, buffer)
 				}
 			}
 			select {

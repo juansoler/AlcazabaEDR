@@ -688,6 +688,11 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 
 		// External NIDS/NDR/Cloud sensor ingestion (Suricata, Zeek, Falco, Tetragon)
 		registerExternalIngestRoutes(api, server)
+
+		// Web & Email protection endpoints (URL feeds, custom blocklist, email/attachment inspection)
+		if server != nil && server.protectionServer != nil {
+			server.protectionServer.SetupRoutes(api)
+		}
 	}
 
 	// WebSocket alerts stream. Browsers cannot set headers on WebSocket

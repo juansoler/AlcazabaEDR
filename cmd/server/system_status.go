@@ -22,6 +22,9 @@ type SystemStatusProvider struct {
 	deployServer          *DeployServer
 	prevention            *PreventionController
 	threatFox             *enrichment.ThreatFoxClient
+	urlFeeds              *enrichment.URLFeedManager
+	urlRep                *enrichment.URLReputationEngine
+	emailQuarantineCount  func() int
 	threatIntelCfg        *enrichment.ThreatIntelConfig
 	smtpEnabled           bool
 	smtpHost              string
@@ -120,6 +123,7 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 	var uptimeSec int64
 	var tlsOn, yaraSigned bool
 	var threatFoxCount int
+	var malURLCount, malDomainCount, blockedEmailsCount int
 	var integrations []IntegrationInfo
 
 	if p != nil {
@@ -129,6 +133,19 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 		yaraSigned = p.yaraSigned
 		if p.threatFox != nil {
 			threatFoxCount = len(p.threatFox.IOCs())
+		}
+		var urlStats enrichment.URLFeedStats
+		if p.urlFeeds != nil {
+			urlStats = p.urlFeeds.Stats()
+			malURLCount = urlStats.TotalURLs
+			malDomainCount = urlStats.TotalDomains
+		}
+		if p.emailQuarantineCount != nil {
+			blockedEmailsCount = p.emailQuarantineCount()
+		}
+		var onlineCfg enrichment.URLOnlineConfig
+		if p.urlRep != nil {
+			onlineCfg = p.urlRep.OnlineConfig()
 		}
 
 		vtEnabled := p.hashReputationEnabled && p.virusTotalConfigured
@@ -228,6 +245,103 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 				Description: "Reglas declarativas de respuesta automática (SENTINEL_POLICY_FILE)",
 				Items:       p.policyCount,
 			},
+			{
+				ID:          "urlhaus",
+				Name:        "URLhaus (abuse.ch)",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     urlStats.Enabled && urlStats.Config.URLhausEnabled,
+				Configured:  urlStats.Config.URLhausEnabled,
+				Description: "Base de datos pública de URLs maliciosas y distribución de malware",
+				Items:       urlStats.SourceCounts["urlhaus"],
+			},
+			{
+				ID:          "openphish",
+				Name:        "OpenPhish",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     urlStats.Enabled && urlStats.Config.OpenPhishEnabled,
+				Configured:  urlStats.Config.OpenPhishEnabled,
+				Description: "Feed público de URLs activas de phishing",
+				Items:       urlStats.SourceCounts["openphish"],
+			},
+			{
+				ID:          "phishtank",
+				Name:        "PhishTank",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     urlStats.Enabled && urlStats.Config.PhishTankEnabled,
+				Configured:  urlStats.Config.PhishTankEnabled,
+				Description: "Base de datos colaborativa de phishing verificado (PHISHTANK_ENABLED)",
+				Items:       urlStats.SourceCounts["phishtank"],
+			},
+			{
+				ID:          "phishunt",
+				Name:        "Phishunt",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     urlStats.Enabled && urlStats.Config.PhishuntEnabled,
+				Configured:  urlStats.Config.PhishuntEnabled,
+				Description: "Feed comunitario de dominios y URLs de phishing activas (PHISHUNT_ENABLED)",
+				Items:       urlStats.SourceCounts["phishunt"],
+			},
+			{
+				ID:          "phishstats",
+				Name:        "PhishStats",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     urlStats.Enabled && urlStats.Config.PhishStatsEnabled,
+				Configured:  urlStats.Config.PhishStatsEnabled,
+				Description: "Base de datos de phishing con puntuación de riesgo (PHISHSTATS_ENABLED)",
+				Items:       urlStats.SourceCounts["phishstats"],
+			},
+			{
+				ID:          "phishing_database",
+				Name:        "Phishing.Database",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     urlStats.Enabled && urlStats.Config.PhishingDBEnabled,
+				Configured:  urlStats.Config.PhishingDBEnabled,
+				Description: "Phishing-Database/Phishing.Database: enlaces, dominios e IPs activas de phishing (PHISHING_DB_ENABLED)",
+				Items:       urlStats.SourceCounts["phishing_database"],
+			},
+			{
+				ID:          "google_safebrowsing",
+				Name:        "Google Safe Browsing",
+				Category:    "url_reputation",
+				Tier:        "api_key",
+				Enabled:     onlineCfg.GoogleSafeBrowsingAPIKey != "",
+				Configured:  onlineCfg.GoogleSafeBrowsingAPIKey != "",
+				Description: "Consultas online de phishing, malware e ingeniería social (uso no comercial, GOOGLE_SAFE_BROWSING_API_KEY)",
+			},
+			{
+				ID:          "virustotal_url",
+				Name:        "VirusTotal URL",
+				Category:    "url_reputation",
+				Tier:        "paid",
+				Enabled:     onlineCfg.VirusTotalURLEnabled && onlineCfg.VirusTotalAPIKey != "",
+				Configured:  onlineCfg.VirusTotalAPIKey != "",
+				Description: "Reputación multi-motor de URLs públicas sin parámetros sensibles (VIRUSTOTAL_URL_ENABLED)",
+			},
+			{
+				ID:          "urlscan",
+				Name:        "urlscan.io (Pasivo)",
+				Category:    "url_reputation",
+				Tier:        "free",
+				Enabled:     onlineCfg.URLScanEnabled,
+				Configured:  onlineCfg.URLScanEnabled,
+				Description: "Búsqueda pasiva de capturas, IP, ASN y veredicto de dominios (URLSCAN_ENABLED / URLSCAN_API_KEY)",
+			},
+			{
+				ID:          "email_guard",
+				Name:        "Email & Attachment Guard",
+				Category:    "email_inspection",
+				Tier:        "local",
+				Enabled:     true,
+				Configured:  true,
+				Description: "Inspección de correos, cabeceras mágicas, entropía, hashes, macros, PDF y ZIP",
+				Items:       blockedEmailsCount,
+			},
 		}
 	}
 
@@ -271,6 +385,9 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 			"yara_signed":         yaraSigned,
 			"known_good_hashes":   knownGoodCount,
 			"threatfox_iocs":      threatFoxCount,
+			"malicious_urls":      malURLCount,
+			"malicious_domains":   malDomainCount,
+			"blocked_emails":      blockedEmailsCount,
 		},
 		"integrations":       integrations,
 		"threat_intel_stats": threatIntelStats,

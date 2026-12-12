@@ -330,31 +330,46 @@ func builtinSigmaRules() []SigmaRule {
 		{
 			ID:          "edr-015",
 			Title:       "High Frequency File Deletion",
-			Description: "Detects mass file deletion indicating potential data destruction",
+			Description: "Detects destructive file, shadow copy, or backup deletion indicating potential data destruction",
 			Level:       "critical",
 			Status:      "stable",
 			Author:      "Sentinel EDR Team",
 			Date:        "2024/01/06",
-			Modified:    "2024/01/06",
+			Modified:    "2026/12/10",
 			Log: SigmaLog{
-				Category: "file_activity",
+				Category: "process_creation",
 				Product:  "windows",
-				Service:  "filesystem",
+				Service:  "security",
 			},
 			Detection: SigmaDetection{
 				Selectors: map[string]interface{}{
-					"destructive_tools": []string{
-						"*del*",
-						"*rm*",
-						"*format*",
-						"*cipher*",
-						"*vssadmin*",
-						"*wbadmin*",
+					"selection_vssadmin": map[string]interface{}{
+						"Image|endswith":       `\vssadmin.exe`,
+						"CommandLine|contains": []string{"delete shadows", "resize shadowstorage"},
+					},
+					"selection_wbadmin": map[string]interface{}{
+						"Image|endswith":       `\wbadmin.exe`,
+						"CommandLine|contains": []string{"delete catalog", "delete systemstatebackup", "delete backup"},
+					},
+					"selection_wmic_shadow": map[string]interface{}{
+						"Image|endswith":           `\wmic.exe`,
+						"CommandLine|contains|all": []string{"shadowcopy", "delete"},
+					},
+					"selection_cipher": map[string]interface{}{
+						"Image|endswith":       `\cipher.exe`,
+						"CommandLine|contains": []string{"/w:", "-w:"},
+					},
+					"selection_sdelete": map[string]interface{}{
+						"Image|endswith": []string{`\sdelete.exe`, `\sdelete64.exe`},
+					},
+					"selection_bcdedit": map[string]interface{}{
+						"Image|endswith":           `\bcdedit.exe`,
+						"CommandLine|contains|all": []string{"recoveryenabled", "no"},
 					},
 				},
-				Condition: "destructive_tools",
+				Condition: "1 of selection_*",
 			},
-			Tags: []string{"attack.impact", "attack.t1485"},
+			Tags: []string{"attack.impact", "attack.t1485", "attack.t1490"},
 		},
 		{
 			ID:          "edr-016",

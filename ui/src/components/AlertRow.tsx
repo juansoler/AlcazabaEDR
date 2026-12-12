@@ -11,8 +11,10 @@ export function extractAlertTargets(alert: Alert) {
   const processName = ed['name'] ? String(ed['name']) : ed['process_name'] ? String(ed['process_name']) : '';
   const filePath = ed['path'] ? String(ed['path']) : ed['file_path'] ? String(ed['file_path']) : '';
   const remoteIp = ed['remote_address'] ? String(ed['remote_address']) : ed['ip'] ? String(ed['ip']) : '';
+  const domain = ed['domain'] ? String(ed['domain']) : '';
+  const url = ed['url'] ? String(ed['url']) : '';
   const commandLine = ed['command_line'] ? String(ed['command_line']) : '';
-  return { pid, processName, filePath, remoteIp, commandLine };
+  return { pid, processName, filePath, remoteIp, domain, url, commandLine };
 }
 
 export function AlertRow({

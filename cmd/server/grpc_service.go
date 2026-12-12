@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
+	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
@@ -135,6 +136,7 @@ type Server struct {
 	sysStatus         *SystemStatusProvider
 	maintenanceServer *MaintenanceServer
 	uebaServer        *UEBAServer
+	protectionServer  *ProtectionServer
 }
 
 const agentOfflineTimeoutSeconds = 90
@@ -215,6 +217,30 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 				FilePath: path,
 				SHA256:   sha,
 			})
+		}
+		if result.Normalized.Hash != nil {
+			if mailRes, ok := common.DecodeEmailPayload(result.Normalized.Hash.ProcessName); ok {
+				for _, att := range mailRes.Attachments {
+					if att.SHA256 != "" && (s.knownHashes == nil || !s.knownHashes.IsKnownGood(att.SHA256)) {
+						s.hashReputation.Enqueue(reputation.LookupRequest{
+							HostID:   event.HostId,
+							EventID:  event.EventId,
+							FilePath: mailRes.FilePath + ":" + att.Filename,
+							SHA256:   att.SHA256,
+						})
+					}
+					for _, ih := range att.InnerHashes {
+						if ih != "" && (s.knownHashes == nil || !s.knownHashes.IsKnownGood(ih)) {
+							s.hashReputation.Enqueue(reputation.LookupRequest{
+								HostID:   event.HostId,
+								EventID:  event.EventId,
+								FilePath: mailRes.FilePath + ":" + att.Filename,
+								SHA256:   ih,
+							})
+						}
+					}
+				}
+			}
 		}
 	}
 }

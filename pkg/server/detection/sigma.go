@@ -526,17 +526,33 @@ func (d *DetectionEngine) matchesLogSource(rule *SigmaRule, event *pb.Event, age
 		return n != nil && strings.EqualFold(n.Protocol, "dns")
 	case "file_event", "file_activity", "file_change", "file_delete":
 		h := event.GetHash()
-		return h != nil && !strings.HasPrefix(h.ProcessName, "reg:") && !strings.HasPrefix(h.ProcessName, "beh:")
+		return h != nil && !isNonFileHashEnvelope(h.ProcessName)
 	case "registry_event", "registry_set", "registry_add", "registry_delete":
 		h := event.GetHash()
 		return h != nil && strings.HasPrefix(h.ProcessName, "reg:")
 	case "":
+		if h := event.GetHash(); h != nil && isNonFileHashEnvelope(h.ProcessName) {
+			return false
+		}
 		// Rules without a category (cloud, identity, ...) are only useful if
 		// they reference a field the agent collects.
 		return ruleTargetsEndpoint(rule) && event.EventType != pb.EventType_EVENT_TYPE_UNSPECIFIED
 	default:
 		return false
 	}
+}
+
+// isNonFileHashEnvelope reports whether a HashEvent carries a synthetic
+// telemetry payload multiplexed over EVENT_TYPE_HASH (registry, behavior,
+// URL/browser history, email, FIM, or agent YARA hit) rather than a raw file
+// activity/hash event.
+func isNonFileHashEnvelope(processName string) bool {
+	return strings.HasPrefix(processName, "reg:") ||
+		strings.HasPrefix(processName, pb.BehaviorEventPrefix) ||
+		strings.HasPrefix(processName, pb.URLEventPrefix) ||
+		strings.HasPrefix(processName, pb.EmailEventPrefix) ||
+		strings.HasPrefix(processName, "fim:") ||
+		strings.HasPrefix(processName, "yara:")
 }
 
 func sigmaProductMatches(product, agentOS string) bool {

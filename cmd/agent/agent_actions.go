@@ -43,23 +43,24 @@ type ActionParameters struct {
 	PID         string `json:"pid,omitempty"`
 	FilePath    string `json:"file_path,omitempty"`
 	// Remote management & quarantine fields.
-	Force           bool                           `json:"force,omitempty"`
-	ServerURL       string                         `json:"server_url,omitempty"`
-	APIKey          string                         `json:"api_key,omitempty"`
-	QuarantineID    string                         `json:"quarantine_id,omitempty"`
-	QuarantinePath  string                         `json:"quarantine_path,omitempty"`
-	TargetPath      string                         `json:"target_path,omitempty"`
-	Mode            string                         `json:"mode,omitempty"`
-	Query           string                         `json:"query,omitempty"`
-	Engine          string                         `json:"engine,omitempty"`
-	Software        *sysmgmt.SoftwareRequest       `json:"software,omitempty"`
-	ServiceName     string                         `json:"service_name,omitempty"`
-	ServiceAction   string                         `json:"service_action,omitempty"`
-	PowerAction     string                         `json:"power_action,omitempty"`
-	DelaySeconds    int                            `json:"delay_seconds,omitempty"`
-	Message         string                         `json:"message,omitempty"`
-	Packages        []string                       `json:"packages,omitempty"`
-	MaintenanceSync *common.MaintenanceSyncPayload `json:"maintenance_sync,omitempty"`
+	Force            bool                            `json:"force,omitempty"`
+	ServerURL        string                          `json:"server_url,omitempty"`
+	APIKey           string                          `json:"api_key,omitempty"`
+	QuarantineID     string                          `json:"quarantine_id,omitempty"`
+	QuarantinePath   string                          `json:"quarantine_path,omitempty"`
+	TargetPath       string                          `json:"target_path,omitempty"`
+	Mode             string                          `json:"mode,omitempty"`
+	Query            string                          `json:"query,omitempty"`
+	Engine           string                          `json:"engine,omitempty"`
+	Software         *sysmgmt.SoftwareRequest        `json:"software,omitempty"`
+	ServiceName      string                          `json:"service_name,omitempty"`
+	ServiceAction    string                          `json:"service_action,omitempty"`
+	PowerAction      string                          `json:"power_action,omitempty"`
+	DelaySeconds     int                             `json:"delay_seconds,omitempty"`
+	Message          string                          `json:"message,omitempty"`
+	Packages         []string                        `json:"packages,omitempty"`
+	MaintenanceSync  *common.MaintenanceSyncPayload  `json:"maintenance_sync,omitempty"`
+	URLBlocklistSync *common.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -86,6 +87,11 @@ var supportedActions = map[string]bool{
 	"resume":                   true,
 	"quarantine":               true,
 	"block":                    true,
+	"block_domain":             true,
+	"unblock_domain":           true,
+	"block_url":                true,
+	"unblock_url":              true,
+	"sync_url_blocklist":       true,
 	"allow":                    true,
 	"isolate":                  true,
 	"unisolate":                true,
@@ -128,7 +134,7 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 	params.TargetID = strings.TrimSpace(params.TargetID)
 	if params.TargetID == "" {
 		switch kind {
-		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "live_query", "posture_scan", "software_inventory",
+		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "live_query", "posture_scan", "software_inventory",
 			"system_resources", "software_install", "software_update", "software_uninstall",
 			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control":
 			params.TargetID = globalState.HostID()
@@ -172,6 +178,12 @@ func executeAction(action *pb.Action) actionResult {
 		return quarantineFileWithMeta(params.TargetID, action.Reason, params.AlertID)
 	case "block":
 		return blockNetworkTarget(params.TargetID)
+	case "block_domain", "block_url":
+		return blockDomainOrURL(params.TargetID)
+	case "unblock_domain", "unblock_url":
+		return unblockDomainOrURL(params.TargetID)
+	case "sync_url_blocklist":
+		return syncURLBlocklistAction(params.URLBlocklistSync)
 	case "allow":
 		return addToAllowlist(params.TargetID)
 	case "isolate":

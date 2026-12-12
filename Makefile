@@ -1,6 +1,6 @@
 .PHONY: all build build-agent build-agent-linux build-agent-windows build-deploy \
-        build-server build-ui test test-agent test-server run-docker stop-docker \
-        run-agent run-server run-ui lint generate-proto generate-certs fetch-yarax deps clean help
+        build-server build-ui test test-agent test-server test-web-email run-docker stop-docker \
+        run-agent run-server run-ui lint generate-proto generate-certs fetch-yarax sync-yara-rules deps clean help
 
 # Build commands
 build-agent-linux:
@@ -17,6 +17,9 @@ build-deploy:
 
 fetch-yarax:
 	./scripts/fetch_yarax.sh amd64 --deploy
+
+sync-yara-rules:
+	./scripts/sync_yara_rules.sh
 
 build-agent:
 	go build -o bin/sentinel-agent ./cmd/agent
@@ -38,6 +41,16 @@ test-agent:
 
 test-server:
 	go test ./pkg/server/... -v
+
+test-web-email:
+	go test -v ./pkg/common -run "TestNormalizeURL|TestExtractURLs|TestInspectFileHeader|TestInspectAttachment|TestAnalyzeRawEmail|TestURLHeuristics"
+	go test -v ./pkg/server/enrichment -run "TestThreatFoxClientMatchURLAndDomain|TestURLFeedManager"
+	go test -v ./pkg/server/detection -run "TestMasterEngine_Evaluate(URL|Email)"
+	go test -v ./pkg/server/ingest -run "TestE2E_Malicious(URL|Email)"
+	go test -v ./pkg/server/emailproxy
+	go test -v ./pkg/agent/collectors -run "TestEmailCollector|TestURLMonitor"
+	go test -v ./cmd/agent -run "TestBlockAndUnblock|TestAgentWebEmail"
+	go test -v ./cmd/server -run "TestProtectionAPI|TestEvaluateAutoPrevention_BlocksMalicious|TestE2E_(ProtectionAPI|SMTPProxy)"
 
 # The race detector needs cgo, so it only runs where a C toolchain exists.
 test-race:

@@ -45,6 +45,24 @@ services:
       GREYNOISE_API_KEY: ${GREYNOISE_API_KEY:-}
       ALIENVAULT_OTX_ENABLED: ${ALIENVAULT_OTX_ENABLED:-false}
       ALIENVAULT_OTX_API_KEY: ${ALIENVAULT_OTX_API_KEY:-}
+      # URL & Email Protection (enabled by default with public feeds)
+      URL_PROTECTION_ENABLED: ${URL_PROTECTION_ENABLED:-true}
+      URLHAUS_ENABLED: ${URLHAUS_ENABLED:-true}
+      OPENPHISH_ENABLED: ${OPENPHISH_ENABLED:-true}
+      PHISHUNT_ENABLED: ${PHISHUNT_ENABLED:-true}
+      PHISHTANK_ENABLED: ${PHISHTANK_ENABLED:-true}
+      PHISHTANK_API_KEY: ${PHISHTANK_API_KEY:-}
+      PHISHTANK_USER_AGENT: ${PHISHTANK_USER_AGENT:-}
+      PHISHSTATS_ENABLED: ${PHISHSTATS_ENABLED:-true}
+      PHISHING_DB_ENABLED: ${PHISHING_DB_ENABLED:-true}
+      PHISHING_DB_IPS_URL: ${PHISHING_DB_IPS_URL:-}
+      URL_FEED_REFRESH: ${URL_FEED_REFRESH:-1h}
+      GOOGLE_SAFE_BROWSING_API_KEY: ${GOOGLE_SAFE_BROWSING_API_KEY:-}
+      VIRUSTOTAL_URL_ENABLED: ${VIRUSTOTAL_URL_ENABLED:-false}
+      URLSCAN_ENABLED: ${URLSCAN_ENABLED:-false}
+      URLSCAN_API_KEY: ${URLSCAN_API_KEY:-}
+      EMAIL_SMTP_PROXY_ADDR: ${EMAIL_SMTP_PROXY_ADDR:-}
+      EMAIL_SMTP_UPSTREAM_ADDR: ${EMAIL_SMTP_UPSTREAM_ADDR:-}
       # Email notifications for high and critical alerts: off until
       # SMTP_HOST, SMTP_FROM and SMTP_TO are all set.
       SMTP_HOST: ${SMTP_HOST:-}
@@ -70,6 +88,7 @@ services:
     volumes:
       - ./certs:/certs:ro
       - ./rules:/rules:ro
+      - server_data:/data
     depends_on:
       clickhouse:
         condition: service_healthy
@@ -112,3 +131,4 @@ services:
 volumes:
   clickhouse_data:
   postgres_data:
+  server_data:

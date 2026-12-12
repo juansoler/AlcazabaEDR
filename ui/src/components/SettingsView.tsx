@@ -98,6 +98,14 @@ export function SettingsView({
               <span className="text-orange-400">
                 Auto-terminados: {systemStatus.preventionStats.autoTerminated}
               </span>
+              <span className="text-slate-600">|</span>
+              <span className="text-purple-400">
+                URLs bloqueadas: {systemStatus.preventionStats.autoBlockedUrls ?? 0}
+              </span>
+              <span className="text-slate-600">|</span>
+              <span className="text-cyan-400">
+                Correos bloqueados: {systemStatus.preventionStats.autoBlockedEmails ?? 0}
+              </span>
             </div>
           )}
         </div>

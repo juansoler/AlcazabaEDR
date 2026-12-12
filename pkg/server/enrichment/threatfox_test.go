@@ -2,8 +2,10 @@ package enrichment
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 )
@@ -151,5 +153,41 @@ func TestThreatFoxIOCFeedFields(t *testing.T) {
 	}
 	if ThreatFoxFeedURL == "" {
 		t.Fatal("the ThreatFox feed URL is empty")
+	}
+}
+
+func TestThreatFoxClientMatchURLAndDomain(t *testing.T) {
+	hc := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			body := `{"iocs":[
+				{"ioc_id":"tf-url-1","indicator_type":"url","indicator_value":"https://malware-c2.example/drop.exe"},
+				{"ioc_id":"tf-url-shared","indicator_type":"url","indicator_value":"https://drive.google.com/uc?id=evil"},
+				{"ioc_id":"tf-dom-1","indicator_type":"domain","indicator_value":"phish-corp.example"}
+			]}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	client := NewThreatFoxClient(hc)
+	if _, err := client.FetchIOCs(context.Background()); err != nil {
+		t.Fatalf("FetchIOCs: %v", err)
+	}
+	if ioc, ok := client.MatchURL("https://malware-c2.example/drop.exe"); !ok || ioc.IOCID != "tf-url-1" {
+		t.Fatalf("expected URL match, got ok=%v ioc=%+v", ok, ioc)
+	}
+	if ioc, ok := client.MatchDomain("sub.phish-corp.example"); !ok || ioc.IOCID != "tf-dom-1" {
+		t.Fatalf("expected parent domain match, got ok=%v ioc=%+v", ok, ioc)
+	}
+	if _, ok := client.MatchURL("https://drive.google.com/uc?id=evil"); !ok {
+		t.Fatal("expected exact shared-host URL match")
+	}
+	if _, ok := client.MatchURL("https://drive.google.com/safe"); ok {
+		t.Fatal("shared-host domain must not match unrelated URL")
+	}
+	if _, ok := client.MatchDomain("drive.google.com"); ok {
+		t.Fatal("shared-host domain must not match on MatchDomain")
 	}
 }

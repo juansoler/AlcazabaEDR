@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, Activity, AlertTriangle, Server, History, Settings,
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
-  Package, Cpu, CalendarClock
+  Package, Cpu, CalendarClock, Globe
 } from 'lucide-react';
 import type {
   ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats, HostGroup,
@@ -26,6 +26,7 @@ import { SettingsView } from '@/components/SettingsView';
 import { SoftwareView } from '@/components/SoftwareView';
 import { FleetResourcesView } from '@/components/FleetResourcesView';
 import { MaintenanceWindowsView } from '@/components/MaintenanceWindowsView';
+import { WebEmailProtectionView } from '@/components/WebEmailProtectionView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
 import { ConsoleModal } from '@/components/modals/ConsoleModal';
@@ -33,7 +34,7 @@ import { EndpointManageModal } from '@/components/modals/EndpointManageModal';
 
 export default function SentinelDashboard() {
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // Estado de datos
@@ -732,6 +733,7 @@ export default function SentinelDashboard() {
               { id: 'apps', icon: Package, label: 'Gestión de Apps' },
               { id: 'fleet', icon: Cpu, label: 'Grupos y Recursos' },
               { id: 'preavisos', icon: CalendarClock, label: 'Preavisos y UEBA' },
+              { id: 'protection', icon: Globe, label: 'Web y Correo' },
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
               { id: 'deploy', icon: Rocket, label: 'Desplegar' },
@@ -894,6 +896,11 @@ export default function SentinelDashboard() {
           {/* PREAVISOS Y UEBA */}
           {activeTab === 'preavisos' && (
             <MaintenanceWindowsView agents={agents} />
+          )}
+
+          {/* WEB & EMAIL PROTECTION */}
+          {activeTab === 'protection' && (
+            <WebEmailProtectionView onNotify={addNotification} />
           )}
 
           {/* SETTINGS */}

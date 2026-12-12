@@ -55,6 +55,13 @@ export function ConfirmActionModal({
       btn: 'bg-purple-600 hover:bg-purple-700',
       summary: 'Bloqueará el tráfico entrante y saliente hacia esta IP.',
     },
+    block_domain: {
+      title: 'Bloquear Dominio / URL en Endpoint',
+      icon: Ban,
+      color: 'text-purple-400 bg-purple-500/15 border-purple-500/30',
+      btn: 'bg-purple-600 hover:bg-purple-700',
+      summary: 'Bloqueará el dominio en el archivo hosts del endpoint, limpiará la caché DNS y bloqueará su IP.',
+    },
     allow: {
       title: 'Añadir a Lista Blanca',
       icon: ShieldCheck,
@@ -176,6 +183,15 @@ export function ConfirmActionModal({
                     : 'No se pudo completar la acción'}
                 </div>
                 <div className="text-xs opacity-90">{result.message}</div>
+                {request.actionType === 'resume' &&
+                  result.message?.toLowerCase().includes('not running') && (
+                    <div className="text-[11px] text-slate-300 border-t border-slate-800 pt-1.5 mt-1.5">
+                      El proceso terminó por sí solo (p. ej. una tarea programada que ya acabó).
+                      Si la actividad es legítima, cierra este diálogo y usa
+                      <strong className="text-emerald-300"> «Falso positivo…» </strong>
+                      en la alerta para permitir exactamente esa actividad en el futuro.
+                    </div>
+                  )}
               </div>
             </div>
           )}

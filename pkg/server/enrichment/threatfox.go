@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sentinel/pkg/common"
 )
 
 // SourceThreatFox is the threat intelligence source that publishes file
@@ -77,9 +79,11 @@ type ThreatFoxClient struct {
 	cacheErr      error
 	cacheErrUntil time.Time
 
-	indexMu    sync.RWMutex
-	index      map[string]IOC
-	indexBuilt bool
+	indexMu     sync.RWMutex
+	index       map[string]IOC
+	urlIndex    map[string]IOC
+	domainIndex map[string]IOC
+	indexBuilt  bool
 }
 
 func NewThreatFoxClient(client *http.Client) *ThreatFoxClient {
@@ -204,6 +208,7 @@ func (c *ThreatFoxClient) FetchIOCs(ctx context.Context) ([]IOC, error) {
 
 	c.indexMu.Lock()
 	c.index = buildFileHashIndex(cached)
+	c.urlIndex, c.domainIndex = buildURLAndDomainIndexes(cached)
 	c.indexBuilt = true
 	c.indexMu.Unlock()
 	return cached, nil
@@ -268,4 +273,89 @@ func buildFileHashIndex(iocs []IOC) map[string]IOC {
 		}
 	}
 	return out
+}
+
+// MatchURL reports whether a URL or its non-shared domain matches a cached ThreatFox IOC.
+func (c *ThreatFoxClient) MatchURL(rawURL string) (IOC, bool) {
+	if c == nil {
+		return IOC{}, false
+	}
+	norm, host, ok := common.NormalizeURL(rawURL)
+	if !ok {
+		return c.MatchDomain(rawURL)
+	}
+	c.indexMu.RLock()
+	defer c.indexMu.RUnlock()
+	if !c.indexBuilt {
+		return IOC{}, false
+	}
+	if ioc, found := c.urlIndex[norm]; found {
+		return ioc, true
+	}
+	if host != "" && !common.IsSharedHostingDomain(host) {
+		if ioc, found := c.matchDomainUnlocked(host); found {
+			return ioc, true
+		}
+	}
+	return IOC{}, false
+}
+
+// MatchDomain reports whether a domain (or parent domain) matches a cached ThreatFox IOC.
+func (c *ThreatFoxClient) MatchDomain(domain string) (IOC, bool) {
+	if c == nil {
+		return IOC{}, false
+	}
+	d := common.NormalizeDomain(domain)
+	if d == "" || common.IsSharedHostingDomain(d) {
+		return IOC{}, false
+	}
+	c.indexMu.RLock()
+	defer c.indexMu.RUnlock()
+	if !c.indexBuilt {
+		return IOC{}, false
+	}
+	return c.matchDomainUnlocked(d)
+}
+
+func (c *ThreatFoxClient) matchDomainUnlocked(d string) (IOC, bool) {
+	if ioc, ok := c.domainIndex[d]; ok {
+		return ioc, true
+	}
+	parts := strings.Split(d, ".")
+	for i := 1; i+1 < len(parts); i++ {
+		parent := strings.Join(parts[i:], ".")
+		if common.IsSharedHostingDomain(parent) {
+			break
+		}
+		if ioc, ok := c.domainIndex[parent]; ok {
+			return ioc, true
+		}
+	}
+	return IOC{}, false
+}
+
+func buildURLAndDomainIndexes(iocs []IOC) (map[string]IOC, map[string]IOC) {
+	urls := make(map[string]IOC)
+	domains := make(map[string]IOC)
+	for _, ioc := range iocs {
+		kind := strings.ToLower(strings.TrimSpace(ioc.IndicatorType))
+		val := strings.TrimSpace(ioc.IndicatorValue)
+		if val == "" {
+			continue
+		}
+		switch kind {
+		case "url":
+			if norm, host, ok := common.NormalizeURL(val); ok {
+				urls[norm] = ioc
+				if host != "" && !common.IsSharedHostingDomain(host) {
+					domains[host] = ioc
+				}
+			}
+		case "domain":
+			if d := common.NormalizeDomain(val); d != "" && !common.IsSharedHostingDomain(d) {
+				domains[d] = ioc
+			}
+		}
+	}
+	return urls, domains
 }
