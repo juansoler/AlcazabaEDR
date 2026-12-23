@@ -104,6 +104,17 @@ if [[ ! -f certs/ca.crt || ! -f certs/server.crt ]]; then
   msg_ok "Certificados mTLS generados"
 fi
 
+# Unprivileged LXC containers cannot raise RLIMIT_NOFILE (rlimit type 7) via runc.
+if [[ ! -f docker-compose.override.yml ]]; then
+  msg_info "Configurando compatibilidad de ulimits para LXC no privilegiado"
+  cat > docker-compose.override.yml <<'EOF'
+services:
+  clickhouse:
+    ulimits: !reset {}
+EOF
+  msg_ok "Archivo docker-compose.override.yml creado"
+fi
+
 msg_info "Construyendo y arrancando stack AlcazabaEDR (puede tardar varios minutos)"
 docker compose up -d --build
 msg_ok "Stack AlcazabaEDR iniciado"
