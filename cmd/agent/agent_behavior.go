@@ -308,7 +308,7 @@ func lookupExeMeta(exePath string) cachedExeMeta {
 }
 
 func isUserOrTempExecPath(exePath string) bool {
-	lower := strings.ToLower(filepath.ToSlash(strings.TrimSpace(exePath)))
+	lower := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(exePath), `\`, "/"))
 	for _, marker := range []string{"/temp/", "/tmp/", "/appdata/", "/downloads/", "/users/public/", "/dev/shm/", "/var/tmp/"} {
 		if strings.Contains(lower, marker) {
 			return true
