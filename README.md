@@ -29,6 +29,16 @@ irm "https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/scripts/instal
 ```
 Ambos scripts clonan el repositorio, generan automáticamente `.env` con claves aleatorias y certificados mTLS en `certs/`, y levantan ClickHouse, PostgreSQL, Sentinel Server y Sentinel UI.
 
+### Instalación en Proxmox VE (LXC) — ProxMenux / Community Scripts
+
+Para desplegar el servidor en un contenedor **LXC Debian 12 no privilegiado** en Proxmox VE 8+ (con Docker `nesting=1,keyctl=1`):
+
+```bash
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/proxmox/install-proxmox-lxc.sh)"
+```
+
+Consulta la guía completa para **ProxMenux** (`https://proxmenux.com`) y los manifiestos listos para **community-scripts/ProxmoxVE** en [`proxmox/README.md`](proxmox/README.md).
+
 ### Instalación manual con Docker Compose
 
 ### Requisitos previos

@@ -1,0 +1,48 @@
+{
+  "name": "AlcazabaEDR",
+  "slug": "alcazaba-edr",
+  "categories": [
+    17
+  ],
+  "date_created": "2026-12-23",
+  "type": "ct",
+  "updateable": true,
+  "privileged": false,
+  "interface_port": 3002,
+  "documentation": "https://github.com/juansoler/AlcazabaEDR",
+  "website": "https://github.com/juansoler/AlcazabaEDR",
+  "logo": "https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/cybersec.png",
+  "config_path": "/opt/alcazaba-edr/.env",
+  "description": "Open-source EDR/XDR platform with real-time telemetry, Sigma and YARA detection engines, sequential correlation, FIM, CIS posture auditing, CVE software inventory, ClickHouse, PostgreSQL, and Next.js dashboard.",
+  "install_methods": [
+    {
+      "type": "default",
+      "script": "ct/alcazaba-edr.sh",
+      "resources": {
+        "cpu": 4,
+        "ram": 4096,
+        "hdd": 32,
+        "os": "debian",
+        "version": "12"
+      }
+    }
+  ],
+  "default_credentials": {
+    "username": null,
+    "password": null
+  },
+  "notes": [
+    {
+      "text": "Docker nesting and keyctl are enabled automatically so ClickHouse, PostgreSQL, Sentinel Server, and UI run via Docker Compose.",
+      "type": "info"
+    },
+    {
+      "text": "Retrieve the generated API key with: grep '^SENTINEL_API_KEY=' /opt/alcazaba-edr/.env",
+      "type": "info"
+    },
+    {
+      "text": "Ports exposed: 3002 (UI), 8080 (REST/WebSocket API), 50051 (gRPC mTLS).",
+      "type": "info"
+    }
+  ]
+}
