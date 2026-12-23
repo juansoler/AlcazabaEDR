@@ -68,7 +68,10 @@ fi
 
 cd "${INSTALL_DIR}"
 
-CONTAINER_IP="$(hostname -I 2>/dev/null | awk '{print $1}')"
+CONTAINER_IP="$(ip -4 -o addr show scope global eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+if [[ -z "$CONTAINER_IP" ]]; then
+  CONTAINER_IP="$(hostname -I 2>/dev/null | tr ' ' '\n' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+fi
 CONTAINER_IP="${CONTAINER_IP:-127.0.0.1}"
 
 if [[ ! -f .env ]]; then

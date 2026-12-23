@@ -9,7 +9,7 @@ set -euo pipefail
 #   bash -c "$(curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/proxmox/install-proxmox-lxc.sh)"
 #
 # Variables opcionales (modo no interactivo):
-#   CTID, HOSTNAME, RAM, CORES, DISK, BRIDGE, IP_CONFIG, STORAGE, TEMPLATE_STORAGE
+#   CTID, CT_HOSTNAME, RAM, CORES, DISK, BRIDGE, IP_CONFIG, STORAGE, TEMPLATE_STORAGE
 
 RAW_BASE="${SENTINEL_RAW_BASE:-https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main}"
 INSTALL_SCRIPT_URL="${SENTINEL_LXC_INSTALL_URL:-${RAW_BASE}/proxmox/install/alcazaba-edr-install.sh}"
@@ -28,7 +28,8 @@ done
 
 DEFAULT_CTID="$(pvesh get /cluster/nextid)"
 CTID="${CTID:-$DEFAULT_CTID}"
-HOSTNAME="${HOSTNAME:-alcazaba-edr}"
+# Avoid bash's built-in HOSTNAME env var (which equals the Proxmox host name, e.g. "pve")
+CT_HOSTNAME="${CT_HOSTNAME:-alcazaba-edr}"
 RAM="${RAM:-4096}"
 CORES="${CORES:-4}"
 DISK="${DISK:-32}"
@@ -50,8 +51,8 @@ if [[ -t 0 && -z "${NON_INTERACTIVE:-}" ]]; then
   read -r -p "ID del contenedor [${CTID}]: " INPUT_CTID
   CTID="${INPUT_CTID:-$CTID}"
 
-  read -r -p "Hostname [${HOSTNAME}]: " INPUT_HOST
-  HOSTNAME="${INPUT_HOST:-$HOSTNAME}"
+  read -r -p "Hostname [${CT_HOSTNAME}]: " INPUT_HOST
+  CT_HOSTNAME="${INPUT_HOST:-$CT_HOSTNAME}"
 
   read -r -p "vCPUs [${CORES}]: " INPUT_CORES
   CORES="${INPUT_CORES:-$CORES}"
@@ -93,9 +94,9 @@ if ! pveam list "$TEMPLATE_STORAGE" | grep -q "$TEMPLATE_NAME"; then
   pveam download "$TEMPLATE_STORAGE" "$TEMPLATE_NAME"
 fi
 
-echo "[*] Creando contenedor LXC ${CTID} (${HOSTNAME})..."
+echo "[*] Creando contenedor LXC ${CTID} (${CT_HOSTNAME})..."
 pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_NAME}" \
-  --hostname "$HOSTNAME" \
+  --hostname "$CT_HOSTNAME" \
   --cores "$CORES" \
   --memory "$RAM" \
   --swap 2048 \
@@ -110,25 +111,32 @@ pct create "$CTID" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_NAME}" \
 echo "[*] Arrancando contenedor ${CTID}..."
 pct start "$CTID"
 
-echo "[*] Esperando a que el contenedor tenga conectividad de red..."
-for _ in $(seq 1 30); do
-  CT_IP="$(pct exec "$CTID" -- hostname -I 2>/dev/null | awk '{print $1}' || true)"
-  if [[ -n "$CT_IP" ]]; then
+echo "[*] Esperando a que el contenedor obtenga IPv4 y resolución DNS..."
+CT_IP=""
+for _ in $(seq 1 45); do
+  CT_IP="$(pct exec "$CTID" -- ip -4 -o addr show scope global eth0 2>/dev/null | awk '{print $4}' | cut -d/ -f1 | head -n 1 || true)"
+  if [[ -n "$CT_IP" ]] && pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null 2>&1; then
     break
   fi
   sleep 2
 done
 
-if [[ -z "${CT_IP:-}" ]]; then
-  echo "Error: el contenedor no obtuvo una dirección IP a tiempo." >&2
+if [[ -z "$CT_IP" ]]; then
+  echo "Error: el contenedor no obtuvo una dirección IPv4 a tiempo. Comprueba el DHCP en el bridge '${BRIDGE}'." >&2
   exit 1
 fi
-echo "[+] Contenedor ${CTID} activo con IP: ${CT_IP}"
+
+if ! pct exec "$CTID" -- getent hosts deb.debian.org >/dev/null 2>&1; then
+  echo "Error: el contenedor tiene IPv4 (${CT_IP}), pero no puede resolver DNS (deb.debian.org)." >&2
+  echo "       Comprueba /etc/resolv.conf en el contenedor o configura nameserver en Proxmox." >&2
+  exit 1
+fi
+echo "[+] Contenedor ${CTID} activo con IPv4: ${CT_IP}"
 
 echo "[*] Ejecutando instalador de AlcazabaEDR dentro del contenedor..."
 pct exec "$CTID" -- bash -c "apt-get update -qq && apt-get install -y -qq curl && curl -fsSL '${INSTALL_SCRIPT_URL}' | bash"
 
 echo ""
-echo "[+] Despliegue finalizado en Proxmox LXC ${CTID} (${HOSTNAME})."
+echo "[+] Despliegue finalizado en Proxmox LXC ${CTID} (${CT_HOSTNAME})."
 echo "    Para entrar al contenedor: pct enter ${CTID}"
 echo "    Para ver los logs:         pct exec ${CTID} -- bash -c 'cd /opt/alcazaba-edr && docker compose logs -f server'"

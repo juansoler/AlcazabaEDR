@@ -39,7 +39,7 @@ bash -c "$(curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/ma
 También admite ejecución no interactiva con variables de entorno:
 
 ```bash
-NON_INTERACTIVE=1 CTID=250 HOSTNAME=alcazaba-edr CORES=4 RAM=4096 DISK=32 BRIDGE=vmbr0 IP_CONFIG=dhcp \
+NON_INTERACTIVE=1 CTID=250 CT_HOSTNAME=alcazaba-edr CORES=4 RAM=4096 DISK=32 BRIDGE=vmbr0 IP_CONFIG=dhcp \
   bash -c "$(curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/proxmox/install-proxmox-lxc.sh)"
 ```
 
