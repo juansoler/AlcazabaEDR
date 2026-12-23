@@ -95,3 +95,60 @@ func TestRansomwareEntropyMonitor_DetectsSimulatedEncryptionAndRename(t *testing
 		t.Fatalf("expected avg entropy delta >= 1.8, got %.2f", triggered.AvgEntropyDelta)
 	}
 }
+
+func TestRansomwareEntropyMonitor_IgnoresGitObjectStoreAndIndexLock(t *testing.T) {
+	repoDir := t.TempDir()
+	gitObjDir := filepath.Join(repoDir, ".git", "objects", "a6")
+	if err := os.MkdirAll(gitObjDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	mon := NewRansomwareEntropyMonitor([]string{repoDir}, nil)
+	now := time.Now()
+
+	// Simulate `git add -A` writing 20 high-entropy zlib objects and renaming tmp_obj_* -> hex hash.
+	for i := 0; i < 20; i++ {
+		tmpPath := filepath.Join(gitObjDir, fmt.Sprintf("tmp_obj_%02d", i))
+		finalPath := filepath.Join(gitObjDir, fmt.Sprintf("%02x131a36a01cca7f44014b233066c34e43651914", i))
+		blob := make([]byte, 4096)
+		_, _ = rand.Read(blob)
+		if err := os.WriteFile(tmpPath, blob, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Rename(tmpPath, finalPath); err != nil {
+			t.Fatal(err)
+		}
+		if burst := mon.ProcessChange(DirChangeEvent{Path: finalPath, OldPath: tmpPath, Op: "rename"}, now.Add(time.Duration(i)*10*time.Millisecond)); burst != nil {
+			t.Fatalf("git object write/rename must not trigger ransomware burst, got %+v", burst)
+		}
+	}
+
+	// Simulate atomic `.git/index.lock` -> `.git/index` replacement.
+	idxLock := filepath.Join(repoDir, ".git", "index.lock")
+	idxFinal := filepath.Join(repoDir, ".git", "index")
+	if err := os.WriteFile(idxLock, []byte("index-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(idxLock, idxFinal); err != nil {
+		t.Fatal(err)
+	}
+	if burst := mon.ProcessChange(DirChangeEvent{Path: idxFinal, OldPath: idxLock, Op: "rename"}, now.Add(250*time.Millisecond)); burst != nil {
+		t.Fatalf("git index update must not trigger ransomware burst, got %+v", burst)
+	}
+
+	// Ensure VCS internal files did not pollute baselines.
+	mon.mu.Lock()
+	baselineCount := len(mon.baselines)
+	mon.mu.Unlock()
+	if baselineCount != 0 {
+		t.Fatalf("expected 0 baselines recorded for .git internals, got %d", baselineCount)
+	}
+
+	// Working-tree files and .git/hooks/ must NOT be ignored.
+	if isIgnoredVCSOrCachePath(filepath.Join(repoDir, "docs", "report.docx")) {
+		t.Fatal("working-tree file must not be ignored")
+	}
+	if isIgnoredVCSOrCachePath(filepath.Join(repoDir, ".git", "hooks", "pre-commit")) {
+		t.Fatal(".git/hooks must remain monitored")
+	}
+}

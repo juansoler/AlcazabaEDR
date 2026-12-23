@@ -66,6 +66,13 @@ func startRansomwareDirWatch(ctx context.Context, dirs []string, out chan<- DirC
 					nameSlice := unsafe.Slice(&fni.FileName, nameLen)
 					relName := syscall.UTF16ToString(nameSlice)
 					fullPath := filepath.Join(baseDir, relName)
+					if isIgnoredVCSOrCachePath(fullPath) {
+						if fni.NextEntryOffset == 0 {
+							break
+						}
+						offset += fni.NextEntryOffset
+						continue
+					}
 
 					switch fni.Action {
 					case windows.FILE_ACTION_ADDED:

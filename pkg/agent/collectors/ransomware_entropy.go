@@ -83,7 +83,7 @@ func ShannonEntropy(data []byte) float64 {
 // and returns the Shannon entropy, first 8 magic bytes, and file size.
 func SampleFileEntropyAndMagic(path string) (float64, [8]byte, int64, error) {
 	var magic [8]byte
-	f, err := os.Open(path)
+	f, err := openReadShared(path)
 	if err != nil {
 		return 0, magic, 0, err
 	}
@@ -167,6 +167,32 @@ func IsRansomNoteFilename(name string) bool {
 		if strings.Contains(lower, pat) {
 			return true
 		}
+	}
+	return false
+}
+
+// isIgnoredVCSOrCachePath skips internal version-control object stores whose
+// files are legitimately zlib-compressed (entropy ~7.5-8.0) and renamed
+// atomically in bursts (e.g. git add / git commit). Working-tree files and
+// executable hook directories remain monitored.
+func isIgnoredVCSOrCachePath(path string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), `\`, "/"))
+	for _, marker := range []string{
+		"/.git/objects/",
+		"/.git/refs/",
+		"/.git/logs/",
+		"/.hg/store/",
+		"/.svn/pristine/",
+	} {
+		if strings.Contains(norm, marker) {
+			return true
+		}
+	}
+	if strings.HasSuffix(norm, "/.git/index") ||
+		strings.HasSuffix(norm, "/.git/index.lock") ||
+		strings.HasSuffix(norm, "/.git/head.lock") ||
+		strings.HasSuffix(norm, "/.git/packed-refs.lock") {
+		return true
 	}
 	return false
 }
@@ -284,6 +310,9 @@ func (m *RansomwareEntropyMonitor) setBaseline(path string, b fileBaseline) {
 // and returns a RansomwareBurstData if a burst threshold is crossed.
 func (m *RansomwareEntropyMonitor) ProcessChange(ev DirChangeEvent, now time.Time) *RansomwareBurstData {
 	if ev.Path == "" {
+		return nil
+	}
+	if isIgnoredVCSOrCachePath(ev.Path) {
 		return nil
 	}
 	baseName := filepath.Base(ev.Path)
