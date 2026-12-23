@@ -459,9 +459,9 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		defer rs.unregisterWaiter(actionID)
 	}
 
-	status, message := rs.dispatchAction(ctx, actionID, hostID, actionType, params, req.Reason, req.Confirmed, req.DryRun)
-
-	// Persistir el registro inicial de la acción para la traza.
+	// Write-ahead audit: persist the initial action record BEFORE sending over
+	// gRPC so HandleActionResult never races ahead of SaveResponseAction.
+	execNow := time.Now()
 	responseAction := response.ResponseAction{
 		ActionID:   actionID,
 		AlertID:    alertID,
@@ -469,17 +469,26 @@ func (rs *ResponseServer) ExecuteAction(c *gin.Context) {
 		ActionType: response.ResponseActionType(actionType),
 		TargetID:   req.TargetID,
 		TargetType: targetType,
-		Status:     status,
+		Status:     "sent",
 		Result:     "pending",
-		ExecutedAt: func() *time.Time { t := time.Now(); return &t }(),
+		ExecutedAt: &execNow,
 		ExecutedBy: c.ClientIP(),
-	}
-	if status == "failed" || status == "no_agent" || status == "disabled" {
-		responseAction.Result = "error"
-		responseAction.ErrorMessage = message
 	}
 	if err := rs.responseMgr.SaveResponseAction(responseAction); err != nil {
 		log.Printf("Failed to save response action %s: %v", responseAction.ActionID, err)
+	}
+
+	status, message := rs.dispatchAction(ctx, actionID, hostID, actionType, params, req.Reason, req.Confirmed, req.DryRun)
+	if status != "sent" {
+		resState := "pending"
+		errMsg := ""
+		if status == "failed" || status == "no_agent" || status == "disabled" {
+			resState = "error"
+			errMsg = message
+		} else if status == "dry_run" {
+			resState = "dry_run"
+		}
+		_ = rs.responseMgr.UpdateResponseAction(actionID, status, resState, errMsg)
 	}
 
 	// Si se envió al agente con confirmación del operador, esperar brevemente el
@@ -555,8 +564,23 @@ func (rs *ResponseServer) dispatchConfirmedAndWait(ctx context.Context, actionID
 	waiterCh := rs.registerWaiter(actionID)
 	defer rs.unregisterWaiter(actionID)
 
+	now := time.Now()
+	_ = rs.responseMgr.SaveResponseAction(response.ResponseAction{
+		ActionID:   actionID,
+		AlertID:    params.AlertID,
+		HostID:     hostID,
+		ActionType: response.ResponseActionType(actionType),
+		TargetID:   params.TargetID,
+		TargetType: params.TargetType,
+		Status:     "sent",
+		Result:     "pending",
+		ExecutedAt: &now,
+		ExecutedBy: "operator",
+	})
+
 	status, message := rs.dispatchAction(ctx, actionID, hostID, actionType, params, reason, true, false)
 	if status != "sent" {
+		_ = rs.responseMgr.UpdateResponseAction(actionID, status, "error", message)
 		return status, message
 	}
 	if waitTimeout <= 0 {
@@ -625,12 +649,12 @@ func (rs *ResponseServer) GetResponseActions(c *gin.Context) {
 // ForceAgentUpdate dispatches an immediate self-update command to a connected agent.
 func (rs *ResponseServer) ForceAgentUpdate(c *gin.Context) {
 	hostID := c.Param("host_id")
-	apiKey := c.GetHeader("X-API-Key")
+	apiKey := deriveAgentAPIKey(rs.apiKey)
 	if apiKey == "" {
-		apiKey = c.Query("api_key")
-	}
-	if apiKey == "" {
-		apiKey = rs.apiKey
+		apiKey = c.GetHeader("X-API-Key")
+		if apiKey == "" {
+			apiKey = c.Query("api_key")
+		}
 	}
 	actionID := fmt.Sprintf("update_%d", time.Now().UnixNano())
 	params := actionDispatchParams{
@@ -653,12 +677,12 @@ func (rs *ResponseServer) ForceAgentUpdate(c *gin.Context) {
 // SyncAgentRules tells an agent to download and reload the latest YARA rule bundle immediately.
 func (rs *ResponseServer) SyncAgentRules(c *gin.Context) {
 	hostID := c.Param("host_id")
-	apiKey := c.GetHeader("X-API-Key")
+	apiKey := deriveAgentAPIKey(rs.apiKey)
 	if apiKey == "" {
-		apiKey = c.Query("api_key")
-	}
-	if apiKey == "" {
-		apiKey = rs.apiKey
+		apiKey = c.GetHeader("X-API-Key")
+		if apiKey == "" {
+			apiKey = c.Query("api_key")
+		}
 	}
 	actionID := fmt.Sprintf("rules_%d", time.Now().UnixNano())
 	params := actionDispatchParams{
@@ -986,27 +1010,16 @@ func (rs *ResponseServer) BulkUpdateAlertStatus(c *gin.Context) {
 func (rs *ResponseServer) GetAlertDetails(c *gin.Context) {
 	alertID := c.Param("alertId")
 
-	// Obtener alerta de ClickHouse
-	alerts, err := rs.chClient.GetRecentAlerts(c.Request.Context(), "", 100)
+	// Obtener la alerta directamente de ClickHouse por su ID.
+	alert, err := rs.chClient.GetAlertByID(c.Request.Context(), alertID)
 	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-		return
-	}
-
-	var alert storage.AlertRecord
-	found := false
-	for _, a := range alerts {
-		if a.AlertID == alertID {
-			alert = a
-			found = true
-			break
-		}
-	}
-
-	if !found {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Alert not found"})
 		return
 	}
+
+	// Las técnicas MITRE y los indicadores viven en los metadatos acotados
+	// de la alerta; una alerta anterior se cubre derivándolos de sus tags.
+	_, mitreTechniques, indicators := alertMITREMetadata(alert)
 
 	// Generar detalles extendidos
 	details := response.AlertDetails{
@@ -1017,12 +1030,12 @@ func (rs *ResponseServer) GetAlertDetails(c *gin.Context) {
 		Description:     alert.Description,
 		DetectionType:   alert.DetectionType,
 		DetectionRule:   alert.RuleID,
-		DetectionMethod: response.MethodThreatIntel,
+		DetectionMethod: detectionMethodForDetails(alert.DetectionMethod),
 		DetectionScore:  alert.Score,
-		ScoreBreakdown:  response.GenerateScoreBreakdown(alert.Score, alert.DetectionType, nil),
+		ScoreBreakdown:  response.GenerateScoreBreakdown(alert.Score, alert.DetectionType, indicators),
 		ThreatCategory:  alert.DetectionType,
-		MITREAttack:     []string{},
-		Indicators:      []string{},
+		MITREAttack:     mitreTechniques,
+		Indicators:      indicators,
 		RecommendedActions: response.GetRecommendedActions(response.AlertDetails{
 			Severity:       alert.Severity,
 			ThreatCategory: alert.DetectionType,
@@ -1032,6 +1045,19 @@ func (rs *ResponseServer) GetAlertDetails(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, details)
+}
+
+// detectionMethodForDetails maps the detection_method recorded with the
+// alert to the enum the extended details expect; an unknown method falls
+// back to threat_intel, the generic external-source category.
+func detectionMethodForDetails(method string) response.DetectionMethod {
+	switch response.DetectionMethod(method) {
+	case response.MethodSigmaRule, response.MethodYARA, response.MethodHeuristic,
+		response.MethodThreatIntel, response.MethodBehavioral:
+		return response.DetectionMethod(method)
+	default:
+		return response.MethodThreatIntel
+	}
 }
 
 // EvaluateFile evalúa un archivo contra las reglas de detección

@@ -222,6 +222,8 @@ var protectedProcessNames = map[string]bool{
 	"wininit.exe": true, "winlogon.exe": true, "services.exe": true,
 	"lsass.exe": true, "svchost.exe": true, "dwm.exe": true, "fontdrvhost.exe": true,
 	"lsaiso.exe": true, "memcompression": true, "secure system": true,
+	"explorer.exe": true, "msmpeng.exe": true, "sihost.exe": true,
+	"taskhostw.exe": true, "sentinel-agent.exe": true,
 }
 
 var (
@@ -265,11 +267,28 @@ func platformKillPID(pid uint32) error {
 	return windows.TerminateProcess(handle, 1)
 }
 
-// protectedQuarantinePath refuses the files whose removal would break the
-// agent itself.
+// protectedQuarantinePath refuses files whose removal or overwrite would break
+// the operating system or the Sentinel agent itself.
 func protectedQuarantinePath(filePath string) string {
 	if exe, err := os.Executable(); err == nil && isWithin(filePath, filepath.Dir(exe)) {
 		return "it is inside the Sentinel agent installation"
+	}
+	winRoot := os.Getenv("SystemRoot")
+	if winRoot == "" {
+		winRoot = `C:\Windows`
+	}
+	progFiles := os.Getenv("ProgramFiles")
+	if progFiles == "" {
+		progFiles = `C:\Program Files`
+	}
+	progFilesX86 := os.Getenv("ProgramFiles(x86)")
+	if progFilesX86 == "" {
+		progFilesX86 = `C:\Program Files (x86)`
+	}
+	for _, dir := range []string{winRoot, progFiles, progFilesX86, defaultStateDirectory()} {
+		if dir != "" && isWithin(filePath, dir) {
+			return "it is inside the protected system path " + dir
+		}
 	}
 	return ""
 }
@@ -282,14 +301,12 @@ func neutralizeQuarantined(string) {}
 // blockNetworkTarget blocks an IP with Windows Firewall in both directions.
 // Outbound is the one that matters for a compromised host talking to its C2.
 func blockNetworkTarget(target string) actionResult {
-	ip := net.ParseIP(target)
+	ip, rejectReason := validateBlockableIP(target, serverAddress())
 	if ip == nil {
-		return actionFail("network blocking needs an IP address; %q is not one (domains are not supported)", target)
+		return actionFail("%s", rejectReason)
 	}
 
 	for _, dir := range []string{"out", "in"} {
-		// Arguments are passed directly to netsh (no shell), and the address
-		// has been validated, so nothing here is open to injection.
 		cmd := exec.Command("netsh", "advfirewall", "firewall", "add", "rule",
 			fmt.Sprintf("name=Sentinel Block %s (%s)", ip, dir),
 			"dir="+dir, "action=block", "remoteip="+ip.String())
@@ -300,43 +317,69 @@ func blockNetworkTarget(target string) actionResult {
 	return actionOK("IP %s blocked (inbound and outbound)", ip)
 }
 
-// isolateHost blocks all outbound/inbound traffic except the Sentinel server IP
-// and essential DHCP/DNS so the endpoint remains manageable.
-func isolateHost(serverAddr string) actionResult {
-	host, _, err := net.SplitHostPort(serverAddr)
-	if err != nil {
-		host = serverAddr
-	}
-	ip := net.ParseIP(strings.TrimSpace(host))
+func unblockNetworkTarget(target string) actionResult {
+	ip := net.ParseIP(strings.TrimSpace(target))
 	if ip == nil {
-		if addrs, err := net.LookupIP(host); err == nil && len(addrs) > 0 {
-			ip = addrs[0]
-		}
+		return actionFail("network unblocking needs an IP address; %q is not one", target)
 	}
+	for _, dir := range []string{"out", "in"} {
+		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule",
+			fmt.Sprintf("name=Sentinel Block %s (%s)", ip, dir)).Run()
+	}
+	return actionOK("IP %s unblocked (inbound and outbound)", ip)
+}
+
+// isolateHost blocks all outbound/inbound traffic except the Sentinel server IP
+// so the endpoint remains manageable. Because Windows Filtering Platform
+// evaluates block rules ahead of allow rules, the block rules target the exact
+// complement IP ranges excluding the Sentinel server IP.
+func isolateHost(serverAddr string) actionResult {
+	ip := resolveHostIP(serverAddr)
 	if ip == nil {
 		return actionFail("isolate needs a valid server IP or resolvable host, got %q", serverAddr)
 	}
 
-	cmds := [][]string{
-		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Allow Server", "dir=out", "action=allow", "remoteip=" + ip.String()},
-		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Allow DNS", "dir=out", "action=allow", "protocol=UDP", "remoteport=53"},
-		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All Out", "dir=out", "action=block", "remoteip=any"},
-		{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All In", "dir=in", "action=block", "remoteip=any"},
+	_ = unisolateHost()
+
+	var cmds [][]string
+	cmds = append(cmds,
+		[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Allow Server Out", "dir=out", "action=allow", "remoteip=" + ip.String()},
+		[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Allow Server In", "dir=in", "action=allow", "remoteip=" + ip.String()},
+	)
+	if v4 := ip.To4(); v4 != nil {
+		blockSpec := strings.Join(complementIPv4BlockRanges(v4), ",")
+		cmds = append(cmds,
+			[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All Out", "dir=out", "action=block", "remoteip=" + blockSpec},
+			[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All In", "dir=in", "action=block", "remoteip=" + blockSpec},
+			[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block IPv6 Out", "dir=out", "action=block", "remoteip=0000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},
+			[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block IPv6 In", "dir=in", "action=block", "remoteip=0000::-ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff"},
+		)
+	} else {
+		// IPv6 management server: block all IPv4; allow IPv6 server traffic.
+		cmds = append(cmds,
+			[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All Out", "dir=out", "action=block", "remoteip=0.0.0.0-255.255.255.255"},
+			[]string{"advfirewall", "firewall", "add", "rule", "name=Sentinel Isolate Block All In", "dir=in", "action=block", "remoteip=0.0.0.0-255.255.255.255"},
+		)
 	}
 	for _, args := range cmds {
 		if out, err := exec.Command("netsh", args...).CombinedOutput(); err != nil {
+			_ = unisolateHost()
 			return actionFail("isolate failed (%v): %s", err, strings.TrimSpace(string(out)))
 		}
 	}
-	return actionOK("host isolated (only Sentinel server %s and DNS allowed)", ip)
+	return actionOK("host isolated (Sentinel management channel %s preserved)", ip)
 }
 
 func unisolateHost() actionResult {
 	names := []string{
 		"Sentinel Isolate Allow Server",
+		"Sentinel Isolate Allow Server Out",
+		"Sentinel Isolate Allow Server In",
 		"Sentinel Isolate Allow DNS",
 		"Sentinel Isolate Block All Out",
 		"Sentinel Isolate Block All In",
+		"Sentinel Isolate Block IPv6 Out",
+		"Sentinel Isolate Block IPv6 In",
 	}
 	for _, name := range names {
 		_ = exec.Command("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name).Run()
@@ -383,6 +426,7 @@ func platformNotifyThreat(title, description, severity, processName, pid string)
 	titlePtr, _ := windows.UTF16PtrFromString(header)
 	bodyPtr, _ := windows.UTF16PtrFromString(body)
 
+	observedAt := time.Now().Unix()
 	var response uint32
 	sessionID, _, _ := procWTSGetActiveConsoleSession.Call()
 	ok, _, _ := procWTSSendMessageW.Call(
@@ -393,7 +437,7 @@ func platformNotifyThreat(title, description, severity, processName, pid string)
 		uintptr(unsafe.Pointer(bodyPtr)),
 		uintptr(len(body)*2),
 		flags,
-		0, // wait indefinitely for user response
+		60, // bound modal wait to 60s so stale prompts never kill recycled PIDs hours later
 		uintptr(unsafe.Pointer(&response)),
 		1, // bWait = TRUE
 	)
@@ -403,7 +447,11 @@ func platformNotifyThreat(title, description, severity, processName, pid string)
 	}
 
 	if pid != "" && response == idYes {
-		res := terminateTree(ActionParameters{TargetID: pid, TargetType: "process"})
+		res := terminateTree(ActionParameters{
+			TargetID:   pid,
+			TargetType: "process",
+			NotAfter:   observedAt + 10,
+		})
 		log.Printf("user-triggered termination for PID %s: success=%v msg=%s", pid, res.Success, res.Message)
 	}
 }

@@ -14,6 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"sentinel/pkg/common"
+	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/fleet"
 	"sentinel/pkg/server/rules"
 	"sentinel/pkg/server/storage"
@@ -45,6 +46,7 @@ type AlertResponse struct {
 	Indicators         []string               `json:"indicators,omitempty"`
 	ScoreBreakdown     interface{}            `json:"scoreBreakdown,omitempty"`
 	RecommendedActions interface{}            `json:"recommendedActions,omitempty"`
+	JEV                interface{}            `json:"jev,omitempty"`
 }
 
 // toAlertResponse converts a storage AlertRecord to the UI-compatible response.
@@ -86,6 +88,13 @@ func toAlertResponse(a storage.AlertRecord) AlertResponse {
 					}
 				}
 			}
+			if techniques, ok := meta["mitre_techniques"].([]interface{}); ok {
+				for _, t := range techniques {
+					if s, ok := t.(string); ok {
+						resp.MitreTechniques = append(resp.MitreTechniques, s)
+					}
+				}
+			}
 			if indicators, ok := meta["indicators"].([]interface{}); ok {
 				for _, i := range indicators {
 					if s, ok := i.(string); ok {
@@ -96,7 +105,20 @@ func toAlertResponse(a storage.AlertRecord) AlertResponse {
 			if sb, ok := meta["score_breakdown"]; ok {
 				resp.ScoreBreakdown = sb
 			}
+			if jev, ok := meta["jev"]; ok {
+				resp.JEV = jev
+				if jevMap, ok := jev.(map[string]interface{}); ok {
+					if acts, ok := jevMap["recommended_actions"]; ok && resp.RecommendedActions == nil {
+						resp.RecommendedActions = acts
+					}
+				}
+			}
 		}
+	}
+	// Alerts stored before the metadata carried the techniques are still
+	// rendered: the tags name the techniques, the same way the engines do.
+	if len(resp.MitreTechniques) == 0 {
+		resp.MitreTechniques = detection.ExtractMitreTechniques(resp.Tags)
 	}
 	return resp
 }
@@ -308,17 +330,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			})
 		})
 
-		api.GET("/incidents", func(c *gin.Context) {
-			c.JSON(http.StatusOK, gin.H{
-				"message": "Incidents API - returns correlated security events",
-				"endpoints": []string{
-					"GET /incidents - List all incidents",
-					"GET /incidents/:id - Get incident details",
-					"GET /incidents/:id/timeline - Get incident timeline",
-				},
-				"implementation": "Use AlertRecord with correlation_id to group events",
-			})
-		})
+		registerIncidentRoutes(api, chClient)
 
 		api.GET("/pipeline/stats", func(c *gin.Context) {
 			config := server.eventPipeline.Config()
@@ -700,7 +712,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 	upgrader := newUpgrader(allowedOrigins)
 	router.GET("/api/v1/ws/alerts", func(c *gin.Context) {
 		key := c.Query("api_key")
-		if key != apiKey {
+		if !constantTimeKeyEqual(key, apiKey) {
 			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid API key"})
 			return
 		}

@@ -57,6 +57,8 @@ type Options struct {
 	UEBA *pipeline.UEBAEngine
 	// IsInMaintenanceWindow optionally suppresses resource-only UEBA anomalies when a preaviso is active.
 	IsInMaintenanceWindow func(hostID, processPath string, ts time.Time) bool
+	// ShouldExclude optionally suppresses an alert when a controlled, scoped, non-expired exclusion matches.
+	ShouldExclude func(alert detection.Alert, ev *pipeline.NormalizedEvent) bool
 }
 
 // DefaultEventTimeout is the processing budget of one event.
@@ -306,7 +308,7 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 				}
 				result.Normalized.EnrichedData["ueba_first_seen"] = procRes.FirstSeenBinary
 				result.Normalized.EnrichedData["ueba_unseen_lineage"] = procRes.UnseenLineage
-				if procRes.UnseenLineage && procRes.SensitiveParent {
+				if procRes.UnseenLineage && procRes.SensitiveParent && !isTrustedInstalledLineageChild(result.Normalized.Process) {
 					p := result.Normalized.Process
 					alerts = append(alerts, detection.Alert{
 						ID:          fmt.Sprintf("ueba_lineage_%s_%d", result.Normalized.HostID, time.Now().UnixNano()),
@@ -338,6 +340,8 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 				}
 			}
 		}
+
+		alerts = s.enrichAndFilterAlerts(result.Normalized, alerts)
 
 		// Drop repeated benign alerts from the same process inside the
 		// deduplication window. The event deduplicator keys on PID, so a benign
@@ -495,7 +499,7 @@ func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.
 		Timestamp:       event.Timestamp,
 		EventData:       eventData,
 		Category:        string(event.Type),
-		Tags:            factors,
+		Tags:            heuristicTags(factors),
 		Status:          "new",
 		Score:           float64(event.Score),
 		DetectionMethod: "heuristic",
@@ -504,4 +508,130 @@ func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.
 		EngineVersion:   detection.PipelineEngineVersion,
 		Source:          "heuristic",
 	}
+}
+
+// heuristicFactorMITRE maps each heuristic scoring factor to the ATT&CK
+// tactic and technique tags the factor is evidence of, so a heuristic alert
+// is readable in the MITRE ATT&CK tab like a rule alert.
+var heuristicFactorMITRE = map[string][]string{
+	"system_binary_outside_system_dir":     {"attack.defense_evasion", "attack.t1036.005"},
+	"lookalike_system_binary_name":         {"attack.defense_evasion", "attack.t1036.005"},
+	"credential_theft_tool":                {"attack.credential_access", "attack.t1003"},
+	"credential_dump_command_args":         {"attack.credential_access", "attack.t1003.001"},
+	"execution_from_user_writable_dir":     {"attack.defense_evasion", "attack.t1036"},
+	"service_control_spawns_user_writable": {"attack.lateral_movement", "attack.t1569.002"},
+	"renamed_lolbin_dll_export_exec":       {"attack.defense_evasion", "attack.t1218.011", "attack.t1036.003"},
+	"office_to_script_interpreter":         {"attack.execution", "attack.t1059"},
+	"webserver_spawns_shell":               {"attack.initial_access", "attack.t1505.003", "attack.t1059"},
+	"encoded_or_hidden_script_execution":   {"attack.execution", "attack.t1059.001", "attack.t1027"},
+	"unauthorized_persistence_tamper":      {"attack.persistence", "attack.t1098.004"},
+	"script_interpreter_network":           {"attack.command_and_control", "attack.t1071"},
+	"commonly_abused_port":                 {"attack.command_and_control", "attack.t1071"},
+}
+
+func (s *Service) enrichAndFilterAlerts(ev *pipeline.NormalizedEvent, alerts []detection.Alert) []detection.Alert {
+	if len(alerts) == 0 {
+		return alerts
+	}
+	hasMediumOrHigher := false
+	for i := range alerts {
+		sev := strings.ToLower(strings.TrimSpace(alerts[i].Severity))
+		if sev == "medium" || sev == "high" || sev == "critical" {
+			hasMediumOrHigher = true
+			break
+		}
+	}
+
+	kept := make([]detection.Alert, 0, len(alerts))
+	for i := range alerts {
+		a := alerts[i]
+		if ev != nil {
+			if a.EventData == nil {
+				a.EventData = make(map[string]interface{})
+			}
+			if ev.CorrelationID != "" {
+				if _, ok := a.EventData["correlation_id"]; !ok {
+					a.EventData["correlation_id"] = ev.CorrelationID
+				}
+			}
+			if chain, ok := ev.EnrichedData["lineage_chain"].(string); ok && chain != "" {
+				a.EventData["lineage_chain"] = chain
+			}
+			if cls, ok := ev.EnrichedData["activity_class"].(string); ok && cls != "" {
+				a.EventData["activity_class"] = cls
+			}
+		}
+
+		// Local corpus informational/low building-block rules (e.g. standalone whoami
+		// or non-interactive PowerShell) only become operator alerts when corroborated
+		// by anomalous heuristic score (>=25) or another medium+ detection on the event.
+		if a.Source == detection.RuleSourceLocal {
+			sev := strings.ToLower(strings.TrimSpace(a.Severity))
+			if (sev == "informational" || sev == "low") && !hasMediumOrHigher && (ev == nil || ev.Score < 25) {
+				s.stats.suppressed.Add(1)
+				continue
+			}
+		}
+
+		if s.options.ShouldExclude != nil && s.options.ShouldExclude(a, ev) {
+			s.stats.suppressed.Add(1)
+			continue
+		}
+		kept = append(kept, a)
+	}
+	return kept
+}
+
+// isTrustedInstalledLineageChild prevents UEBA unseen-lineage false positives when
+// a sensitive parent (such as Outlook or IIS) launches a legitimate installed
+// non-shell component from Program Files or system directories (e.g. msedgewebview2.exe, csc.exe).
+func isTrustedInstalledLineageChild(p *pipeline.ProcessInfo) bool {
+	if p == nil || strings.TrimSpace(p.Path) == "" {
+		return false
+	}
+	lowerName := strings.ToLower(strings.TrimSpace(p.Name))
+	if idx := strings.LastIndexAny(lowerName, `/\`); idx >= 0 {
+		lowerName = lowerName[idx+1:]
+	}
+	switch lowerName {
+	case "cmd.exe", "powershell.exe", "pwsh.exe", "wscript.exe", "cscript.exe",
+		"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe",
+		"sh", "bash", "dash", "zsh", "python", "python3", "perl", "nc", "ncat", "curl", "wget":
+		return false
+	}
+	normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.Path), "/", `\`))
+	for _, prefix := range []string{
+		`c:\program files\`,
+		`c:\program files (x86)\`,
+		`c:\windows\microsoft.net\`,
+		`\usr\bin\`,
+		`\usr\lib\`,
+		`\usr\libexec\`,
+	} {
+		if strings.HasPrefix(normPath, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// heuristicTags combines the factor names with their ATT&CK tags, without
+// repeating a tag that several factors share.
+func heuristicTags(factors []string) []string {
+	seen := make(map[string]bool, len(factors)*2)
+	tags := make([]string, 0, len(factors)*2)
+	add := func(tag string) {
+		if seen[tag] {
+			return
+		}
+		seen[tag] = true
+		tags = append(tags, tag)
+	}
+	for _, factor := range factors {
+		add(factor)
+		for _, tag := range heuristicFactorMITRE[factor] {
+			add(tag)
+		}
+	}
+	return tags
 }

@@ -7,7 +7,31 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var sigmaRegexCache sync.Map
+
+// unpopulatedSchemaFields lists Sigma fields that the endpoint agent does not
+// populate by default. Checking `Field: null` on them must not fabricate a
+// match on every event unless the key actually exists in eventData.
+var unpopulatedSchemaFields = map[string]bool{
+	"originalfilename":    true,
+	"currentdirectory":    true,
+	"integritylevel":      true,
+	"parentcommandline":   true,
+	"company":             true,
+	"product":             true,
+	"description":         true,
+	"fileversion":         true,
+	"logonid":             true,
+	"parentuser":          true,
+	"initiated":           true,
+	"destinationhostname": true,
+	"sourcehostname":      true,
+	"providername":        true,
+	"imphash":             true,
+}
 
 // sigmaMatcher evaluates the selectors of one rule against one event.
 type sigmaMatcher struct {
@@ -213,8 +237,12 @@ func (m *sigmaMatcher) matchField(fieldSpec string, condition interface{}) (bool
 		return present == want, nil
 	}
 
-	// "Field: null" means the field must be missing or empty.
+	// "Field: null" means the field must be missing or empty, provided the
+	// event schema actually supports collecting that field.
 	if condition == nil {
+		if !m.isFieldSupported(field) {
+			return false, nil
+		}
 		if !present {
 			return true, nil
 		}
@@ -313,7 +341,8 @@ func matchAnyValue(pattern string, values []string, opts sigmaMatchOptions) (boo
 		if opts.caseSensitive {
 			flags = ""
 		}
-		re, err := regexp.Compile(flags + pattern)
+		expr := flags + pattern
+		re, err := cachedSigmaRegex(expr)
 		if err != nil {
 			return false, fmt.Errorf("%w: invalid regular expression %q", errUnsupportedCondition, pattern)
 		}
@@ -450,7 +479,8 @@ func base64Variants(pattern string, withOffsets bool) []string {
 }
 
 // sigmaStringMatch implements Sigma's string comparison: case-insensitive by
-// default, "*" matches any sequence and "?" any single character.
+// default, "*" matches any sequence (including newlines) and "?" any single
+// byte/character, without compiling a regular expression per comparison.
 func sigmaStringMatch(pattern, value string, caseSensitive bool) bool {
 	if !caseSensitive {
 		pattern = strings.ToLower(pattern)
@@ -459,26 +489,90 @@ func sigmaStringMatch(pattern, value string, caseSensitive bool) bool {
 	if !strings.ContainsAny(pattern, "*?") {
 		return pattern == value
 	}
+	return wildcardMatch(pattern, value)
+}
 
-	var b strings.Builder
-	b.WriteString("(?s)^")
-	for i := 0; i < len(pattern); i++ {
-		switch pattern[i] {
-		case '*':
-			b.WriteString(".*")
-		case '?':
-			b.WriteString(".")
-		default:
-			b.WriteString(regexp.QuoteMeta(string(pattern[i])))
-		}
+func cachedSigmaRegex(expr string) (*regexp.Regexp, error) {
+	if cached, ok := sigmaRegexCache.Load(expr); ok {
+		return cached.(*regexp.Regexp), nil
 	}
-	b.WriteString("$")
-
-	re, err := regexp.Compile(b.String())
+	re, err := regexp.Compile(expr)
 	if err != nil {
+		return nil, err
+	}
+	sigmaRegexCache.Store(expr, re)
+	return re, nil
+}
+
+// wildcardMatch performs allocation-free iterative glob matching where '*'
+// matches zero or more bytes (including '\n') and '?' matches any single rune.
+func wildcardMatch(pattern, str string) bool {
+	px, sx := 0, 0
+	nextPx, nextSx := 0, 0
+	for px < len(pattern) || sx < len(str) {
+		if px < len(pattern) {
+			c := pattern[px]
+			switch c {
+			case '?':
+				if sx < len(str) {
+					px++
+					sx += utf8RuneLen(str[sx])
+					continue
+				}
+			case '*':
+				nextPx = px
+				nextSx = sx + 1
+				if sx < len(str) {
+					nextSx = sx + utf8RuneLen(str[sx])
+				}
+				px++
+				continue
+			default:
+				if sx < len(str) && str[sx] == c {
+					px++
+					sx++
+					continue
+				}
+			}
+		}
+		if nextSx > 0 && nextSx <= len(str) {
+			px = nextPx
+			sx = nextSx
+			continue
+		}
 		return false
 	}
-	return re.MatchString(value)
+	return true
+}
+
+func utf8RuneLen(b byte) int {
+	switch {
+	case b < 0x80:
+		return 1
+	case b < 0xE0:
+		return 2
+	case b < 0xF0:
+		return 3
+	default:
+		return 4
+	}
+}
+
+func (m *sigmaMatcher) isFieldSupported(field string) bool {
+	norm := normalizeSigmaField(field)
+	if !unpopulatedSchemaFields[norm] {
+		return true
+	}
+	keys, ok := sigmaFieldAliases[norm]
+	if !ok {
+		keys = []string{norm}
+	}
+	for _, k := range keys {
+		if _, exists := m.data[k]; exists {
+			return true
+		}
+	}
+	return false
 }
 
 func matchCIDR(pattern string, values []string) (bool, error) {

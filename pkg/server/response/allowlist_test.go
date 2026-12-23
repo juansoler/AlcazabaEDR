@@ -164,3 +164,80 @@ func TestProcessNameMatches_Basename(t *testing.T) {
 		t.Fatal("did not expect prefix-only match")
 	}
 }
+
+func TestShouldSuppressAlert_ScopedExclusionsAndSafetyGuardrails(t *testing.T) {
+	rm := NewResponseManager(t.TempDir())
+	exp := time.Now().Add(2 * time.Hour)
+
+	// 1. Add two distinct scoped exclusions for the same indicator on different hosts
+	if err := rm.AddToAllowlist(AllowlistEntry{
+		EntryType:   "file_hash",
+		Value:       "2222222222222222222222222222222222222222222222222222222222222222",
+		Description: "Nightly log rotation on SRV-LOG-01",
+		HostID:      "SRV-LOG-01",
+		ProcessName: "powershell.exe",
+		ExpiresAt:   &exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := rm.AddToAllowlist(AllowlistEntry{
+		EntryType:   "file_hash",
+		Value:       "2222222222222222222222222222222222222222222222222222222222222222",
+		Description: "Nightly log rotation on SRV-LOG-02",
+		HostID:      "SRV-LOG-02",
+		ProcessName: "pwsh.exe",
+		ExpiresAt:   &exp,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := rm.LoadAllowlist()
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 distinct scoped entries to coexist, got %d (err=%v)", len(entries), err)
+	}
+
+	// Matching host + process + hash -> suppressed
+	if ok, _ := rm.ShouldSuppressAlert("edr-001", "high", AllowContext{
+		HostID:      "SRV-LOG-01",
+		ProcessName: "powershell.exe",
+		SHA256:      "2222222222222222222222222222222222222222222222222222222222222222",
+	}); !ok {
+		t.Fatal("expected matching scoped exclusion to suppress alert")
+	}
+
+	// Different host -> NOT suppressed
+	if ok, _ := rm.ShouldSuppressAlert("edr-001", "high", AllowContext{
+		HostID:      "WS-FINANCE-09",
+		ProcessName: "powershell.exe",
+		SHA256:      "2222222222222222222222222222222222222222222222222222222222222222",
+	}); ok {
+		t.Fatal("scoped exclusion must NOT apply to a different host")
+	}
+
+	// 2. Guardrail: unscoped process_name entry must NEVER suppress alerts
+	if err := rm.AddToAllowlist(AllowlistEntry{
+		EntryType:   "process_name",
+		Value:       "powershell.exe",
+		Description: "Dangerously broad unscoped process exclusion",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if ok, _ := rm.ShouldSuppressAlert("edr-001", "high", AllowContext{
+		HostID:      "WS-01",
+		ProcessName: "powershell.exe",
+	}); ok {
+		t.Fatal("unscoped process_name exclusion must be rejected by safety guardrail")
+	}
+}
+
+func TestGenerateScoreBreakdown_SumsToExactScore(t *testing.T) {
+	parts := GenerateScoreBreakdown(85, "ransomware", []string{"sha256:abc", "ip:198.51.100.10"})
+	sum := 0
+	weightSum := 0
+	for _, p := range parts {
+		sum += p.Value
+		weightSum += p.Weight
+	}
+	if sum != 85 || weightSum != 100 {
+		t.Fatalf("expected breakdown values=85 and weights=100, got sum=%d weights=%d (%+v)", sum, weightSum, parts)
+	}
+}

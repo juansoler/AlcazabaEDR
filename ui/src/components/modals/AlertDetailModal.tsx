@@ -7,6 +7,7 @@ import {
 import type { Alert, PendingActionRequest } from '@/lib/types';
 import { createMaintenanceWindow, addURLAllowlistEntry } from '@/lib/api';
 import { copyToClipboard, formatAlertForAI, formatTimestamp } from '@/lib/utils';
+import { activeMitreTactics, extractMitreTechniques, mitreTechniqueUrl, MITRE_TACTICS } from '@/lib/mitre';
 import { extractAlertTargets } from '../AlertRow';
 
 export function AlertDetailModal({
@@ -993,17 +994,8 @@ function ResponseActionsContent({
 }
 
 function MITREContent({ alert }: { alert: Alert }) {
-  const mitreTechniques = alert.mitreTechniques || [];
-
-  // Parse MITRE techniques if they're in format "T1059 - Command and Scripting Interpreter"
-  const techniques = mitreTechniques.map(tech => {
-    const match = tech.match(/T(\d+)\.?\d*.*/);
-    return {
-      id: tech.split(' ')[0],
-      name: tech.split(' - ')[1] || tech,
-      match
-    };
-  });
+  const techniques = extractMitreTechniques(alert);
+  const activeTactics = activeMitreTactics(alert);
 
   return (
     <div className="space-y-6">
@@ -1011,18 +1003,33 @@ function MITREContent({ alert }: { alert: Alert }) {
         <h3 className="font-medium mb-3">Técnicas MITRE ATT&CK Asociadas</h3>
         {techniques.length > 0 ? (
           <div className="space-y-3">
-            {techniques.map((tech, i) => (
-              <div key={i} className="flex items-center gap-3 p-3 bg-slate-800 rounded-lg">
-                <div className="w-12 h-12 bg-purple-900/50 rounded-lg flex items-center justify-center text-purple-400 font-mono text-sm">
+            {techniques.map(tech => (
+              <a
+                key={tech.id}
+                href={mitreTechniqueUrl(tech.id)}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex items-center gap-3 p-3 bg-slate-800 rounded-lg hover:bg-slate-700 transition-colors"
+              >
+                <div className="min-w-[4rem] px-2 h-12 bg-purple-900/50 rounded-lg flex items-center justify-center text-purple-400 font-mono text-xs">
                   {tech.id}
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="font-medium">{tech.name}</div>
-                  <div className="text-xs text-slate-500">
-                    https://attack.mitre.org/techniques/{tech.id.replace('.', '/')}
+                  <div className="text-xs text-slate-500 truncate">
+                    {mitreTechniqueUrl(tech.id)}
                   </div>
+                  {tech.tactics.length > 0 && (
+                    <div className="flex flex-wrap gap-1 mt-1">
+                      {tech.tactics.map(tactic => (
+                        <span key={tactic} className="px-1.5 py-0.5 bg-slate-700 text-slate-300 rounded text-[10px]">
+                          {tactic}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
+              </a>
             ))}
           </div>
         ) : (
@@ -1031,18 +1038,19 @@ function MITREContent({ alert }: { alert: Alert }) {
       </div>
 
       <div className="bg-slate-800/50 rounded-lg p-4">
-        <h3 className="font-medium mb-3">Matriz de Técnicas</h3>
-        <div className="grid grid-cols-4 gap-2 text-xs">
-          {['Initial Access', 'Execution', 'Persistence', 'Privilege Escalation', 'Defense Evasion', 'Credential Access', 'Discovery', 'Lateral Movement', 'Collection', 'Command and Control', 'Exfiltration', 'Impact'].map((tactic, i) => (
+        <h3 className="font-medium mb-3">Matriz de Tácticas ATT&CK</h3>
+        <div className="grid grid-cols-3 sm:grid-cols-4 gap-2 text-xs">
+          {MITRE_TACTICS.map(tactic => (
             <div
-              key={i}
+              key={tactic.id}
               className={`p-2 rounded text-center ${
-                techniques.some(t => t.name.includes(tactic.split(' ')[0].toLowerCase()))
+                activeTactics.has(tactic.id)
                   ? 'bg-red-900/50 text-red-400 border border-red-800'
                   : 'bg-slate-700 text-slate-400'
               }`}
+              title={tactic.label}
             >
-              {tactic}
+              {tactic.label}
             </div>
           ))}
         </div>

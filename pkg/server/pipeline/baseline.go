@@ -66,13 +66,17 @@ func (b *BaselineCheckerImpl) CheckBaseline(ctx context.Context, event *Normaliz
 }
 
 func (b *BaselineCheckerImpl) key(event *NormalizedEvent) string {
+	hostPrefix := ""
+	if event.HostID != "" {
+		hostPrefix = event.HostID + "|"
+	}
 	switch {
 	case event.Network != nil:
-		return event.Network.DstIP + ":" + event.Network.Protocol
+		return hostPrefix + event.Network.DstIP + ":" + event.Network.Protocol
 	case event.Process != nil:
-		return event.Process.Name
+		return hostPrefix + event.Process.Name
 	default:
-		return string(event.Type)
+		return hostPrefix + string(event.Type)
 	}
 }
 

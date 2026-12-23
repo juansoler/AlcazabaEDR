@@ -134,3 +134,93 @@ func extractUTF16LEStrings(buf []byte, minChars int) []string {
 	flush()
 	return out
 }
+
+// ParseKernelProcessStartUserData extracts ProcessID, ParentProcessID and ImageName
+// from Microsoft-Windows-Kernel-Process Event ID 1 (ProcessStart) across manifest
+// versions:
+//   - v0/v1: ProcessID(4), CreateTime(8), ParentProcessID(4), SessionID(4), [Flags(4), UserSID(var)], ImageName
+//   - v2/v3/v4 (Windows 10/11): ProcessID(4), ProcessSequenceNumber(8), CreateTime(8),
+//     ParentProcessID(4), SessionID(4), Flags(4), UserSID(var), ImageName
+func ParseKernelProcessStartUserData(version uint8, buf []byte) (pid, ppid uint32, image string, ok bool) {
+	if version >= 2 {
+		if len(buf) < 32 {
+			return 0, 0, "", false
+		}
+		pid = binary.LittleEndian.Uint32(buf[0:4])
+		ppid = binary.LittleEndian.Uint32(buf[20:24])
+		image = extractETWProcessImage(buf[32:])
+		return pid, ppid, image, true
+	}
+
+	if len(buf) < 20 {
+		return 0, 0, "", false
+	}
+	pid = binary.LittleEndian.Uint32(buf[0:4])
+	ppid = binary.LittleEndian.Uint32(buf[12:16])
+	if len(buf) > 20 {
+		// Support both legacy 20-byte test headers and real v1 headers (Flags + SID at 20..).
+		if buf[20] >= 0x20 && buf[20] <= 0x7e {
+			image = readNullTerminatedANSIPrefix(buf[20:])
+		} else if len(buf) > 24 {
+			image = extractETWProcessImage(buf[24:])
+		}
+	}
+	return pid, ppid, image, true
+}
+
+func extractETWProcessImage(tail []byte) string {
+	if len(tail) == 0 {
+		return ""
+	}
+	// ETW win:SID is either a raw SID (Revision=1, SubAuthorityCount<=15 -> 8+4*N bytes)
+	// or a 64-bit TOKEN_USER header (16 bytes) followed by a SID.
+	offset := 0
+	if sidLen := parseWindowsSIDLength(tail); sidLen > 0 && sidLen < len(tail) {
+		offset = sidLen
+	} else if len(tail) > 24 {
+		if sidLen := parseWindowsSIDLength(tail[16:]); sidLen > 0 && 16+sidLen < len(tail) {
+			offset = 16 + sidLen
+		}
+	}
+	rem := tail[offset:]
+	if len(rem) >= 4 && rem[1] == 0 && rem[3] == 0 && rem[0] != 0 {
+		return decodeUTF16LEPrefix(rem)
+	}
+	if s := readNullTerminatedANSIPrefix(rem); len(s) >= 3 {
+		return s
+	}
+	for _, cand := range extractUTF16LEStrings(rem, 4) {
+		if strings.Contains(cand, `\`) || strings.HasSuffix(strings.ToLower(cand), ".exe") {
+			return cand
+		}
+	}
+	return ""
+}
+
+func parseWindowsSIDLength(b []byte) int {
+	if len(b) < 8 {
+		return 0
+	}
+	rev := b[0]
+	subCount := int(b[1])
+	if rev != 1 || subCount < 0 || subCount > 15 {
+		return 0
+	}
+	total := 8 + 4*subCount
+	if total > len(b) {
+		return 0
+	}
+	return total
+}
+
+func readNullTerminatedANSIPrefix(b []byte) string {
+	for i, c := range b {
+		if c == 0 {
+			return string(b[:i])
+		}
+		if c < 0x20 || c > 0x7e {
+			return ""
+		}
+	}
+	return string(b)
+}

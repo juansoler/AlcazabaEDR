@@ -127,14 +127,10 @@ func (c *ProcessCollector) handleLinuxExec(ctx context.Context, pid uint32, even
 		SessionID:       int(session),
 	}
 
-	c.mu.Lock()
-	byPID := make(map[uint32]ProcessEntry, len(c.snapshot)+1)
-	for k, v := range c.snapshot {
-		byPID[k] = v
+	byPID, fresh := c.recordRealtimeEntry(entry)
+	if !fresh {
+		return
 	}
-	byPID[pid] = entry
-	c.snapshot = byPID
-	c.mu.Unlock()
 
 	data := c.describe(entry, byPID, false)
 	if cgroupRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid)); err == nil {

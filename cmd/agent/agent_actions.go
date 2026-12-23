@@ -87,6 +87,7 @@ var supportedActions = map[string]bool{
 	"resume":                   true,
 	"quarantine":               true,
 	"block":                    true,
+	"unblock":                  true,
 	"block_domain":             true,
 	"unblock_domain":           true,
 	"block_url":                true,
@@ -178,6 +179,8 @@ func executeAction(action *pb.Action) actionResult {
 		return quarantineFileWithMeta(params.TargetID, action.Reason, params.AlertID)
 	case "block":
 		return blockNetworkTarget(params.TargetID)
+	case "unblock":
+		return unblockNetworkTarget(params.TargetID)
 	case "block_domain", "block_url":
 		return blockDomainOrURL(params.TargetID)
 	case "unblock_domain", "unblock_url":
@@ -442,6 +445,18 @@ func restoreQuarantineLocal(qid, qPath, targetPath string) actionResult {
 	if targetPath == "" {
 		return actionFail("missing target_path for restore")
 	}
+	if !filepath.IsAbs(targetPath) {
+		if found {
+			globalState.AddQuarantine(item)
+		}
+		return actionFail("target_path %q must be an absolute path", targetPath)
+	}
+	if reason := protectedQuarantinePath(targetPath); reason != "" {
+		if found {
+			globalState.AddQuarantine(item)
+		}
+		return actionFail("refusing to restore into protected path %s: %s", targetPath, reason)
+	}
 	if _, err := os.Stat(targetPath); err == nil {
 		if found {
 			globalState.AddQuarantine(item)
@@ -576,6 +591,7 @@ func addToAllowlist(target string) actionResult {
 	if err != nil {
 		return actionFail("cannot update the allowlist: %v", err)
 	}
+	getBehaviorMonitor().AddAllowlist(target)
 	if !added {
 		return actionOK("%s is already in the allowlist", target)
 	}

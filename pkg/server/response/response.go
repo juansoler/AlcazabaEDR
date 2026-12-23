@@ -84,15 +84,19 @@ type AllowlistEntry struct {
 	ProcessName string `json:"process_name,omitempty"`
 	ProcessPath string `json:"process_path,omitempty"`
 	SHA256      string `json:"sha256,omitempty"`
-	URLPrefix   string `json:"url_prefix,omitempty"` // prefijo de URL (p. ej. bucket S3)
-	AccessKey   string `json:"access_key,omitempty"` // access key ID presente en URL o línea de comandos
-	HostID      string `json:"host_id,omitempty"`    // "" = todos los endpoints
+	URLPrefix     string `json:"url_prefix,omitempty"`     // prefijo de URL (p. ej. bucket S3)
+	AccessKey     string `json:"access_key,omitempty"`     // access key ID presente en URL o línea de comandos
+	HostID        string `json:"host_id,omitempty"`        // "" = todos los endpoints
+	RuleID        string `json:"rule_id,omitempty"`        // "" = todas las reglas aplicables
+	CommandPrefix string `json:"command_prefix,omitempty"` // prefijo exacto de línea de comandos
+	User          string `json:"user,omitempty"`           // usuario de ejecución esperado
 }
 
 // HasScope indica si la entrada lleva alguna condición de ámbito.
 func (e AllowlistEntry) HasScope() bool {
 	return e.ProcessName != "" || e.ProcessPath != "" || e.SHA256 != "" ||
-		e.URLPrefix != "" || e.AccessKey != "" || e.HostID != ""
+		e.URLPrefix != "" || e.AccessKey != "" || e.HostID != "" ||
+		e.RuleID != "" || e.CommandPrefix != "" || e.User != ""
 }
 
 // Expired indica si la entrada tiene un TTL vencido.
@@ -109,11 +113,15 @@ type AllowContext struct {
 	SHA256      string
 	HostID      string
 	RawURL      string // URL completa observada (para URLPrefix y AccessKey)
-	CommandLine string // línea de comandos del proceso (para AccessKey)
+	CommandLine string // línea de comandos del proceso (para AccessKey y CommandPrefix)
+	RuleID      string // regla que generó la alerta
+	User        string // usuario del proceso
+	FilePath    string // ruta de fichero afectado
+	RemoteIP    string // dirección IP remota
 }
 
 // matchesScope informa si las condiciones de la entrada se cumplen en el
-// contexto dado. El valor (dominio/URL) se valida aparte en IsAllowedCtx.
+// contexto dado. El valor principal se valida aparte en IsAllowedCtx o ShouldSuppressAlert.
 func (e AllowlistEntry) matchesScope(ctx AllowContext, now time.Time) bool {
 	if e.Expired(now) {
 		return false
@@ -137,7 +145,28 @@ func (e AllowlistEntry) matchesScope(ctx AllowContext, now time.Time) bool {
 	if e.HostID != "" && !strings.EqualFold(strings.TrimSpace(ctx.HostID), e.HostID) {
 		return false
 	}
+	if e.RuleID != "" && !strings.EqualFold(strings.TrimSpace(ctx.RuleID), e.RuleID) {
+		return false
+	}
+	if e.CommandPrefix != "" && !strings.HasPrefix(strings.ToLower(strings.TrimSpace(ctx.CommandLine)), strings.ToLower(strings.TrimSpace(e.CommandPrefix))) {
+		return false
+	}
+	if e.User != "" && !strings.EqualFold(strings.TrimSpace(ctx.User), strings.TrimSpace(e.User)) {
+		return false
+	}
 	return true
+}
+
+func sameAllowlistScope(a, b AllowlistEntry) bool {
+	return strings.EqualFold(a.ProcessName, b.ProcessName) &&
+		strings.EqualFold(a.ProcessPath, b.ProcessPath) &&
+		strings.EqualFold(a.SHA256, b.SHA256) &&
+		a.URLPrefix == b.URLPrefix &&
+		a.AccessKey == b.AccessKey &&
+		strings.EqualFold(a.HostID, b.HostID) &&
+		strings.EqualFold(a.RuleID, b.RuleID) &&
+		strings.EqualFold(a.CommandPrefix, b.CommandPrefix) &&
+		strings.EqualFold(a.User, b.User)
 }
 
 // processNameMatches compara nombres de proceso permitiendo coincidencia por
@@ -234,11 +263,14 @@ type NetworkInfo struct {
 
 // ResponseManager maneja las acciones de respuesta
 type ResponseManager struct {
-	quarantineDir string
-	allowlistPath string
-	actionsPath   string
-	actionsMu     sync.Mutex
-	recordsMu     sync.Mutex
+	quarantineDir   string
+	allowlistPath   string
+	actionsPath     string
+	actionsMu       sync.Mutex
+	recordsMu       sync.Mutex
+	allowlistMu     sync.RWMutex
+	allowlistCache  []AllowlistEntry
+	allowlistLoaded bool
 }
 
 // NewResponseManager crea un nuevo manager de respuesta
@@ -268,7 +300,7 @@ func (rm *ResponseManager) IsAllowed(entryType, value string) (bool, *AllowlistE
 // contexto vacío solo casan entradas sin condiciones: las acotadas nunca se
 // degradan a coincidencia amplia.
 func (rm *ResponseManager) IsAllowedCtx(entryType, value string, ctx AllowContext) (bool, *AllowlistEntry) {
-	entries, _ := rm.LoadAllowlist()
+	entries := rm.allowlistSnapshot()
 	now := time.Now()
 
 	switch entryType {
@@ -277,7 +309,8 @@ func (rm *ResponseManager) IsAllowedCtx(entryType, value string, ctx AllowContex
 		if d == "" {
 			return false, nil
 		}
-		for _, entry := range entries {
+		for i := range entries {
+			entry := entries[i]
 			if !entry.Enabled || entry.EntryType != "domain" || entry.Expired(now) {
 				continue
 			}
@@ -288,7 +321,8 @@ func (rm *ResponseManager) IsAllowedCtx(entryType, value string, ctx AllowContex
 			if !entry.matchesScope(ctx, now) {
 				continue
 			}
-			return true, &entry
+			matched := entry
+			return true, &matched
 		}
 		return false, nil
 	case "url":
@@ -299,41 +333,116 @@ func (rm *ResponseManager) IsAllowedCtx(entryType, value string, ctx AllowContex
 			// una URL más completa.
 			ctx.RawURL = value
 		}
-		for _, entry := range entries {
+		for i := range entries {
+			entry := entries[i]
 			if !entry.Enabled || entry.Expired(now) {
 				continue
 			}
 			if entry.EntryType == "url" {
-				if (func() bool {
-					if eNorm, _, eOk := common.NormalizeURL(entry.Value); (ok && eOk && normURL == eNorm) || entry.Value == value {
-						return entry.matchesScope(ctx, now)
+				if eNorm, _, eOk := common.NormalizeURL(entry.Value); (ok && eOk && normURL == eNorm) || entry.Value == value {
+					if entry.matchesScope(ctx, now) {
+						matched := entry
+						return true, &matched
 					}
-					return false
-				})() {
-					return true, &entry
 				}
 			}
 			if entry.EntryType == "domain" && host != "" {
 				ed := common.NormalizeDomain(entry.Value)
 				if ed != "" && (host == ed || strings.HasSuffix(host, "."+ed)) && entry.matchesScope(ctx, now) {
-					return true, &entry
+					matched := entry
+					return true, &matched
 				}
 			}
 		}
 		return false, nil
 	default:
-		for _, entry := range entries {
-			if entry.Enabled && entry.EntryType == entryType && entry.Value == value && entry.matchesScope(ctx, now) {
-				return true, &entry
+		for i := range entries {
+			entry := entries[i]
+			if entry.Enabled && entry.EntryType == entryType && strings.EqualFold(entry.Value, value) && entry.matchesScope(ctx, now) {
+				matched := entry
+				return true, &matched
 			}
 		}
 		return false, nil
 	}
 }
 
+// ShouldSuppressAlert evalúa en memoria si una alerta debe suprimirse mediante
+// una exclusión controlada, vigente y con ámbito verificado. Nunca permite que
+// una exclusión por nombre de proceso sin condiciones de ámbito desactive
+// alertas críticas.
+func (rm *ResponseManager) ShouldSuppressAlert(ruleID, severity string, ctx AllowContext) (bool, *AllowlistEntry) {
+	entries := rm.allowlistSnapshot()
+	if len(entries) == 0 {
+		return false, nil
+	}
+	ctx.RuleID = ruleID
+	now := time.Now()
+	isCritical := strings.EqualFold(severity, "critical")
+
+	for i := range entries {
+		entry := entries[i]
+		if !entry.Enabled || entry.Expired(now) {
+			continue
+		}
+		if !entry.matchesScope(ctx, now) {
+			continue
+		}
+		var primaryMatch bool
+		switch strings.ToLower(strings.TrimSpace(entry.EntryType)) {
+		case "file_hash":
+			primaryMatch = ctx.SHA256 != "" && strings.EqualFold(strings.TrimSpace(entry.Value), strings.TrimSpace(ctx.SHA256))
+		case "path":
+			val := strings.TrimSpace(entry.Value)
+			primaryMatch = (ctx.ProcessPath != "" && strings.EqualFold(val, strings.TrimSpace(ctx.ProcessPath))) ||
+				(ctx.FilePath != "" && strings.EqualFold(val, strings.TrimSpace(ctx.FilePath)))
+		case "process_name":
+			// Una exclusión por mero nombre de proceso exige al menos una condición
+			// adicional de ámbito para no abrir un punto ciego global, y jamás
+			// suprime alertas críticas sin hash SHA-256 verificado.
+			if !entry.HasScope() || (isCritical && entry.SHA256 == "") {
+				continue
+			}
+			primaryMatch = ctx.ProcessName != "" && processNameMatches(ctx.ProcessName, entry.Value)
+		case "ip":
+			primaryMatch = ctx.RemoteIP != "" && strings.EqualFold(strings.TrimSpace(entry.Value), strings.TrimSpace(ctx.RemoteIP))
+		case "rule":
+			if !entry.HasScope() {
+				continue
+			}
+			primaryMatch = ruleID != "" && strings.EqualFold(strings.TrimSpace(entry.Value), strings.TrimSpace(ruleID))
+		case "domain":
+			if ctx.RawURL != "" {
+				ok, m := rm.IsAllowedCtx("url", ctx.RawURL, ctx)
+				if ok && m != nil && m.EntryID == entry.EntryID {
+					primaryMatch = true
+				}
+			}
+		case "url":
+			if ctx.RawURL != "" {
+				ok, m := rm.IsAllowedCtx("url", ctx.RawURL, ctx)
+				if ok && m != nil && m.EntryID == entry.EntryID {
+					primaryMatch = true
+				}
+			}
+		}
+		if primaryMatch {
+			matched := entry
+			return true, &matched
+		}
+	}
+	return false, nil
+}
+
 // AddToAllowlist añade un elemento a la lista de permitidos
 func (rm *ResponseManager) AddToAllowlist(entry AllowlistEntry) error {
-	entries, _ := rm.LoadAllowlist()
+	rm.allowlistMu.Lock()
+	defer rm.allowlistMu.Unlock()
+
+	entries, err := rm.loadAllowlistUnlocked()
+	if err != nil {
+		return err
+	}
 	switch entry.EntryType {
 	case "domain":
 		if nd := common.NormalizeDomain(entry.Value); nd != "" {
@@ -345,35 +454,94 @@ func (rm *ResponseManager) AddToAllowlist(entry AllowlistEntry) error {
 		}
 	}
 	for _, existing := range entries {
-		if existing.Enabled && existing.EntryType == entry.EntryType && strings.EqualFold(existing.Value, entry.Value) {
+		if existing.Enabled && existing.EntryType == entry.EntryType &&
+			strings.EqualFold(existing.Value, entry.Value) &&
+			sameAllowlistScope(existing, entry) {
 			return nil
 		}
 	}
-	entry.EntryID = fmt.Sprintf("allow_%d", time.Now().UnixNano())
-	entry.AddedAt = time.Now()
+	if entry.EntryID == "" {
+		entry.EntryID = fmt.Sprintf("allow_%d", time.Now().UnixNano())
+	}
+	if entry.AddedAt.IsZero() {
+		entry.AddedAt = time.Now()
+	}
 	entry.Enabled = true
 	entries = append(entries, entry)
 
-	return rm.SaveAllowlist(entries)
+	return rm.saveAllowlistUnlocked(entries)
 }
 
 // RemoveFromAllowlist elimina un elemento de la lista de permitidos
 func (rm *ResponseManager) RemoveFromAllowlist(entryID string) error {
-	entries, _ := rm.LoadAllowlist()
+	rm.allowlistMu.Lock()
+	defer rm.allowlistMu.Unlock()
+
+	entries, err := rm.loadAllowlistUnlocked()
+	if err != nil {
+		return err
+	}
 	for i, entry := range entries {
 		if entry.EntryID == entryID {
 			entries = append(entries[:i], entries[i+1:]...)
-			return rm.SaveAllowlist(entries)
+			return rm.saveAllowlistUnlocked(entries)
 		}
 	}
 	return fmt.Errorf("entry not found")
 }
 
-// LoadAllowlist carga la lista de permitidos
+func (rm *ResponseManager) allowlistSnapshot() []AllowlistEntry {
+	rm.allowlistMu.RLock()
+	if rm.allowlistLoaded {
+		cp := make([]AllowlistEntry, len(rm.allowlistCache))
+		copy(cp, rm.allowlistCache)
+		rm.allowlistMu.RUnlock()
+		return cp
+	}
+	rm.allowlistMu.RUnlock()
+
+	entries, _ := rm.LoadAllowlist()
+	return entries
+}
+
+// LoadAllowlist carga la lista de permitidos (con caché en memoria sincronizada).
 func (rm *ResponseManager) LoadAllowlist() ([]AllowlistEntry, error) {
+	rm.allowlistMu.RLock()
+	if rm.allowlistLoaded {
+		cp := make([]AllowlistEntry, len(rm.allowlistCache))
+		copy(cp, rm.allowlistCache)
+		rm.allowlistMu.RUnlock()
+		return cp, nil
+	}
+	rm.allowlistMu.RUnlock()
+
+	rm.allowlistMu.Lock()
+	defer rm.allowlistMu.Unlock()
+	if rm.allowlistLoaded {
+		cp := make([]AllowlistEntry, len(rm.allowlistCache))
+		copy(cp, rm.allowlistCache)
+		return cp, nil
+	}
+	entries, err := rm.loadAllowlistUnlocked()
+	if err != nil {
+		return nil, err
+	}
+	cp := make([]AllowlistEntry, len(entries))
+	copy(cp, entries)
+	return cp, nil
+}
+
+func (rm *ResponseManager) loadAllowlistUnlocked() ([]AllowlistEntry, error) {
+	if rm.allowlistLoaded {
+		cp := make([]AllowlistEntry, len(rm.allowlistCache))
+		copy(cp, rm.allowlistCache)
+		return cp, nil
+	}
 	data, err := os.ReadFile(rm.allowlistPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			rm.allowlistCache = []AllowlistEntry{}
+			rm.allowlistLoaded = true
 			return []AllowlistEntry{}, nil
 		}
 		return nil, err
@@ -383,16 +551,31 @@ func (rm *ResponseManager) LoadAllowlist() ([]AllowlistEntry, error) {
 	if err := json.Unmarshal(data, &entries); err != nil {
 		return nil, err
 	}
+	rm.allowlistCache = make([]AllowlistEntry, len(entries))
+	copy(rm.allowlistCache, entries)
+	rm.allowlistLoaded = true
 	return entries, nil
 }
 
-// SaveAllowlist guarda la lista de permitidos
+// SaveAllowlist guarda la lista de permitidos y actualiza la caché en memoria.
 func (rm *ResponseManager) SaveAllowlist(entries []AllowlistEntry) error {
+	rm.allowlistMu.Lock()
+	defer rm.allowlistMu.Unlock()
+	return rm.saveAllowlistUnlocked(entries)
+}
+
+func (rm *ResponseManager) saveAllowlistUnlocked(entries []AllowlistEntry) error {
 	data, err := json.MarshalIndent(entries, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(rm.allowlistPath, data, 0644)
+	if err := os.WriteFile(rm.allowlistPath, data, 0644); err != nil {
+		return err
+	}
+	rm.allowlistCache = make([]AllowlistEntry, len(entries))
+	copy(rm.allowlistCache, entries)
+	rm.allowlistLoaded = true
+	return nil
 }
 
 // SaveResponseAction guarda un registro de acción de respuesta.
@@ -615,7 +798,7 @@ func (rm *ResponseManager) DeleteQuarantineRecord(quarantineID string) error {
 // (allow, investigate) do not.
 func ActionRequiresApproval(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "block_domain", "block_url", "isolate":
+	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "unblock", "block_domain", "block_url", "isolate":
 		return true
 	default:
 		return false
@@ -625,7 +808,7 @@ func ActionRequiresApproval(actionType string) bool {
 // AgentActionSupported reports whether the agent implements the action type.
 func AgentActionSupported(actionType string) bool {
 	switch strings.ToLower(strings.TrimSpace(actionType)) {
-	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "allow",
+	case "kill", "terminate", "suspend", "resume", "quarantine", "block", "unblock", "allow",
 		"block_domain", "unblock_domain", "block_url", "unblock_url", "sync_url_blocklist",
 		"isolate", "unisolate", "update", "update_rules",
 		"restore_quarantine", "delete_quarantine", "set_policy", "sync_maintenance_windows":
@@ -699,49 +882,43 @@ func GetRecommendedActions(details AlertDetails) []string {
 	return actions
 }
 
-// GenerateScoreBreakdown genera el desglose del scoring
+// GenerateScoreBreakdown genera el desglose determinista del scoring de modo
+// que la suma de valores coincide exactamente con el score reportado, sin
+// fabricar porcentajes incoherentes.
 func GenerateScoreBreakdown(score int32, threatCategory string, indicators []string) []ScoreComponent {
-	components := []ScoreComponent{}
-
-	// Componente base por severidad
-	base := ScoreComponent{
-		Factor: "Base Severity",
-		Value:  int(float32(score) * 0.4),
-		Weight: 40,
-		Reason: fmt.Sprintf("Nivel base basado en categoría: %s", threatCategory),
+	total := int(score)
+	if total <= 0 {
+		return nil
 	}
-	components = append(components, base)
-
-	// Componente por indicadores encontrados
-	if len(indicators) > 0 {
-		indicatorScore := ScoreComponent{
-			Factor: "IoC Matches",
-			Value:  int(float32(len(indicators)) * 10),
-			Weight: 30,
-			Reason: fmt.Sprintf("%d indicadores de compromiso encontrados", len(indicators)),
+	if len(indicators) == 0 {
+		return []ScoreComponent{
+			{
+				Factor: "Rule / Behavioral Base",
+				Value:  total,
+				Weight: 100,
+				Reason: fmt.Sprintf("Puntuación derivada de la evidencia observada en categoría %s", threatCategory),
+			},
 		}
-		components = append(components, indicatorScore)
 	}
-
-	// Componente por técnicas MITRE ATT&CK
-	mitreScore := ScoreComponent{
-		Factor: "MITRE ATT&CK Techniques",
-		Value:  15,
-		Weight: 15,
-		Reason: "Técnicas de ataque identificadas",
+	iocShare := len(indicators) * 10
+	if iocShare > total/2 {
+		iocShare = total / 2
 	}
-	components = append(components, mitreScore)
-
-	// Componente contextual
-	contextScore := ScoreComponent{
-		Factor: "Context Analysis",
-		Value:  15,
-		Weight: 15,
-		Reason: "Análisis contextual del comportamiento",
+	baseShare := total - iocShare
+	return []ScoreComponent{
+		{
+			Factor: "Rule / Behavioral Base",
+			Value:  baseShare,
+			Weight: (baseShare * 100) / total,
+			Reason: fmt.Sprintf("Evidencia principal observada en categoría %s", threatCategory),
+		},
+		{
+			Factor: "Corroborated Indicators",
+			Value:  iocShare,
+			Weight: 100 - ((baseShare * 100) / total),
+			Reason: fmt.Sprintf("%d indicadores verificados en la telemetría del evento", len(indicators)),
+		},
 	}
-	components = append(components, contextScore)
-
-	return components
 }
 
 func init() {

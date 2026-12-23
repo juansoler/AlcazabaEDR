@@ -65,6 +65,10 @@ func (c *ProcessCollector) getProcessesNative() ([]ProcessEntry, error) {
 	return procs, nil
 }
 
+func (c *ProcessCollector) getProcessesLight() ([]ProcessEntry, error) {
+	return c.getProcessesNative()
+}
+
 // readProcStat returns the command name, the parent PID, the session ID and
 // the start time (in clock ticks since boot) of a process.
 func readProcStat(pid int) (comm string, ppid, session, startTime int64) {
@@ -139,7 +143,13 @@ func (c *ProcessCollector) describePlatform(p ProcessEntry, byPID map[uint32]Pro
 	// Hashing every image of the startup snapshot would read gigabytes for
 	// little value, so only processes created afterwards are hashed.
 	if !baseline {
-		data.Hash = c.hasher.SHA256(strings.TrimSuffix(p.ExePath, " (deleted)"))
+		hashTarget := p.ExePath
+		if strings.HasSuffix(hashTarget, " (deleted)") {
+			// Hash the still-open inode via /proc/<pid>/exe rather than a stale
+			// or replaced filesystem path.
+			hashTarget = fmt.Sprintf("/proc/%d/exe", p.ProcessID)
+		}
+		data.Hash = c.hasher.SHA256(hashTarget)
 	}
 	return data
 }
@@ -158,8 +168,13 @@ func parseProcUser(status string) string {
 	uid := ""
 	for _, line := range strings.Split(status, "\n") {
 		if strings.HasPrefix(line, "Uid:") {
-			if fields := strings.Fields(line); len(fields) >= 2 {
-				uid = fields[1] // real UID
+			fields := strings.Fields(line)
+			// Uid: Real Effective Saved FS — prefer Effective UID (fields[2]) so
+			// SUID-root privilege escalations report root rather than the caller UID.
+			if len(fields) >= 3 {
+				uid = fields[2]
+			} else if len(fields) >= 2 {
+				uid = fields[1]
 			}
 			break
 		}

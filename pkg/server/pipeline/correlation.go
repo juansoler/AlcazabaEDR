@@ -123,17 +123,47 @@ func (c *CorrelatorImpl) hasCorrelation(event *NormalizedEvent, events []*Normal
 }
 
 func (c *CorrelatorImpl) eventsMatch(a, b *NormalizedEvent) bool {
+	if aPID, bPID := eventPrimaryPID(a), eventPrimaryPID(b); aPID > 0 && bPID > 0 {
+		if aPID == bPID {
+			return true
+		}
+		if a.Process != nil && a.Process.PPID > 4 && a.Process.PPID == bPID {
+			return true
+		}
+		if b.Process != nil && b.Process.PPID > 4 && b.Process.PPID == aPID {
+			return true
+		}
+	}
 	if a.Network != nil && b.Network != nil {
-		if a.Network.DstIP == b.Network.DstIP && a.Network.DstPort == b.Network.DstPort {
+		if a.Network.DstIP != "" && a.Network.DstIP == b.Network.DstIP && a.Network.DstPort == b.Network.DstPort {
 			return true
 		}
 	}
 	if a.Process != nil && b.Process != nil {
-		if a.Process.Name == b.Process.Name {
+		if a.Process.PID == 0 && b.Process.PID == 0 && a.Process.Name != "" && a.Process.Name == b.Process.Name {
+			return true
+		}
+		if a.Process.PPID > 4 && a.Process.PPID == b.Process.PPID && !isRootDispatcher(a.Process.ParentName) {
 			return true
 		}
 	}
 	return false
+}
+
+func eventPrimaryPID(e *NormalizedEvent) int {
+	if e == nil {
+		return 0
+	}
+	switch {
+	case e.Process != nil && e.Process.PID > 0:
+		return e.Process.PID
+	case e.Network != nil && e.Network.PID > 0:
+		return e.Network.PID
+	case e.Hash != nil && e.Hash.PID > 0:
+		return e.Hash.PID
+	default:
+		return 0
+	}
 }
 
 func hashEvent(event *NormalizedEvent) string {

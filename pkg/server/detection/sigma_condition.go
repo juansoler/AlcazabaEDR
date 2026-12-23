@@ -2,7 +2,6 @@ package detection
 
 import (
 	"fmt"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -342,7 +341,5 @@ func sigmaGlobMatch(pattern, name string) bool {
 	if !strings.Contains(pattern, "*") {
 		return false
 	}
-	regex := "^" + strings.ReplaceAll(regexp.QuoteMeta(pattern), `\*`, ".*") + "$"
-	matched, err := regexp.MatchString(regex, name)
-	return err == nil && matched
+	return wildcardMatch(pattern, name)
 }

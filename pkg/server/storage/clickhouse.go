@@ -439,12 +439,12 @@ func (c *ClickHouseClient) GetEventStats(ctx context.Context, hostID string) (ma
 			event_type,
 			count() as count
 		FROM events 
-		WHERE host_id = ? OR host_id = ''
+		WHERE (? = '' OR host_id = ?)
 		AND timestamp >= now() - INTERVAL 1 HOUR
 		GROUP BY event_type
 	`
 
-	rows, err := c.db.QueryContext(ctx, query, hostID)
+	rows, err := c.db.QueryContext(ctx, query, hostID, hostID)
 	if err != nil {
 		return nil, fmt.Errorf("failed to query stats: %w", err)
 	}

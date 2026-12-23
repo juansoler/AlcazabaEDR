@@ -131,7 +131,10 @@ func findYaraXDLL() string {
 	}
 
 	var candidates []string
+	isTestBin := false
 	if exe, err := os.Executable(); err == nil {
+		exeLower := strings.ToLower(exe)
+		isTestBin = strings.HasSuffix(exeLower, ".test.exe") || strings.HasSuffix(exeLower, ".test")
 		exeDir := filepath.Dir(exe)
 		candidates = append(candidates,
 			filepath.Join(exeDir, "yara_x_capi.dll"),
@@ -145,19 +148,22 @@ func findYaraXDLL() string {
 	}
 	candidates = append(candidates, filepath.Join(progData, "Sentinel", "lib", "yara_x_capi.dll"))
 
-	if cwd, err := os.Getwd(); err == nil {
-		dir := cwd
-		relArch := filepath.Join("third_party", "yarax", "windows-"+runtime.GOARCH, "yara_x_capi.dll")
-		for i := 0; i < 5; i++ {
-			candidates = append(candidates,
-				filepath.Join(dir, relArch),
-				filepath.Join(dir, "deploy", "yara_x_capi.dll"),
-			)
-			parent := filepath.Dir(dir)
-			if parent == dir {
-				break
+	// Never walk arbitrary parent working directories (such as C:\deploy or
+	// C:\third_party) in production SYSTEM agent binaries to prevent local DLL
+	// planting privilege escalation. Only test binaries locate the repo's
+	// third_party fixture relative to the package directory.
+	if isTestBin {
+		if cwd, err := os.Getwd(); err == nil {
+			dir := cwd
+			relArch := filepath.Join("third_party", "yarax", "windows-"+runtime.GOARCH, "yara_x_capi.dll")
+			for i := 0; i < 5; i++ {
+				candidates = append(candidates, filepath.Join(dir, relArch))
+				parent := filepath.Dir(dir)
+				if parent == dir {
+					break
+				}
+				dir = parent
 			}
-			dir = parent
 		}
 	}
 

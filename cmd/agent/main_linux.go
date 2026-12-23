@@ -3,6 +3,7 @@
 package main
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -26,6 +27,9 @@ func defaultStateDirectory() string {
 // run (or be reached) without them.
 var protectedProcessNames = map[string]bool{
 	"systemd": true, "init": true, "sshd": true,
+	"dbus-daemon": true, "systemd-journald": true, "systemd-logind": true,
+	"systemd-udevd": true, "networkmanager": true, "containerd": true,
+	"dockerd": true, "sentinel-agent": true,
 }
 
 func platformSuspendPID(pid uint32) error {
@@ -41,33 +45,47 @@ func platformKillPID(pid uint32) error {
 }
 
 func isolateHost(serverAddr string) actionResult {
-	host, _, err := net.SplitHostPort(serverAddr)
-	if err != nil {
-		host = serverAddr
-	}
-	ip := net.ParseIP(strings.TrimSpace(host))
-	if ip == nil {
-		if addrs, err := net.LookupIP(host); err == nil && len(addrs) > 0 {
-			ip = addrs[0]
-		}
-	}
+	ip := resolveHostIP(serverAddr)
 	if ip == nil {
 		return actionFail("isolate needs a valid server IP or resolvable host, got %q", serverAddr)
 	}
-	script := "add table inet sentinel_isolate; " +
-		"add chain inet sentinel_isolate output { type filter hook output priority 0; policy drop; }; " +
-		"add rule inet sentinel_isolate output oif lo accept; " +
-		"add rule inet sentinel_isolate output ip daddr " + ip.String() + " accept; " +
-		"add rule inet sentinel_isolate output udp dport 53 accept"
-	if out, err := exec.Command("nft", script).CombinedOutput(); err != nil {
+	family := "ip"
+	if ip.To4() == nil {
+		family = "ip6"
+	}
+	_ = unisolateHost()
+	script := fmt.Sprintf(`table inet sentinel_isolate {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		iif "lo" accept
+		ct state established,related accept
+		%s saddr %s accept
+		udp sport 67 udp dport 68 accept
+	}
+	chain output {
+		type filter hook output priority 0; policy drop;
+		oif "lo" accept
+		ct state established,related accept
+		%s daddr %s accept
+		udp dport 53 accept
+		tcp dport 53 accept
+		udp sport 68 udp dport 67 accept
+	}
+}
+`, family, ip.String(), family, ip.String())
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
 		return actionFail("isolate failed (%v): %s", err, strings.TrimSpace(string(out)))
 	}
-	return actionOK("host isolated (only Sentinel server %s and DNS allowed)", ip)
+	return actionOK("host isolated (only Sentinel server %s, DNS, and DHCP allowed)", ip)
 }
 
 func unisolateHost() actionResult {
 	if out, err := exec.Command("nft", "delete", "table", "inet", "sentinel_isolate").CombinedOutput(); err != nil {
-		return actionFail("unisolate failed (%v): %s", err, strings.TrimSpace(string(out)))
+		if !strings.Contains(strings.ToLower(string(out)), "no such file") {
+			return actionFail("unisolate failed (%v): %s", err, strings.TrimSpace(string(out)))
+		}
 	}
 	return actionOK("host isolation removed")
 }
@@ -98,9 +116,9 @@ func neutralizeQuarantined(path string) {
 
 // blockNetworkTarget blocks an IP on Linux using nftables (with iptables fallback).
 func blockNetworkTarget(target string) actionResult {
-	ip := net.ParseIP(strings.TrimSpace(target))
+	ip, rejectReason := validateBlockableIP(target, serverAddress())
 	if ip == nil {
-		return actionFail("network blocking needs an IP address; %q is not one", target)
+		return actionFail("%s", rejectReason)
 	}
 	family := "ip"
 	if ip.To4() == nil {
@@ -129,6 +147,20 @@ func blockNetworkTarget(target string) actionResult {
 		return actionFail("%s block in failed (%v): %s", ipt, err, strings.TrimSpace(string(out)))
 	}
 	return actionOK("IP %s blocked via %s (inbound and outbound)", ip, ipt)
+}
+
+func unblockNetworkTarget(target string) actionResult {
+	ip := net.ParseIP(strings.TrimSpace(target))
+	if ip == nil {
+		return actionFail("network unblocking needs an IP address; %q is not one", target)
+	}
+	ipt := "iptables"
+	if ip.To4() == nil {
+		ipt = "ip6tables"
+	}
+	_ = exec.Command(ipt, "-D", "OUTPUT", "-d", ip.String(), "-j", "DROP").Run()
+	_ = exec.Command(ipt, "-D", "INPUT", "-s", ip.String(), "-j", "DROP").Run()
+	return actionOK("IP %s unblocked", ip)
 }
 
 func platformNotifyThreat(title, description, severity, processName, pid string) {

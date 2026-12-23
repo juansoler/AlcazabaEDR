@@ -78,14 +78,18 @@ func boundedMetadata(alert *detection.Alert) string {
 	}
 
 	put("tags", alert.Tags)
+	put("mitre_techniques", alert.MitreTechniques)
 	put("indicators", alert.Indicators)
 	put("false_positives", alert.FalsePositives)
 	if alert.ScoreBreakdown != nil {
 		put("score_breakdown", alert.ScoreBreakdown)
 	}
+	if alert.JEV != nil {
+		put("jev", alert.JEV)
+	}
 	// The event data of an alert carries the evidence the engine attached:
 	// the heuristic factors, the correlation group, the matched indicator.
-	for _, key := range []string{"factors", "correlation_id", "ip", "ioc", "matched_field"} {
+	for _, key := range []string{"factors", "correlation_id", "lineage_chain", "ip", "ioc", "matched_field"} {
 		if value, ok := alert.EventData[key]; ok {
 			put(key, value)
 		}
@@ -117,4 +121,53 @@ func largestKey(meta map[string]interface{}) string {
 		}
 	}
 	return largest
+}
+
+// alertMITREMetadata reads the tags, techniques and indicators of a stored
+// alert. An alert stored before the metadata carried the techniques still
+// reports them: the tags name the techniques, the same way the engines do.
+func alertMITREMetadata(alert *storage.AlertRecord) (tags, techniques, indicators []string) {
+	if alert.MetadataJSON != "" {
+		var meta map[string]interface{}
+		if err := json.Unmarshal([]byte(alert.MetadataJSON), &meta); err == nil {
+			tags = metadataStringList(meta["tags"])
+			techniques = metadataStringList(meta["mitre_techniques"])
+			indicators = metadataStringList(meta["indicators"])
+		}
+	}
+	if len(techniques) == 0 {
+		techniques = detection.ExtractMitreTechniques(tags)
+	}
+	return tags, techniques, indicators
+}
+
+// metadataStringList decodes a JSON array of strings, tolerating a value of
+// any other shape by returning nil.
+func metadataStringList(value interface{}) []string {
+	items, ok := value.([]interface{})
+	if !ok {
+		return nil
+	}
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok && s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+// wsAlertBroadcaster delivers alerts to the WebSocket clients in the same
+// shape the REST API returns (camelCase AlertResponse), so a live alert and
+// a fetched alert render the same fields, including the MITRE techniques.
+type wsAlertBroadcaster struct {
+	hub *WebSocketHub
+}
+
+func (b wsAlertBroadcaster) BroadcastAlert(alert interface{}) {
+	if a, ok := alert.(*detection.Alert); ok {
+		b.hub.BroadcastAlert(toAlertResponse(*alertRecord(a)))
+		return
+	}
+	b.hub.BroadcastAlert(alert)
 }

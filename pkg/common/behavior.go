@@ -29,6 +29,7 @@ const (
 type BehaviorPayload struct {
 	Kind            BehaviorKind `json:"kind"`
 	PID             uint32       `json:"pid"`
+	PIDAttributed   bool         `json:"pid_attributed,omitempty"`
 	ProcessName     string       `json:"process_name"`
 	ProcessPath     string       `json:"process_path,omitempty"`
 	SHA256          string       `json:"sha256,omitempty"`

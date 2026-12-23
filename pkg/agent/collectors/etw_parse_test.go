@@ -78,3 +78,32 @@ func TestParseKernelRegistryUserDataAndClassify(t *testing.T) {
 		t.Fatalf("IFEO should be critical, got (%v, %q)", ok, sev)
 	}
 }
+
+func TestParseKernelProcessStartUserData_Win10V3AndV1(t *testing.T) {
+	// Build a realistic Windows 10/11 ProcessStart Version 3 payload:
+	// PID(4) + Seq(8) + CreateTime(8) + PPID(4) + SessionID(4) + Flags(4) + SID(12) + UTF16 ImageName
+	v3 := make([]byte, 32)
+	binary.LittleEndian.PutUint32(v3[0:4], 9024)                 // PID
+	binary.LittleEndian.PutUint64(v3[4:12], 0x1122334455667788)  // ProcessSequenceNumber
+	binary.LittleEndian.PutUint64(v3[12:20], 0x01db40a012345678) // CreateTime (previously misread as PPID!)
+	binary.LittleEndian.PutUint32(v3[20:24], 4120)               // True ParentProcessID
+	binary.LittleEndian.PutUint32(v3[24:28], 1)                  // SessionID
+	binary.LittleEndian.PutUint32(v3[28:32], 0)                  // Flags
+
+	// Minimal valid SID (Revision=1, SubAuthorityCount=1 => 12 bytes: S-1-5-18)
+	sid := []byte{1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0}
+	wantImg := `\Device\HarddiskVolume3\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`
+	v3 = append(v3, sid...)
+	v3 = append(v3, encodeUTF16LE(wantImg)...)
+
+	pid, ppid, img, ok := ParseKernelProcessStartUserData(3, v3)
+	if !ok {
+		t.Fatal("expected ok=true for v3 payload")
+	}
+	if pid != 9024 || ppid != 4120 {
+		t.Fatalf("v3 pid/ppid = %d/%d, want 9024/4120", pid, ppid)
+	}
+	if img != wantImg {
+		t.Fatalf("v3 image = %q, want %q", img, wantImg)
+	}
+}

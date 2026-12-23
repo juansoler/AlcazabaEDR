@@ -4,7 +4,6 @@ package collectors
 
 import (
 	"context"
-	"encoding/binary"
 	"fmt"
 	"log"
 	"os"
@@ -52,6 +51,9 @@ const (
 	eventControlCodeEnable    = 1
 	traceLevelInformational   = 4
 	kernelProcessKeywordStart = 0x10
+	dnsClientKeywordAll       = 0x8000000000000000
+	// Kernel-Registry keywords: CreateKey(0x1000) | DeleteValueKey(0x200) | SetValueKey(0x100)
+	kernelRegistryKeywordMods = 0x1300
 	eventIDProcessStart       = 1
 	eventIDDNSQuery           = 3006
 	eventIDDNSQueryComplete   = 3008
@@ -227,7 +229,11 @@ func getETWCallback() uintptr {
 }
 
 func (s *etwSink) handleProcessStart(rec *eventRecord) {
-	pid, ppid, imageName, ok := parseProcessStartUserData(rec.UserData, rec.UserDataLength)
+	if rec.UserData == nil || rec.UserDataLength == 0 {
+		return
+	}
+	raw := unsafe.Slice((*byte)(rec.UserData), rec.UserDataLength)
+	pid, ppid, imageName, ok := ParseKernelProcessStartUserData(rec.EventHeader.EventDescriptor.Version, raw)
 	if !ok || pid == 0 {
 		return
 	}
@@ -249,14 +255,10 @@ func (s *etwSink) handleProcessStart(rec *eventRecord) {
 		CreateTime:      created,
 	}
 
-	s.collector.mu.Lock()
-	byPID := make(map[uint32]ProcessEntry, len(s.collector.snapshot)+1)
-	for k, v := range s.collector.snapshot {
-		byPID[k] = v
+	byPID, fresh := s.collector.recordRealtimeEntry(entry)
+	if !fresh {
+		return
 	}
-	byPID[pid] = entry
-	s.collector.snapshot = byPID
-	s.collector.mu.Unlock()
 
 	data := s.collector.describe(entry, byPID, false)
 	select {
@@ -326,39 +328,11 @@ func (s *etwSink) handleRegistryEvent(rec *eventRecord) {
 // parseProcessStartUserData extracts ProcessID, ParentProcessID and ImageName
 // from Microsoft-Windows-Kernel-Process ProcessStart (ID 1) event payload.
 func parseProcessStartUserData(ptr unsafe.Pointer, length uint16) (pid, ppid uint32, image string, ok bool) {
-	if ptr == nil || length < 24 {
+	if ptr == nil || length < 20 {
 		return 0, 0, "", false
 	}
 	buf := unsafe.Slice((*byte)(ptr), length)
-	pid = binary.LittleEndian.Uint32(buf[0:4])
-	// Standard Kernel-Process v1/v2/v3 layout on x64:
-	// 0: ProcessID (4), 4: CreateTime (8), 12: ParentProcessID (4), 16: SessionID (4), 20: Flags (4), 24: ImageName (ANSI/UTF16Z)
-	ppid = binary.LittleEndian.Uint32(buf[12:16])
-	if len(buf) > 20 {
-		image = readNullTerminatedUTF16OrASCII(buf[20:])
-	}
-	return pid, ppid, image, true
-}
-
-func readNullTerminatedUTF16OrASCII(b []byte) string {
-	// Heuristic: if every second byte is 0, treat as UTF-16LE; otherwise ASCII.
-	if len(b) >= 4 && b[1] == 0 && b[3] == 0 {
-		u16 := make([]uint16, 0, len(b)/2)
-		for i := 0; i+1 < len(b); i += 2 {
-			v := binary.LittleEndian.Uint16(b[i : i+2])
-			if v == 0 {
-				break
-			}
-			u16 = append(u16, v)
-		}
-		return windows.UTF16ToString(u16)
-	}
-	for i, c := range b {
-		if c == 0 {
-			return string(b[:i])
-		}
-	}
-	return string(b)
+	return ParseKernelProcessStartUserData(0, buf)
 }
 
 func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan<- interface{}) (windows.Handle, windows.Handle, []byte, error) {
@@ -413,7 +387,7 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 			uintptr(unsafe.Pointer(&dnsClientProviderID)),
 			eventControlCodeEnable,
 			traceLevelInformational,
-			0x10,
+			dnsClientKeywordAll,
 			0, 0, 0,
 		); rDNS != 0 {
 			log.Printf("process collector: optional DNS ETW provider not enabled (code %d)", rDNS)
@@ -425,7 +399,7 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 			uintptr(unsafe.Pointer(&kernelRegistryProviderID)),
 			eventControlCodeEnable,
 			traceLevelInformational,
-			0x0f,
+			kernelRegistryKeywordMods,
 			0, 0, 0,
 		); rReg != 0 {
 			log.Printf("process collector: optional Registry ETW provider not enabled (code %d)", rReg)

@@ -137,12 +137,19 @@ type uebaDiskSnapshot struct {
 // UEBAEngine learns normal hourly resource curves, parent->child lineage,
 // and known binaries per host.
 type UEBAEngine struct {
-	mu      sync.Mutex
-	cfg     UEBAConfig
-	dataDir string
-	store   UEBAStore
-	hosts   map[string]*hostUEBAState
+	mu           sync.Mutex
+	cfg          UEBAConfig
+	dataDir      string
+	store        UEBAStore
+	hosts        map[string]*hostUEBAState
+	lastSnapshot time.Time
 }
+
+const (
+	maxUEBALineagesPerHost  = 4096
+	maxUEBABinariesPerHost  = 4096
+	uebaSnapshotMinInterval = 30 * time.Second
+)
 
 func NewUEBAEngine(cfg UEBAConfig, dataDir string, store UEBAStore) *UEBAEngine {
 	if cfg.LearningMinSamples <= 0 {
@@ -309,6 +316,9 @@ func (e *UEBAEngine) ObserveProcess(hostID string, proc *ProcessInfo, ts time.Ti
 		lKey := parentNorm + "->" + childNorm
 		l, ok := st.lineages[lKey]
 		if !ok {
+			if len(st.lineages) >= maxUEBALineagesPerHost {
+				evictOldestLineage(st.lineages)
+			}
 			l = &LineageEntry{
 				ParentImage: parentNorm,
 				ChildImage:  childNorm,
@@ -339,6 +349,9 @@ func (e *UEBAEngine) ObserveProcess(hostID string, proc *ProcessInfo, ts time.Ti
 	if sha := strings.ToLower(strings.TrimSpace(proc.Hash)); sha != "" {
 		b, ok := st.binaries[sha]
 		if !ok {
+			if len(st.binaries) >= maxUEBABinariesPerHost {
+				evictOldestBinary(st.binaries)
+			}
 			b = &KnownBinaryEntry{
 				SHA256:    sha,
 				FirstPath: proc.Path,
@@ -491,6 +504,11 @@ func (e *UEBAEngine) saveSnapshotLocked() {
 	if p == "" {
 		return
 	}
+	now := time.Now()
+	if !e.lastSnapshot.IsZero() && now.Sub(e.lastSnapshot) < uebaSnapshotMinInterval {
+		return
+	}
+	e.lastSnapshot = now
 	snap := uebaDiskSnapshot{
 		Buckets:  make(map[string][]HourlyBaselineBucket),
 		Lineages: make(map[string][]LineageEntry),
@@ -533,5 +551,33 @@ func isSensitiveLineageParent(parent string) bool {
 		return true
 	default:
 		return false
+	}
+}
+
+func evictOldestLineage(m map[string]*LineageEntry) {
+	var oldestKey string
+	var oldestTS int64
+	for k, v := range m {
+		if oldestKey == "" || v.LastSeen < oldestTS {
+			oldestKey = k
+			oldestTS = v.LastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(m, oldestKey)
+	}
+}
+
+func evictOldestBinary(m map[string]*KnownBinaryEntry) {
+	var oldestKey string
+	var oldestTS int64
+	for k, v := range m {
+		if oldestKey == "" || v.LastSeen < oldestTS {
+			oldestKey = k
+			oldestTS = v.LastSeen
+		}
+	}
+	if oldestKey != "" {
+		delete(m, oldestKey)
 	}
 }

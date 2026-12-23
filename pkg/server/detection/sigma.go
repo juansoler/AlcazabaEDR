@@ -180,6 +180,7 @@ type Alert struct {
 	MitreTechniques []string        `json:"mitre_techniques,omitempty"`
 	Indicators      []string        `json:"indicators,omitempty"`
 	ScoreBreakdown  *ScoreBreakdown `json:"score_breakdown,omitempty"`
+	JEV             *DecisionJEV    `json:"jev,omitempty"`
 }
 
 type ScoreBreakdown struct {
@@ -416,6 +417,9 @@ func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, ag
 		if err != nil || !matched {
 			continue
 		}
+		if isBenignLocalSigmaException(rule, event, eventData) {
+			continue
+		}
 		alerts = append(alerts, *rule.buildAlert(event, eventData))
 	}
 
@@ -514,7 +518,13 @@ func (d *DetectionEngine) matchesLogSource(rule *SigmaRule, event *pb.Event, age
 
 	switch strings.ToLower(rule.Log.Category) {
 	case "process_creation":
-		return event.EventType == pb.EventType_EVENT_TYPE_PROCESS
+		if event.EventType != pb.EventType_EVENT_TYPE_PROCESS {
+			return false
+		}
+		if p := event.GetProcess(); p != nil && strings.EqualFold(p.Name, "powershell_scriptblock") {
+			return false
+		}
+		return true
 	case "ps_script":
 		p := event.GetProcess()
 		return p != nil && strings.EqualFold(p.Name, "powershell_scriptblock")
@@ -532,6 +542,9 @@ func (d *DetectionEngine) matchesLogSource(rule *SigmaRule, event *pb.Event, age
 		return h != nil && strings.HasPrefix(h.ProcessName, "reg:")
 	case "":
 		if h := event.GetHash(); h != nil && isNonFileHashEnvelope(h.ProcessName) {
+			return false
+		}
+		if ruleRequiresEventLogID(rule) {
 			return false
 		}
 		// Rules without a category (cloud, identity, ...) are only useful if
@@ -599,6 +612,107 @@ func ruleTargetsEndpoint(rule *SigmaRule) bool {
 		walk(selector)
 	}
 	return found
+}
+
+// ruleRequiresEventLogID reports whether a category-less Sigma rule filters by
+// numeric Windows EventLog EventID, which is not comparable to agent UUIDs.
+func ruleRequiresEventLogID(rule *SigmaRule) bool {
+	found := false
+	var walk func(selector interface{})
+	walk = func(selector interface{}) {
+		if found {
+			return
+		}
+		switch s := widen(selector).(type) {
+		case map[string]interface{}:
+			for field, condition := range s {
+				norm := normalizeSigmaField(strings.Split(field, "|")[0])
+				if norm == "eventid" {
+					found = true
+					return
+				}
+				walk(condition)
+			}
+		case []interface{}:
+			for _, item := range s {
+				walk(item)
+			}
+		}
+	}
+	for _, selector := range rule.Detection.Selectors {
+		walk(selector)
+	}
+	return found
+}
+
+// isBenignLocalSigmaException suppresses well-known Windows OS, Chromium
+// NativeMessaging, and Program Files IDE false positives on experimental/test
+// corpus rules while preserving detection whenever untrusted paths, shell
+// chaining, or offensive flags are present.
+func isBenignLocalSigmaException(rule *SigmaRule, event *pb.Event, eventData map[string]interface{}) bool {
+	if rule == nil || rule.Source != RuleSourceLocal || !strings.EqualFold(rule.Status, "test") {
+		return false
+	}
+	p := event.GetProcess()
+	if p == nil {
+		return false
+	}
+	img := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.Path), "/", `\`))
+	parent := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(firstNonEmpty(p.ParentPath, p.ParentName)), "/", `\`))
+	cmd := strings.ToLower(strings.TrimSpace(p.CommandLine))
+
+	// 1. Windows Explorer or Control Panel opening a standard .cpl applet via shell32.dll,Control_RunDLL.
+	if (strings.HasSuffix(img, `\windows\system32\rundll32.exe`) || strings.HasSuffix(img, `\windows\syswow64\rundll32.exe`)) &&
+		(strings.HasSuffix(parent, `\explorer.exe`) || strings.HasSuffix(parent, `\control.exe`)) &&
+		strings.Contains(cmd, `shell32.dll,control_rundll`) && strings.Contains(cmd, `.cpl`) {
+		if !containsAnySubstring(cmd, "http:", "https:", `\\`, "javascript:", `\temp\`, `\users\`, `\public\`, `\appdata\`, "&", "|", ";") {
+			return true
+		}
+	}
+
+	// 2. Installed IDE/MSI tool in Program Files launching a PowerShell script residing inside read-only Program Files.
+	if (strings.HasSuffix(img, `\powershell.exe`) || strings.HasSuffix(img, `\pwsh.exe`)) &&
+		(strings.Contains(parent, `:\program files\`) || strings.Contains(parent, `:\program files (x86)\`) || strings.HasSuffix(parent, `\msiexec.exe`)) &&
+		(strings.Contains(cmd, `-file "c:\program files\`) || strings.Contains(cmd, `-file "c:\program files (x86)\`) ||
+			strings.Contains(cmd, `-file c:\program files\`)) {
+		if !containsAnySubstring(cmd, " -enc", " /enc", "downloadstring", "downloadfile", "invoke-expression", "iex(", "frombase64string", " hidden") {
+			return true
+		}
+	}
+
+	// 3. Chromium / Firefox NativeMessaging host bridge executing an installed binary in Program Files.
+	if strings.HasSuffix(img, `\windows\system32\cmd.exe`) &&
+		(strings.HasSuffix(parent, `\chrome.exe`) || strings.HasSuffix(parent, `\msedge.exe`) ||
+			strings.HasSuffix(parent, `\brave.exe`) || strings.HasSuffix(parent, `\firefox.exe`)) &&
+		strings.Contains(cmd, `/d /s /c`) &&
+		(strings.Contains(cmd, `:\program files\`) || strings.Contains(cmd, `:\program files (x86)\`)) {
+		if !containsAnySubstring(cmd, "&", "|", ";", "powershell", "pwsh", "mshta", "rundll32", "regsvr32", "curl ", "wget ") {
+			return true
+		}
+	}
+
+	// 4. Windows CSRSS console attachment (conhost.exe 0xffffffff -ForceV1) from a Windows system binary
+	// when ParentCommandLine telemetry was not captured to evaluate SigmaHQ's svchost service filter.
+	if _, hasParentCmd := eventData["parent_command_line"]; !hasParentCmd {
+		if strings.HasSuffix(img, `\windows\system32\conhost.exe`) &&
+			strings.Contains(parent, `:\windows\`) &&
+			strings.Contains(cmd, `0xffffffff`) {
+			if !containsAnySubstring(cmd, "--headless", "cmd", "powershell", "pwsh", "wscript", "cscript", "mshta", "http", `\temp\`, `\users\`) {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func containsAnySubstring(s string, needles ...string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
 }
 
 // validateSigmaSelectors rejects rules whose modifiers this engine does not

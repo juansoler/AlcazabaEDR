@@ -48,6 +48,48 @@ func (c *ProcessCollector) getProcessesNative() ([]ProcessEntry, error) {
 	return procs, nil
 }
 
+// getProcessesLight enumerates processes using PROCESS_QUERY_LIMITED_INFORMATION
+// only, avoiding PROCESS_VM_READ and cross-process PEB ReadProcessMemory syscalls.
+func (c *ProcessCollector) getProcessesLight() ([]ProcessEntry, error) {
+	snapshot, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return nil, fmt.Errorf("CreateToolhelp32Snapshot: %w", err)
+	}
+	defer windows.CloseHandle(snapshot)
+
+	var entry windows.ProcessEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Process32First(snapshot, &entry); err != nil {
+		return nil, fmt.Errorf("Process32First: %w", err)
+	}
+
+	var procs []ProcessEntry
+	for {
+		p := ProcessEntry{
+			Name:            windows.UTF16ToString(entry.ExeFile[:]),
+			ProcessID:       entry.ProcessID,
+			ParentProcessID: entry.ParentProcessID,
+		}
+		if h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, entry.ProcessID); err == nil {
+			p.ExePath = queryImagePath(h)
+			var creation, exit, kernel, user windows.Filetime
+			if windows.GetProcessTimes(h, &creation, &exit, &kernel, &user) == nil {
+				p.CreateTime = creation.Nanoseconds() / int64(time.Second)
+			}
+			_ = windows.CloseHandle(h)
+		}
+		procs = append(procs, p)
+
+		if err := windows.Process32Next(snapshot, &entry); err != nil {
+			if err == windows.ERROR_NO_MORE_FILES {
+				break
+			}
+			return nil, fmt.Errorf("Process32Next: %w", err)
+		}
+	}
+	return procs, nil
+}
+
 // queryProcess returns the image path, command line and creation time of a
 // process. Values that cannot be read (access denied, protected process, the
 // process already exited) are returned empty rather than guessed.

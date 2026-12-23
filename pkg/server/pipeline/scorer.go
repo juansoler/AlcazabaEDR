@@ -62,10 +62,30 @@ func (s *DefaultScorer) scoreProcess(score *scoreBuilder, proc *ProcessInfo) {
 
 	if dir := userWritableDir(image); dir != "" {
 		score.add("execution_from_user_writable_dir", 25, "the image %s was executed from %s", proc.Name, dir)
+		if strings.EqualFold(baseName(proc.ParentName), "services.exe") {
+			score.add("service_control_spawns_user_writable", 35, "Windows Service Control Manager started %s from user-writable directory %s", proc.Name, dir)
+		}
+		if hasDLLExportCommandArg(proc.CommandLine) {
+			score.add("renamed_lolbin_dll_export_exec", 35, "%s executed a DLL export entrypoint from user-writable directory %s", proc.Name, dir)
+		}
 	}
 
 	if parent, child := baseName(proc.ParentName), base; parentSpawnsInterpreter(parent, child) {
 		score.add("office_to_script_interpreter", 35, "%s started the script interpreter %s", parent, proc.Name)
+	} else if parent, child := baseName(proc.ParentName), name; webServerSpawnsShell(parent, child) {
+		score.add("webserver_spawns_shell", 55, "web server process %s spawned command shell %s", parent, proc.Name)
+	}
+
+	if hasHiddenAndEncodedScriptFlags(proc.CommandLine) {
+		score.add("encoded_or_hidden_script_execution", 50, "command line combines hidden window execution with encoded payload flags")
+	}
+
+	if !isCredentialTheftTool(base) && hasCredentialDumpCommandArgs(proc.CommandLine) {
+		score.add("credential_dump_command_args", 40, "command line exhibits process memory or credential store dumping arguments")
+	}
+
+	if hasUnauthorizedPersistenceTamper(proc.CommandLine) {
+		score.add("unauthorized_persistence_tamper", 55, "command line modifies privileged persistence or authentication trust files")
 	}
 }
 
@@ -267,4 +287,108 @@ func parentSpawnsInterpreter(parent, childBase string) bool {
 var commonlyAbusedPorts = map[int]bool{
 	4444: true, 4445: true, 4446: true, 5555: true, 6666: true, 6667: true, 6668: true,
 	7777: true, 1337: true, 31337: true, 12345: true, 54321: true, 65000: true,
+}
+
+// ActivityClassification maps a calibrated heuristic score into the four
+// operational activity tiers required for analyst triage.
+func ActivityClassification(score int) string {
+	switch {
+	case score >= 80:
+		return "malicious"
+	case score >= 50:
+		return "suspicious"
+	case score >= 25:
+		return "anomalous"
+	default:
+		return "legitimate"
+	}
+}
+
+func webServerSpawnsShell(parent, childLower string) bool {
+	switch strings.ToLower(strings.TrimSpace(parent)) {
+	case "w3wp.exe", "httpd", "httpd.exe", "nginx", "nginx.exe", "apache2", "tomcat", "tomcat9.exe", "php-fpm":
+	default:
+		return false
+	}
+	switch childLower {
+	case "cmd.exe", "powershell.exe", "pwsh.exe", "sh", "bash", "dash", "zsh", "wscript.exe", "cscript.exe", "mshta.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasHiddenAndEncodedScriptFlags(cmdLine string) bool {
+	if cmdLine == "" {
+		return false
+	}
+	lower := " " + strings.ToLower(cmdLine) + " "
+	hasHidden := strings.Contains(lower, " -w hidden") ||
+		strings.Contains(lower, " /w hidden") ||
+		strings.Contains(lower, " -windowstyle hidden") ||
+		strings.Contains(lower, " /windowstyle hidden")
+	if !hasHidden {
+		return false
+	}
+	for _, flag := range []string{" -enc ", " /enc ", " -encodedcommand ", " /encodedcommand ", " -e ", " /e ", " -ec ", " /ec "} {
+		if strings.Contains(lower, flag) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasCredentialDumpCommandArgs(cmdLine string) bool {
+	if cmdLine == "" {
+		return false
+	}
+	lower := " " + strings.ToLower(cmdLine) + " "
+	if (strings.Contains(lower, "-accepteula") || strings.Contains(lower, "/accepteula")) &&
+		(strings.Contains(lower, " -ma ") || strings.Contains(lower, " /ma ")) {
+		return true
+	}
+	if strings.Contains(lower, "comsvcs") && strings.Contains(lower, "minidump") {
+		return true
+	}
+	if strings.Contains(lower, " save ") &&
+		(strings.Contains(lower, `hklm\sam`) || strings.Contains(lower, `hklm\security`)) {
+		return true
+	}
+	if strings.Contains(lower, "/etc/shadow") &&
+		(strings.Contains(lower, "/tmp/") || strings.Contains(lower, "/dev/shm/") || strings.Contains(lower, "cp ") || strings.Contains(lower, "cat ")) {
+		return true
+	}
+	return false
+}
+
+func hasUnauthorizedPersistenceTamper(cmdLine string) bool {
+	if cmdLine == "" {
+		return false
+	}
+	lower := strings.ToLower(cmdLine)
+	targets := []string{".ssh/authorized_keys", "/etc/ld.so.preload", "/etc/sudoers"}
+	matchedTarget := false
+	for _, t := range targets {
+		if strings.Contains(lower, t) {
+			matchedTarget = true
+			break
+		}
+	}
+	if !matchedTarget {
+		return false
+	}
+	for _, op := range []string{">>", ">", "tee ", "cp ", "mv ", "sed -i"} {
+		if strings.Contains(lower, op) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDLLExportCommandArg(cmdLine string) bool {
+	if cmdLine == "" {
+		return false
+	}
+	lower := strings.ToLower(cmdLine)
+	return strings.Contains(lower, ".dll,") || strings.Contains(lower, ".ocx,")
 }

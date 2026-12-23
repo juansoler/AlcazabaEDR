@@ -1,4 +1,5 @@
 import type { Alert, SecurityEvent } from './types';
+import { extractMitreTechniques } from './mitre';
 
 // ============================================
 // CONSTANTES Y UTILIDADES
@@ -207,10 +208,12 @@ export function formatAlertForAI(alert: Alert): string {
     }
   }
 
-  if (alert.mitreTechniques && alert.mitreTechniques.length > 0) {
+  const mitreTechniques = extractMitreTechniques(alert);
+  if (mitreTechniques.length > 0) {
     lines.push('', '## Técnicas MITRE ATT&CK');
-    for (const tech of alert.mitreTechniques) {
-      lines.push(`- ${tech}`);
+    for (const tech of mitreTechniques) {
+      const tactics = tech.tactics.length > 0 ? ` (${tech.tactics.join(', ')})` : '';
+      lines.push(`- [${tech.id}] ${tech.name}${tactics}`);
     }
   }
 

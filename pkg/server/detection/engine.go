@@ -140,7 +140,7 @@ func evaluateAgentYARAHit(event *pb.Event) []Alert {
 			"threat_name": threatName,
 		},
 		Category:        "file",
-		Tags:            []string{"yara", "malware"},
+		Tags:            []string{"yara", "malware", "attack.execution", "attack.t1204.002"},
 		Status:          "new",
 		Score:           score,
 		DetectionMethod: "yara",
@@ -171,39 +171,41 @@ func evaluateAgentBehaviorEvent(event *pb.Event) []Alert {
 
 	title := "Behavioral Anomaly Detected"
 	desc := fmt.Sprintf("Behavioral anomaly %s from %q (PID %d, score %d).", payload.Kind, payload.ProcessName, payload.PID, payload.RiskScore)
-	tags := []string{"behavior", "ransomware", "attack.impact"}
+	tags := []string{"behavior", "attack.impact"}
 	switch payload.Kind {
 	case common.BehaviorCanaryHit:
 		title = "Ransomware Canary File Altered"
 		desc = fmt.Sprintf("Decoy canary file altered by %q (PID %d) on host %q.", payload.ProcessName, payload.PID, event.HostId)
-		tags = append(tags, "attack.t1486", "canary")
+		tags = append(tags, "ransomware", "attack.t1486", "canary")
 	case common.BehaviorEntropyBurst:
 		title = "Ransomware Entropy Burst / Magic-Byte Destruction"
 		desc = fmt.Sprintf("High-entropy encryption burst: %d files across %d dirs (avg ΔH=%.2f) by %q (PID %d).", payload.FilesAffected, payload.DirsAffected, payload.AvgEntropyDelta, payload.ProcessName, payload.PID)
-		tags = append(tags, "attack.t1486", "entropy")
+		tags = append(tags, "ransomware", "attack.t1486", "entropy")
 	case common.BehaviorMassRename:
 		title = "Ransomware Mass File Rename Burst"
 		desc = fmt.Sprintf("Mass rename of %d files across %d dirs by %q (PID %d).", payload.FilesAffected, payload.DirsAffected, payload.ProcessName, payload.PID)
-		tags = append(tags, "attack.t1486")
+		tags = append(tags, "ransomware", "attack.t1486")
 	case common.BehaviorRansomNote:
 		title = "Ransomware Note Creation Across Multiple Folders"
 		desc = fmt.Sprintf("Ransom notes detected across %d directories by %q (PID %d).", payload.DirsAffected, payload.ProcessName, payload.PID)
-		tags = append(tags, "attack.t1486")
+		tags = append(tags, "ransomware", "attack.t1486")
 	case common.BehaviorCPUAnomaly:
 		title = "Sustained Anomalous Process CPU Usage"
 		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f%% CPU (baseline %.1f%%) without maintenance window.", payload.ProcessName, payload.PID, payload.RateValue, payload.BaselineValue)
+		tags = append(tags, "attack.t1496")
 	case common.BehaviorDiskAnomaly:
 		title = "Anomalous Process Disk Write Rate"
 		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s disk write (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))
 	case common.BehaviorNetExfilAnomaly:
 		title = "Anomalous Process Outbound Network Rate"
 		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s outbound traffic (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))
-		tags = []string{"behavior", "exfiltration", "attack.t1041"}
+		tags = []string{"behavior", "exfiltration", "attack.exfiltration", "attack.t1041"}
 	}
 
 	evData := map[string]interface{}{
 		"behavior_kind":     string(payload.Kind),
 		"pid":               payload.PID,
+		"pid_attributed":    payload.PIDAttributed,
 		"process_name":      payload.ProcessName,
 		"path":              payload.ProcessPath,
 		"file_path":         payload.ProcessPath,
@@ -310,7 +312,7 @@ func evaluateAgentFIMEvent(event *pb.Event) []Alert {
 		Timestamp:       time.Now(),
 		EventData:       evData,
 		Category:        "file",
-		Tags:            []string{"fim", "integrity"},
+		Tags:            []string{"fim", "integrity", "attack.impact", "attack.t1565.001"},
 		Status:          "new",
 		Score:           severityScore(sev),
 		DetectionMethod: "fim",
@@ -360,7 +362,7 @@ func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
 			"pid":           h.Pid,
 		},
 		Category:        "registry",
-		Tags:            []string{"registry", "persistence"},
+		Tags:            []string{"registry", "persistence", "attack.persistence", "attack.defense_evasion", "attack.t1112"},
 		Status:          "new",
 		Score:           severityScore(sev),
 		DetectionMethod: "registry",

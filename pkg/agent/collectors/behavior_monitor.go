@@ -279,3 +279,28 @@ func (m *BehaviorMonitor) RecentHighWritePIDs(window time.Duration) []ActiveWrit
 	sort.Slice(out, func(i, j int) bool { return out[i].RateBps > out[j].RateBps })
 	return out
 }
+
+// PruneActivePIDs evicts exited processes from the disk, network, and CPU maps
+// so memory stays bounded and recycled PIDs never inherit stale baselines.
+func (m *BehaviorMonitor) PruneActivePIDs(active map[uint32]struct{}) {
+	if len(active) == 0 {
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for pid := range m.disk {
+		if _, alive := active[pid]; !alive {
+			delete(m.disk, pid)
+		}
+	}
+	for pid := range m.netOut {
+		if _, alive := active[pid]; !alive {
+			delete(m.netOut, pid)
+		}
+	}
+	for pid := range m.cpu {
+		if _, alive := active[pid]; !alive {
+			delete(m.cpu, pid)
+		}
+	}
+}

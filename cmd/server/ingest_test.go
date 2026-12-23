@@ -99,8 +99,29 @@ func TestHeuristicAlertExplainsItself(t *testing.T) {
 	if alert.EventID != "wire-event-id" || alert.Score != 75 || alert.Severity != "high" {
 		t.Fatalf("alert = %+v", alert)
 	}
-	if alert.DetectionMethod != "heuristic" || alert.Engine != detection.PipelineEngineName || len(alert.Tags) != 2 {
+	// Every factor is named, and the factors carry their ATT&CK tags
+	// (lookalike -> T1036.005, user-writable dir -> T1036): the shared
+	// defense-evasion tactic is added once, so 5 tags in total.
+	if alert.DetectionMethod != "heuristic" || alert.Engine != detection.PipelineEngineName || len(alert.Tags) != 5 {
 		t.Errorf("alert = %+v", alert)
+	}
+	for _, tag := range []string{
+		"lookalike_system_binary_name", "execution_from_user_writable_dir",
+		"attack.defense_evasion", "attack.t1036.005", "attack.t1036",
+	} {
+		found := false
+		for _, got := range alert.Tags {
+			if got == tag {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("tags %v does not include %q", alert.Tags, tag)
+		}
+	}
+	if got := detection.ExtractMitreTechniques(alert.Tags); len(got) != 2 {
+		t.Errorf("techniques = %v, want the two masquerading techniques", got)
 	}
 	if alert.RuleTitle == "" || alert.Description == "" {
 		t.Error("the alert must explain why it fired")

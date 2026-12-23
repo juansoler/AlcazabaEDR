@@ -111,6 +111,13 @@ func (s *AlertService) Publish(ctx context.Context, alert *Alert) (bool, error) 
 	if alert.Status == "" {
 		alert.Status = "new"
 	}
+	// Every alert carries the techniques its tags name: this is the single
+	// choke point of publication, so an engine that only sets the Sigma tags
+	// still fills the field the UI reads.
+	if len(alert.MitreTechniques) == 0 {
+		alert.MitreTechniques = ExtractMitreTechniques(alert.Tags)
+	}
+	EnsureAlertJEV(alert)
 
 	// The key is reserved before persisting so that two events delivered
 	// twice at the same time cannot both be published.

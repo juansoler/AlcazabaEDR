@@ -62,6 +62,43 @@ func newTestAlertService(sink AlertSink, broadcast AlertBroadcaster) *AlertServi
 	return service
 }
 
+// An engine that only labels its alert with the Sigma tags still publishes
+// the techniques: the tags name the techniques and Publish is the single
+// place every alert passes through.
+func TestAlertService_PublishEnrichesMitreTechniquesFromTags(t *testing.T) {
+	sink := &fakeAlertSink{}
+	service := newTestAlertService(sink, &fakeBroadcaster{})
+
+	alert := testAlert("rule-1", "host-1", "evt-1")
+	alert.Tags = []string{"behavior", "ransomware", "attack.impact", "attack.t1486", "canary"}
+
+	published, err := service.Publish(context.Background(), alert)
+	if err != nil || !published {
+		t.Fatalf("Publish = %v, %v", published, err)
+	}
+	want := []string{"T1486 - Data Encrypted for Impact"}
+	if got := sink.stored[0].MitreTechniques; !equalStrings(got, want) {
+		t.Fatalf("stored alert techniques = %v, want %v", got, want)
+	}
+}
+
+// An alert that already carries its techniques keeps them untouched.
+func TestAlertService_PublishKeepsExplicitMitreTechniques(t *testing.T) {
+	sink := &fakeAlertSink{}
+	service := newTestAlertService(sink, &fakeBroadcaster{})
+
+	alert := testAlert("rule-1", "host-1", "evt-1")
+	alert.Tags = []string{"attack.t1059.001"}
+	alert.MitreTechniques = []string{"T1059.001 - PowerShell"}
+
+	if published, err := service.Publish(context.Background(), alert); err != nil || !published {
+		t.Fatalf("Publish = %v, %v", published, err)
+	}
+	if got := sink.stored[0].MitreTechniques; !equalStrings(got, []string{"T1059.001 - PowerShell"}) {
+		t.Fatalf("techniques were overwritten: %v", got)
+	}
+}
+
 // The alert must exist in the store before anybody can see it: an analyst
 // following a WebSocket alert must always find it.
 func TestAlertService_PersistsBeforeBroadcasting(t *testing.T) {

@@ -67,6 +67,12 @@ func (s *SequenceCorrelator) Evaluate(ev *NormalizedEvent) []SequenceMatch {
 	if m, ok := s.checkRansomwarePrecursor(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
 		matches = append(matches, m)
 	}
+	if m, ok := s.checkReconBurst(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
+		matches = append(matches, m)
+	}
+	if m, ok := s.checkUserWritableExecEgress(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
+		matches = append(matches, m)
+	}
 
 	return matches
 }
@@ -98,6 +104,13 @@ func (s *SequenceCorrelator) pruneAndAppend(ev *NormalizedEvent) []*NormalizedEv
 }
 
 func (s *SequenceCorrelator) allowFire(hostID, ruleID string, now time.Time) bool {
+	if len(s.lastFired) > 2048 {
+		for k, ts := range s.lastFired {
+			if now.Sub(ts) >= seqCooldown {
+				delete(s.lastFired, k)
+			}
+		}
+	}
 	key := hostID + "|" + ruleID
 	if last, ok := s.lastFired[key]; ok && now.Sub(last) < seqCooldown {
 		return false
@@ -117,23 +130,30 @@ func (s *SequenceCorrelator) checkOfficeShellNetwork(ev *NormalizedEvent, hist [
 			break
 		}
 		if prev.Type == EventTypeProcess && prev.Process != nil {
-			if isShellName(prev.Process.Name) && isOfficeOrBrowserParent(prev.Process.ParentName, prev.Process.ParentPath) {
-				return SequenceMatch{
-					RuleID:      "seq-office-shell-net",
-					Title:       "Sequence: Document/Browser Spawned Shell Making External Connection",
-					Severity:    "critical",
-					Score:       95,
-					Description: fmt.Sprintf("Parent %q spawned %q (PID %d), followed within 60s by outbound connection to %s:%d.", prev.Process.ParentName, prev.Process.Name, prev.Process.PID, ev.Network.DstIP, ev.Network.DstPort),
-					MitreTags:   []string{"attack.initial_access", "attack.t1566", "attack.execution", "attack.t1059"},
-					EventData: map[string]interface{}{
-						"pid":            prev.Process.PID,
-						"process_name":   prev.Process.Name,
-						"parent_name":    prev.Process.ParentName,
-						"remote_address": ev.Network.DstIP,
-						"remote_port":    ev.Network.DstPort,
-					},
-				}, true
+			if !isShellName(prev.Process.Name) || !isOfficeOrBrowserParent(prev.Process.ParentName, prev.Process.ParentPath) {
+				continue
 			}
+			if isBenignBrowserNativeMessaging(prev.Process) {
+				continue
+			}
+			if !isDescendantOrSelfPID(hist, prev.Process.PID, ev.Network.PID) {
+				continue
+			}
+			return SequenceMatch{
+				RuleID:      "seq-office-shell-net",
+				Title:       "Sequence: Document/Browser Spawned Shell Making External Connection",
+				Severity:    "critical",
+				Score:       95,
+				Description: fmt.Sprintf("Parent %q spawned %q (PID %d), followed within 60s by outbound connection to %s:%d in the same execution tree.", prev.Process.ParentName, prev.Process.Name, prev.Process.PID, ev.Network.DstIP, ev.Network.DstPort),
+				MitreTags:   []string{"attack.initial_access", "attack.t1566", "attack.execution", "attack.t1059"},
+				EventData: map[string]interface{}{
+					"pid":            prev.Process.PID,
+					"process_name":   prev.Process.Name,
+					"parent_name":    prev.Process.ParentName,
+					"remote_address": ev.Network.DstIP,
+					"remote_port":    ev.Network.DstPort,
+				},
+			}, true
 		}
 	}
 	return SequenceMatch{}, false
@@ -183,12 +203,15 @@ func (s *SequenceCorrelator) checkDiscoveryExfil(ev *NormalizedEvent, hist []*No
 			break
 		}
 		if prev.Type == EventTypeProcess && prev.Process != nil && isDiscoveryOrCredTool(prev.Process.Name) {
+			if !isSameAttackSubtree(hist, prev.Process, ev.Network.PID) {
+				continue
+			}
 			return SequenceMatch{
 				RuleID:      "seq-discovery-exfil",
 				Title:       "Sequence: Recon/Credential Tool Followed by External Connection",
 				Severity:    "high",
 				Score:       82,
-				Description: fmt.Sprintf("Recon/credential tool %q ran on host, followed within 90s by external connection to %s:%d.", prev.Process.Name, ev.Network.DstIP, ev.Network.DstPort),
+				Description: fmt.Sprintf("Recon/credential tool %q (PID %d) ran on host, followed within 90s by external connection to %s:%d in the same execution tree.", prev.Process.Name, prev.Process.PID, ev.Network.DstIP, ev.Network.DstPort),
 				MitreTags:   []string{"attack.credential_access", "attack.t1003", "attack.exfiltration", "attack.t1041"},
 				EventData: map[string]interface{}{
 					"pid":            prev.Process.PID,
@@ -200,6 +223,165 @@ func (s *SequenceCorrelator) checkDiscoveryExfil(ev *NormalizedEvent, hist []*No
 		}
 	}
 	return SequenceMatch{}, false
+}
+
+func (s *SequenceCorrelator) checkReconBurst(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {
+	if ev.Type != EventTypeProcess || ev.Process == nil || !isReconBurstTool(ev.Process.Name) {
+		return SequenceMatch{}, false
+	}
+	groupPPID := ev.Process.PPID
+	if groupPPID <= 4 || isRootDispatcher(ev.Process.ParentName) {
+		return SequenceMatch{}, false
+	}
+	windowStart := ev.Timestamp.Add(-60 * time.Second)
+	seenTools := make(map[string]bool, 4)
+	var toolList []string
+	for i := len(hist) - 1; i >= 0; i-- {
+		prev := hist[i]
+		if prev.Timestamp.Before(windowStart) {
+			break
+		}
+		if prev.Type == EventTypeProcess && prev.Process != nil && prev.Process.PPID == groupPPID && isReconBurstTool(prev.Process.Name) {
+			tool := strings.ToLower(baseName(prev.Process.Name))
+			if !seenTools[tool] {
+				seenTools[tool] = true
+				toolList = append(toolList, tool)
+			}
+		}
+	}
+	if len(seenTools) < 3 {
+		return SequenceMatch{}, false
+	}
+	return SequenceMatch{
+		RuleID:      "seq-recon-burst",
+		Title:       "Sequence: Automated Discovery / Reconnaissance Burst in Process Tree",
+		Severity:    "high",
+		Score:       80,
+		Description: fmt.Sprintf("Parent PID %d (%q) executed %d distinct discovery commands within 60s: %s.", groupPPID, ev.Process.ParentName, len(toolList), strings.Join(toolList, ", ")),
+		MitreTags:   []string{"attack.discovery", "attack.t1087", "attack.t1082", "attack.t1016"},
+		EventData: map[string]interface{}{
+			"pid":          ev.Process.PID,
+			"parent_pid":   groupPPID,
+			"parent_name":  ev.Process.ParentName,
+			"process_name": ev.Process.Name,
+			"recon_tools":  toolList,
+		},
+	}, true
+}
+
+func (s *SequenceCorrelator) checkUserWritableExecEgress(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {
+	if ev.Type != EventTypeNetwork || ev.Network == nil || !isExternalIP(ev.Network.DstAddr) {
+		return SequenceMatch{}, false
+	}
+	windowStart := ev.Timestamp.Add(-120 * time.Second)
+	for i := len(hist) - 1; i >= 0; i-- {
+		prev := hist[i]
+		if prev.Timestamp.Before(windowStart) {
+			break
+		}
+		if prev.Type != EventTypeProcess || prev.Process == nil || prev.Process.Path == "" {
+			continue
+		}
+		if userWritableDir(strings.ToLower(prev.Process.Path)) == "" {
+			continue
+		}
+		if !isDescendantOrSelfPID(hist, prev.Process.PID, ev.Network.PID) {
+			continue
+		}
+		return SequenceMatch{
+			RuleID:      "seq-temp-exec-egress",
+			Title:       "Sequence: Binary Executed from User-Writable Path Initiated External Egress",
+			Severity:    "high",
+			Score:       84,
+			Description: fmt.Sprintf("Executable %q (PID %d) started from a user-writable directory and connected externally to %s:%d within 120s.", prev.Process.Path, prev.Process.PID, ev.Network.DstIP, ev.Network.DstPort),
+			MitreTags:   []string{"attack.command_and_control", "attack.t1071.001", "attack.exfiltration", "attack.t1041"},
+			EventData: map[string]interface{}{
+				"pid":            prev.Process.PID,
+				"process_name":   prev.Process.Name,
+				"path":           prev.Process.Path,
+				"remote_address": ev.Network.DstIP,
+				"remote_port":    ev.Network.DstPort,
+			},
+		}, true
+	}
+	return SequenceMatch{}, false
+}
+
+func isDescendantOrSelfPID(hist []*NormalizedEvent, rootPID, targetPID int) bool {
+	if rootPID <= 0 || targetPID <= 0 {
+		return true
+	}
+	if rootPID == targetPID {
+		return true
+	}
+	parentByPID := make(map[int]int, len(hist))
+	for _, item := range hist {
+		if item.Type == EventTypeProcess && item.Process != nil && item.Process.PID > 0 && item.Process.PPID > 0 {
+			parentByPID[item.Process.PID] = item.Process.PPID
+		}
+	}
+	curr := targetPID
+	for depth := 0; depth < 8 && curr > 0; depth++ {
+		if curr == rootPID {
+			return true
+		}
+		curr = parentByPID[curr]
+	}
+	return false
+}
+
+func isSameAttackSubtree(hist []*NormalizedEvent, proc *ProcessInfo, netPID int) bool {
+	if proc == nil || proc.PID <= 0 || netPID <= 0 {
+		return true
+	}
+	if isDescendantOrSelfPID(hist, proc.PID, netPID) {
+		return true
+	}
+	if proc.PPID > 4 && !isRootDispatcher(proc.ParentName) {
+		if netPID == proc.PPID || isDescendantOrSelfPID(hist, proc.PPID, netPID) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBenignBrowserNativeMessaging(proc *ProcessInfo) bool {
+	if proc == nil {
+		return false
+	}
+	parent := strings.ToLower(baseName(proc.ParentName))
+	switch parent {
+	case "chrome.exe", "msedge.exe", "brave.exe", "firefox.exe", "vivaldi.exe":
+	default:
+		return false
+	}
+	if !strings.EqualFold(baseName(proc.Name), "cmd.exe") {
+		return false
+	}
+	cmd := strings.ToLower(strings.TrimSpace(proc.CommandLine))
+	if !strings.Contains(cmd, `/d /s /c`) {
+		return false
+	}
+	if !strings.Contains(cmd, `:\program files\`) && !strings.Contains(cmd, `:\program files (x86)\`) {
+		return false
+	}
+	for _, sep := range []string{"&", "|", ";", "powershell", "pwsh", "mshta", "rundll32", "regsvr32", "curl ", "wget "} {
+		if strings.Contains(cmd, sep) {
+			return false
+		}
+	}
+	return true
+}
+
+func isReconBurstTool(name string) bool {
+	switch strings.ToLower(baseName(strings.TrimSpace(name))) {
+	case "whoami.exe", "whoami", "nltest.exe", "net.exe", "net1.exe", "dsquery.exe",
+		"ipconfig.exe", "systeminfo.exe", "quser.exe", "qwinsta.exe", "tasklist.exe",
+		"id", "uname", "arp.exe", "arp":
+		return true
+	default:
+		return false
+	}
 }
 
 func isExternalIP(addr netip.Addr) bool {

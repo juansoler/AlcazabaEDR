@@ -23,6 +23,7 @@ var (
 	eventSequence   atomic.Uint64
 	agentEventsChan atomic.Pointer[chan *pb.Event]
 	notifyThreatFn  = platformNotifyThreat
+	yaraScanSem     = make(chan struct{}, 2)
 )
 
 // eventID returns a unique event identifier. The nanosecond timestamp plus a
@@ -303,6 +304,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 		payload := common.BehaviorPayload{
 			Kind:          common.BehaviorCanaryHit,
 			PID:           d.PID,
+			PIDAttributed: d.PIDAttributed,
 			ProcessName:   d.ProcessName,
 			ProcessPath:   d.ProcessPath,
 			SHA256:        meta.sha256,
@@ -316,7 +318,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			Reasons:       reasons,
 			Timestamp:     d.Timestamp,
 		}
-		if d.PID > 0 {
+		if d.PID > 0 && canAutoSuspendBehaviorTarget(d.PIDAttributed, d.ProcessPath, meta) {
 			payload.AutoSuspended = maybeLocalSuspend(payload, collectors.ProcessEntry{ProcessID: d.PID, Name: d.ProcessName, ExePath: d.ProcessPath})
 		}
 		globalState.AddDetection(LocalDetection{
@@ -365,6 +367,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 		payload := common.BehaviorPayload{
 			Kind:            kind,
 			PID:             d.PID,
+			PIDAttributed:   d.PIDAttributed,
 			ProcessName:     d.ProcessName,
 			ProcessPath:     d.ProcessPath,
 			SHA256:          meta.sha256,
@@ -379,7 +382,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			Reasons:         reasons,
 			Timestamp:       d.Timestamp,
 		}
-		if d.PID > 0 {
+		if d.PID > 0 && canAutoSuspendBehaviorTarget(d.PIDAttributed, d.ProcessPath, meta) {
 			payload.AutoSuspended = maybeLocalSuspend(payload, collectors.ProcessEntry{ProcessID: d.PID, Name: d.ProcessName, ExePath: d.ProcessPath})
 		}
 		globalState.AddDetection(LocalDetection{
@@ -413,6 +416,21 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 	}
 
 	return nil, false
+}
+
+// canAutoSuspendBehaviorTarget prevents freezing innocent installed/signed
+// background applications (databases, sync agents, shells) when directory
+// watchers only provide a best-effort writer guess (attributed=false). Without
+// direct kernel PID attribution, local auto-suspend requires independent
+// corroboration: an unsigned executable running out of a user/temp directory.
+func canAutoSuspendBehaviorTarget(attributed bool, procPath string, meta cachedExeMeta) bool {
+	if attributed {
+		return true
+	}
+	if strings.TrimSpace(procPath) == "" || meta.signedValid {
+		return false
+	}
+	return isUserOrTempExecPath(procPath)
 }
 
 // isControlledAgentChild reports whether a process creation event is a
@@ -459,6 +477,12 @@ func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
 }
 
 func scanAndEmitYARA(ctx context.Context, hostID, filePath, sha string, size int64, pid int32, buffer chan *pb.Event) {
+	select {
+	case yaraScanSem <- struct{}{}:
+		defer func() { <-yaraScanSem }()
+	case <-ctx.Done():
+		return
+	}
 	matches := scanFileWithYARA(ctx, filePath, sha)
 	if len(matches) == 0 {
 		return
@@ -585,7 +609,7 @@ func pumpEvents(ctx context.Context, items <-chan interface{}, hostID string, bu
 					go scanAndEmitYARA(ctx, hostID, d.FilePath, d.NewSHA256, d.FileSize, 0, buffer)
 				}
 			case *collectors.ProcessData:
-				if d.Path != "" {
+				if d.Path != "" && !d.Baseline {
 					go scanAndEmitYARA(ctx, hostID, d.Path, d.Hash, 0, int32(d.ID), buffer)
 				}
 				if d.CommandLine != "" && globalState.Snapshot().PreventionMode != "detect_only" {

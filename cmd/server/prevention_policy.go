@@ -224,6 +224,32 @@ func isProtectedAutoTerminateProcess(nameOrPath string) bool {
 	return protectedAutoKillBinaries[base]
 }
 
+// canAutoContainBehaviorPID prevents automatic process termination or suspension
+// when the endpoint reported an unattributed writer guess (pid_attributed=false)
+// against a signed or installed system/application binary.
+func canAutoContainBehaviorPID(alert detection.Alert, filePath string) bool {
+	if alert.EventData == nil {
+		return true
+	}
+	attr, hasAttr := alert.EventData["pid_attributed"].(bool)
+	if !hasAttr || attr {
+		return true
+	}
+	if signed, ok := alert.EventData["signed_valid"].(bool); ok && signed {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), "/", `\`))
+	if norm == "" || isProtectedAutoQuarantinePath(filePath) {
+		return false
+	}
+	for _, userDir := range []string{`\temp\`, `\tmp\`, `\downloads\`, `\public\`, `\appdata\`} {
+		if strings.Contains(norm, userDir) {
+			return true
+		}
+	}
+	return false
+}
+
 // GetPreventionPolicy returns the active auto-prevention mode and counters.
 func (rs *ResponseServer) GetPreventionPolicy(c *gin.Context) {
 	if rs.prevention == nil {
@@ -483,10 +509,11 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 			}
 		}
 		isCanary := strings.EqualFold(alert.RuleID, "behavior/canary_hit")
+		pidSafeToContain := canAutoContainBehaviorPID(alert, filePath)
 		score := alert.Score
 		if score >= 85 || isCanary {
 			acted := false
-			if pidStr != "" && !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
+			if pidStr != "" && pidSafeToContain && !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
 				if rs.prevention.reserveAutoTarget(alert.HostID, "beh_term:"+pidStr) {
 					quarImage := filePath != "" && !isProtectedAutoQuarantinePath(filePath)
 					if rs.dispatchAutoAction(alert, "terminate", pidStr, "process", filePath, quarImage) {
@@ -506,7 +533,7 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 			if acted {
 				return true
 			}
-		} else if score >= 65 && pidStr != "" && !alreadySuspended {
+		} else if score >= 65 && pidStr != "" && pidSafeToContain && !alreadySuspended {
 			if !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
 				if rs.prevention.reserveAutoTarget(alert.HostID, "beh_susp:"+pidStr) {
 					if rs.dispatchAutoAction(alert, "suspend", pidStr, "process", filePath, false) {
@@ -555,9 +582,9 @@ func (rs *ResponseServer) dispatchAutoAction(alert detection.Alert, actionType, 
 		QuarantineImage: quarImage,
 	}
 	reason := fmt.Sprintf("Auto-prevención (%s) ante alerta %s", rs.prevention.Mode(), alert.RuleID)
-	status, msg := rs.dispatchAction(context.Background(), actionID, alert.HostID, actionType, params, reason, true, false)
-
 	now := time.Now()
+	// Write-ahead audit record: persist BEFORE sending over gRPC so a fast
+	// ReportActionResult callback never races ahead of SaveResponseAction.
 	record := response.ResponseAction{
 		ActionID:   actionID,
 		AlertID:    alert.ID,
@@ -565,16 +592,17 @@ func (rs *ResponseServer) dispatchAutoAction(alert detection.Alert, actionType, 
 		ActionType: response.ResponseActionType(actionType),
 		TargetID:   targetID,
 		TargetType: targetType,
-		Status:     status,
+		Status:     "sent",
 		Result:     "pending",
 		ExecutedAt: &now,
 		ExecutedBy: "auto_policy",
 	}
-	if status != "sent" {
-		record.Result = "error"
-		record.ErrorMessage = msg
-	}
 	_ = rs.responseMgr.SaveResponseAction(record)
+
+	status, msg := rs.dispatchAction(context.Background(), actionID, alert.HostID, actionType, params, reason, true, false)
+	if status != "sent" {
+		_ = rs.responseMgr.UpdateResponseAction(actionID, status, "error", msg)
+	}
 
 	if status == "sent" {
 		log.Printf("AUTO-PREVENTION: dispatched %s on %s (host=%s alert=%s rule=%s)", actionType, targetID, alert.HostID, alert.ID, alert.RuleID)

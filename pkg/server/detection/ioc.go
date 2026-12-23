@@ -153,7 +153,7 @@ func buildIOCAlert(ioc enrichment.IOC, event *pb.Event, hash string) *Alert {
 		Timestamp:       time.Now(),
 		EventData:       eventData,
 		Category:        "file",
-		Tags:            []string{"threat-intel", "ioc"},
+		Tags:            []string{"threat-intel", "ioc", "attack.execution", "attack.t1204.002"},
 		FalsePositives:  nil,
 		Status:          "new",
 		Score:           80,

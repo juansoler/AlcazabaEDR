@@ -20,8 +20,9 @@ import (
 )
 
 var (
-	sharedBehaviorOnce sync.Once
-	sharedBehaviorMon  *collectors.BehaviorMonitor
+	sharedBehaviorOnce     sync.Once
+	sharedBehaviorMon      *collectors.BehaviorMonitor
+	snapshotProcessesLight = collectors.SnapshotProcessesLight
 
 	sigCacheMu sync.Mutex
 	sigCache   = make(map[string]cachedExeMeta)
@@ -62,11 +63,13 @@ func startBehaviorContainmentLoop(ctx context.Context) {
 		case <-resourceTicker.C:
 			emitHostResourceSample()
 		case now := <-ticker.C:
-			procs, err := snapshotProcesses()
+			procs, err := snapshotProcessesLight()
 			if err != nil {
 				continue
 			}
+			activePIDs := make(map[uint32]struct{}, len(procs))
 			for _, p := range procs {
+				activePIDs[p.ProcessID] = struct{}{}
 				if p.ProcessID < minUserPID || p.ProcessID == uint32(os.Getpid()) || isProtectedProcess(p) {
 					continue
 				}
@@ -86,6 +89,7 @@ func startBehaviorContainmentLoop(ctx context.Context) {
 					}
 				}
 			}
+			monitor.PruneActivePIDs(activePIDs)
 		}
 	}
 }
@@ -180,6 +184,7 @@ func handleProcessResourceAnomaly(anomaly *collectors.BehaviorAnomaly, p collect
 	payload := common.BehaviorPayload{
 		Kind:          kind,
 		PID:           anomaly.PID,
+		PIDAttributed: anomaly.PID > 0,
 		ProcessName:   anomaly.ProcessName,
 		ProcessPath:   p.ExePath,
 		SHA256:        meta.sha256,

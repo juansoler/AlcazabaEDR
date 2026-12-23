@@ -69,12 +69,10 @@ type ProcessCollector struct {
 	snap     func() ([]ProcessEntry, error)
 	describe func(p ProcessEntry, byPID map[uint32]ProcessEntry, baseline bool) *ProcessData
 
-	mu       sync.Mutex // guards snapshot
+	mu       sync.Mutex // guards snapshot and last
 	snapshot map[uint32]ProcessEntry
-
-	// last and started are only touched by the collector goroutine.
-	last    map[procKey]struct{}
-	started bool
+	last     map[procKey]struct{}
+	started  bool
 }
 
 func NewProcessCollector() *ProcessCollector {
@@ -136,6 +134,7 @@ func (c *ProcessCollector) collect(ctx context.Context, eventCh chan<- interface
 	current := make(map[procKey]struct{}, len(procs))
 	var fresh []ProcessEntry
 
+	c.mu.Lock()
 	for _, p := range procs {
 		if p.ProcessID == 0 {
 			continue // idle process
@@ -147,11 +146,11 @@ func (c *ProcessCollector) collect(ctx context.Context, eventCh chan<- interface
 			fresh = append(fresh, p)
 		}
 	}
-
-	c.setSnapshot(byPID)
+	c.snapshot = byPID
 	baseline := !c.started
 	c.last = current
 	c.started = true
+	c.mu.Unlock()
 
 	for _, p := range fresh {
 		data := c.describe(p, byPID, baseline)
@@ -166,6 +165,36 @@ func (c *ProcessCollector) collect(ctx context.Context, eventCh chan<- interface
 // SnapshotProcesses returns the current process list from the native source.
 func SnapshotProcesses() ([]ProcessEntry, error) {
 	return (&ProcessCollector{}).getProcessesNative()
+}
+
+// SnapshotProcessesLight returns the active process table without performing
+// cross-process PEB memory reads for command lines. Use it in high-frequency
+// resource/behavior sampling loops where only PID, PPID, Name, and ExePath matter.
+func SnapshotProcessesLight() ([]ProcessEntry, error) {
+	return (&ProcessCollector{}).getProcessesLight()
+}
+
+// recordRealtimeEntry updates both snapshot and last under c.mu so a process
+// captured via ETW or proc_connector is not emitted a second time on the next
+// periodic snapshot sweep.
+func (c *ProcessCollector) recordRealtimeEntry(entry ProcessEntry) (map[uint32]ProcessEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	key := procKey{pid: entry.ProcessID, created: entry.CreateTime}
+	if _, already := c.last[key]; already {
+		return nil, false
+	}
+	if c.last == nil {
+		c.last = make(map[procKey]struct{})
+	}
+	c.last[key] = struct{}{}
+	byPID := make(map[uint32]ProcessEntry, len(c.snapshot)+1)
+	for k, v := range c.snapshot {
+		byPID[k] = v
+	}
+	byPID[entry.ProcessID] = entry
+	c.snapshot = byPID
+	return byPID, true
 }
 
 // newProcessData builds the platform-independent part of a process event.

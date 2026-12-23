@@ -130,6 +130,7 @@ type Pipeline struct {
 	dedup      *DeduplicatorImpl
 	baseline   *BaselineCheckerImpl
 	correlator *CorrelatorImpl
+	tree       *ProcessTreeTracker
 	scorer     *DefaultScorer
 
 	processed   atomic.Int64
@@ -146,6 +147,7 @@ func NewPipeline(config *Config) *Pipeline {
 		dedup:      NewDeduplicator(config.DedupWindow),
 		baseline:   NewBaselineChecker(),
 		correlator: NewCorrelator(),
+		tree:       NewProcessTreeTracker(),
 		scorer:     &DefaultScorer{},
 	}
 }
@@ -173,7 +175,10 @@ func (p *Pipeline) ProcessEvent(ctx context.Context, event *NormalizedEvent) (bo
 		event.EnrichedData["baseline_deviation"] = deviation
 	}
 
+	treeID := p.tree.Observe(event)
+
 	event.Score, event.Factors = p.scorer.CalculateScore(event)
+	event.EnrichedData["activity_class"] = ActivityClassification(event.Score)
 	if p.ShouldAlert(event) {
 		p.scoredAlert.Add(1)
 	}
@@ -182,7 +187,11 @@ func (p *Pipeline) ProcessEvent(ctx context.Context, event *NormalizedEvent) (bo
 	if err != nil {
 		return false, fmt.Errorf("correlation failed: %w", err)
 	}
-	event.CorrelationID = correlationID
+	if treeID != "" {
+		event.CorrelationID = treeID
+	} else {
+		event.CorrelationID = correlationID
+	}
 
 	return false, nil
 }

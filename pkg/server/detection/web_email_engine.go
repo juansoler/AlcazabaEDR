@@ -237,7 +237,7 @@ func buildURLReputationAlert(event *pb.Event, rep enrichment.URLRiskReport, pid 
 		Timestamp:       time.Now(),
 		EventData:       evData,
 		Category:        "network",
-		Tags:            []string{"url_intel", primarySource, "attack.initial_access"},
+		Tags:            []string{"url_intel", primarySource, "attack.initial_access", "attack.t1566.002"},
 		Status:          "new",
 		Score:           float64(rep.Score),
 		DetectionMethod: "url_reputation",
@@ -306,7 +306,7 @@ func buildURLAlert(event *pb.Event, rawURL, domain string, ind enrichment.URLInd
 		Timestamp:       time.Now(),
 		EventData:       evData,
 		Category:        "network",
-		Tags:            []string{"url_intel", ind.Source, "attack.initial_access"},
+		Tags:            []string{"url_intel", ind.Source, "attack.initial_access", "attack.t1566.002"},
 		Status:          "new",
 		Score:           score,
 		DetectionMethod: method,
@@ -465,6 +465,17 @@ func BuildEmailAlert(hostID, eventID string, res *common.EmailAnalysisResult) *A
 		iocType = "file"
 	}
 
+	// The phishing technique says how the mail reached the user: a malicious
+	// attachment is a spearphishing attachment, a malicious link a
+	// spearphishing link, and any other malicious mail plain phishing.
+	phishingTechnique := "attack.t1566"
+	switch ruleID {
+	case "email/malicious_attachment":
+		phishingTechnique = "attack.t1566.001"
+	case "email/phishing_url":
+		phishingTechnique = "attack.t1566.002"
+	}
+
 	return &Alert{
 		ID:              fmt.Sprintf("email_%s_%d", hostID, time.Now().UnixNano()),
 		RuleID:          ruleID,
@@ -476,7 +487,7 @@ func BuildEmailAlert(hostID, eventID string, res *common.EmailAnalysisResult) *A
 		Timestamp:       time.Now(),
 		EventData:       evData,
 		Category:        "email",
-		Tags:            []string{"email", "phishing", "attack.initial_access"},
+		Tags:            []string{"email", "phishing", "attack.initial_access", phishingTechnique},
 		Status:          "new",
 		Score:           float64(res.RiskScore),
 		DetectionMethod: "email_inspection",

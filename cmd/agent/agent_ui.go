@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
 	_ "embed"
 	"encoding/hex"
 	"encoding/json"
@@ -38,6 +40,9 @@ func startLocalUIServer(ctx context.Context) {
 		return
 	}
 	localToken := hex.EncodeToString(tokenBytes[:])
+	tokenFile := filepath.Join(stateDirectory(), "local_ui.token")
+	_ = os.MkdirAll(filepath.Dir(tokenFile), 0o700)
+	_ = os.WriteFile(tokenFile, []byte(localToken+"\n"), 0o600)
 
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -56,7 +61,13 @@ func startLocalUIServer(ctx context.Context) {
 		}
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.Header().Set("Cache-Control", "no-store")
-		rendered := strings.ReplaceAll(agentUIHTML, "__SENTINEL_LOCAL_TOKEN__", localToken)
+		// Never leak the privileged SYSTEM/root action token to unauthenticated
+		// local processes browsing GET /. Administrators read local_ui.token (0600).
+		embeddedToken := ""
+		if strings.EqualFold(os.Getenv("SENTINEL_LOCAL_UI_EMBED_TOKEN"), "true") {
+			embeddedToken = localToken
+		}
+		rendered := strings.ReplaceAll(agentUIHTML, "__SENTINEL_LOCAL_TOKEN__", embeddedToken)
 		_, _ = io.WriteString(w, rendered)
 	})
 
@@ -289,7 +300,9 @@ func localSecurityMiddleware(token string, next http.Handler) http.Handler {
 			return
 		}
 		if r.Method == http.MethodPost || r.Method == http.MethodDelete || r.Method == http.MethodPut || r.Method == http.MethodPatch {
-			if r.Header.Get("X-Sentinel-Local-Token") != token {
+			gotSum := sha256.Sum256([]byte(r.Header.Get("X-Sentinel-Local-Token")))
+			wantSum := sha256.Sum256([]byte(token))
+			if token == "" || subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
 				http.Error(w, "missing or invalid local token", http.StatusForbidden)
 				return
 			}

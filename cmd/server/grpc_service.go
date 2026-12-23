@@ -41,22 +41,30 @@ type AgentInfo struct {
 	Metadata      map[string]string `json:"metadata"`
 }
 
+type managedAgentStream struct {
+	stream pb.AgentService_StreamServer
+	sendMu sync.Mutex
+}
+
 // AgentStreamManager tracks active bidirectional gRPC streams per agent
-// so actions can be pushed to connected agents.
+// so actions can be pushed to connected agents safely from concurrent goroutines.
 type AgentStreamManager struct {
-	streams map[string]pb.AgentService_StreamServer
+	streams map[string]*managedAgentStream
 	mu      sync.RWMutex
 }
 
 func NewAgentStreamManager() *AgentStreamManager {
 	return &AgentStreamManager{
-		streams: make(map[string]pb.AgentService_StreamServer),
+		streams: make(map[string]*managedAgentStream),
 	}
 }
 
 func (m *AgentStreamManager) RegisterStream(hostID string, stream pb.AgentService_StreamServer) {
 	m.mu.Lock()
-	m.streams[hostID] = stream
+	if m.streams == nil {
+		m.streams = make(map[string]*managedAgentStream)
+	}
+	m.streams[hostID] = &managedAgentStream{stream: stream}
 	m.mu.Unlock()
 	log.Printf("Registered gRPC stream for agent: %s", hostID)
 }
@@ -68,23 +76,37 @@ func (m *AgentStreamManager) UnregisterStream(hostID string) {
 	log.Printf("Unregistered gRPC stream for agent: %s", hostID)
 }
 
+func (m *AgentStreamManager) UnregisterStreamIfMatch(hostID string, stream pb.AgentService_StreamServer) {
+	m.mu.Lock()
+	if cur, ok := m.streams[hostID]; ok && cur.stream == stream {
+		delete(m.streams, hostID)
+	}
+	m.mu.Unlock()
+	log.Printf("Unregistered gRPC stream for agent: %s", hostID)
+}
+
 func (m *AgentStreamManager) GetStream(hostID string) (pb.AgentService_StreamServer, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	stream, ok := m.streams[hostID]
-	return stream, ok
+	entry, ok := m.streams[hostID]
+	if !ok || entry == nil {
+		return nil, false
+	}
+	return entry.stream, true
 }
 
 func (m *AgentStreamManager) SendAction(hostID string, action *pb.Action) error {
 	m.mu.RLock()
-	stream, ok := m.streams[hostID]
+	entry, ok := m.streams[hostID]
 	m.mu.RUnlock()
 
-	if !ok {
+	if !ok || entry == nil {
 		return fmt.Errorf("no active stream for agent: %s", hostID)
 	}
 
-	return stream.Send(action)
+	entry.sendMu.Lock()
+	defer entry.sendMu.Unlock()
+	return entry.stream.Send(action)
 }
 
 func (m *AgentStreamManager) ConnectedHosts() []string {
@@ -300,20 +322,23 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 		})
 	}
 
-	// Ensure cleanup on exit
+	// Ensure cleanup on exit without clobbering a newer reconnected stream.
 	defer func() {
-		s.streamManager.UnregisterStream(hostID)
-		s.agentsMu.Lock()
-		if agent, ok := s.agents[hostID]; ok {
-			agent.Status = "offline"
-		}
-		s.agentsMu.Unlock()
-		if s.wsHub != nil {
-			s.wsHub.BroadcastEvent(map[string]interface{}{
-				"kind":    "agent_updated",
-				"host_id": hostID,
-				"status":  "offline",
-			})
+		s.streamManager.UnregisterStreamIfMatch(hostID, stream)
+		_, stillConnected := s.streamManager.GetStream(hostID)
+		if !stillConnected {
+			s.agentsMu.Lock()
+			if agent, ok := s.agents[hostID]; ok {
+				agent.Status = "offline"
+			}
+			s.agentsMu.Unlock()
+			if s.wsHub != nil {
+				s.wsHub.BroadcastEvent(map[string]interface{}{
+					"kind":    "agent_updated",
+					"host_id": hostID,
+					"status":  "offline",
+				})
+			}
 		}
 		log.Printf("Agent disconnected: %s", hostID)
 	}()
@@ -321,12 +346,16 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 	// Process the first event
 	s.processEvent(stream.Context(), event)
 
-	// Continue processing events
+	// Continue processing events; reject cross-host spoofing on the bound stream.
 	for {
 		event, err := stream.Recv()
 		if err != nil {
 			log.Printf("Stream ended for %s: %v", hostID, err)
 			return err
+		}
+		if event.GetHostId() != hostID {
+			log.Printf("SECURITY: dropping spoofed event host_id=%q on stream bound to %q", event.GetHostId(), hostID)
+			continue
 		}
 
 		s.processEvent(stream.Context(), event)

@@ -17,10 +17,11 @@ import (
 // DeployServer serves agent binaries, certificates and install scripts so
 // agents can be deployed with a one-liner (irm|iex / curl|bash).
 type DeployServer struct {
-	deployDir  string // directory with agent binaries
-	certsDir   string // mTLS certs dir (serves ca.crt, agent.crt, agent.key)
-	grpcPort   string // gRPC port agents should connect to
-	tlsEnabled bool   // whether gRPC uses mTLS
+	deployDir   string // directory with agent binaries
+	certsDir    string // mTLS certs dir (serves ca.crt, agent.crt, agent.key)
+	grpcPort    string // gRPC port agents should connect to
+	tlsEnabled  bool   // whether gRPC uses mTLS
+	agentAPIKey string // optional least-privilege key baked into installed agents
 }
 
 func NewDeployServer(deployDir, certsDir, grpcPort string, tlsEnabled bool) *DeployServer {
@@ -30,6 +31,12 @@ func NewDeployServer(deployDir, certsDir, grpcPort string, tlsEnabled bool) *Dep
 		grpcPort:   grpcPort,
 		tlsEnabled: tlsEnabled,
 	}
+}
+
+// SetAgentAPIKey configures a least-privilege token to embed in rendered
+// installer scripts so endpoints never store the master administrator API key.
+func (d *DeployServer) SetAgentAPIKey(key string) {
+	d.agentAPIKey = strings.TrimSpace(key)
 }
 
 // agentBinaries maps platform -> binary file name inside deployDir.
@@ -125,9 +132,12 @@ func (d *DeployServer) buildScriptData(c *gin.Context) scriptData {
 		hostname = host[:idx]
 	}
 
-	apiKey := c.GetHeader("X-API-Key")
+	apiKey := d.agentAPIKey
 	if apiKey == "" {
-		apiKey = c.Query("api_key")
+		apiKey = c.GetHeader("X-API-Key")
+		if apiKey == "" {
+			apiKey = c.Query("api_key")
+		}
 	}
 
 	var yaraXSHA string
@@ -448,6 +458,7 @@ RestartSec=10
 [Install]
 WantedBy=multi-user.target
 EOF
+chmod 600 /etc/systemd/system/sentinel-agent.service
 
 # 5. Enable and start
 echo "[5/5] Starting service..."

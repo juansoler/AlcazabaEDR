@@ -23,12 +23,14 @@ var (
 	syncBrowserPolicyFn = platformSyncBrowserBlocklist
 	lookupIPFn          = net.LookupIP
 	blockIPFn           = blockNetworkTarget
+	unblockIPFn         = unblockNetworkTarget
 )
 
 var (
 	blocklistMu         sync.RWMutex
 	localBlockedDomains = make(map[string]bool)
 	localBlockedURLs    = make(map[string]bool)
+	domainBlockedIPs    = make(map[string][]string)
 )
 
 func init() {
@@ -168,12 +170,23 @@ func blockDomainOrURL(target string) actionResult {
 	flushDNSCacheFn()
 	syncBrowserPolicyFn(domains, urls)
 
-	// Best-effort firewall IP block for active connections / DoH bypasses
+	// Best-effort firewall IP block for active connections / DoH bypasses.
+	// Track blocked IPs per domain so unblockDomainOrURL can cleanly reverse them.
 	if ips, err := lookupIPFn(domain); err == nil {
+		var recorded []string
 		for _, ip := range ips {
 			if !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsUnspecified() {
-				_ = blockIPFn(ip.String())
+				if validIP, _ := validateBlockableIP(ip.String(), serverAddress()); validIP != nil {
+					if r := blockIPFn(validIP.String()); r.Success {
+						recorded = append(recorded, validIP.String())
+					}
+				}
 			}
+		}
+		if len(recorded) > 0 {
+			blocklistMu.Lock()
+			domainBlockedIPs[domain] = recorded
+			blocklistMu.Unlock()
 		}
 	}
 
@@ -192,11 +205,26 @@ func unblockDomainOrURL(target string) actionResult {
 	}
 
 	blocklistMu.Lock()
+	var ipsToUnblock []string
 	if isURL && normURL != "" {
 		delete(localBlockedURLs, normURL)
 	}
 	if domain != "" {
 		delete(localBlockedDomains, domain)
+		if prevIPs, ok := domainBlockedIPs[domain]; ok {
+			delete(domainBlockedIPs, domain)
+			stillUsed := make(map[string]bool)
+			for _, otherList := range domainBlockedIPs {
+				for _, oip := range otherList {
+					stillUsed[oip] = true
+				}
+			}
+			for _, ipStr := range prevIPs {
+				if !stillUsed[ipStr] {
+					ipsToUnblock = append(ipsToUnblock, ipStr)
+				}
+			}
+		}
 		if !isURL {
 			for u := range localBlockedURLs {
 				if _, uHost, ok := common.NormalizeURL(u); ok {
@@ -211,6 +239,12 @@ func unblockDomainOrURL(target string) actionResult {
 	domains := snapshotHostsDomainsLocked()
 	urls := snapshotBlockedURLsLocked()
 	blocklistMu.Unlock()
+
+	for _, ipStr := range ipsToUnblock {
+		if unblockIPFn != nil {
+			_ = unblockIPFn(ipStr)
+		}
+	}
 
 	if err := writeManagedHostsBlock(hostsFilePathFn(), domains); err != nil {
 		return actionFail("failed to update hosts file: %v", err)

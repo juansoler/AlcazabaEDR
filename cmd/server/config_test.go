@@ -13,7 +13,8 @@ import (
 func TestBoundedMetadata(t *testing.T) {
 	alert := &detection.Alert{
 		ID: "a1", RuleID: "rule-1", Tags: []string{"attack.execution"},
-		Indicators: []string{"203.0.113.7"},
+		MitreTechniques: []string{"T1059.001 - PowerShell"},
+		Indicators:      []string{"203.0.113.7"},
 		EventData: map[string]interface{}{
 			"factors":        map[string]interface{}{"lookalike": "imitates svchost"},
 			"correlation_id": "abc123",
@@ -27,6 +28,11 @@ func TestBoundedMetadata(t *testing.T) {
 	}
 	if decoded["correlation_id"] != "abc123" {
 		t.Fatalf("metadata = %v", decoded)
+	}
+	// The techniques are part of the evidence the alert keeps.
+	mitre, ok := decoded["mitre_techniques"].([]interface{})
+	if !ok || len(mitre) != 1 || mitre[0] != "T1059.001 - PowerShell" {
+		t.Fatalf("mitre_techniques = %v", decoded["mitre_techniques"])
 	}
 
 	// An alert with nothing to say produces an empty document, not null.

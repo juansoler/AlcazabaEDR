@@ -31,6 +31,7 @@ type DirChangeEvent struct {
 type RansomwareBurstData struct {
 	Kind            string   `json:"kind"` // "entropy_burst", "mass_rename", "ransom_note"
 	PID             uint32   `json:"pid,omitempty"`
+	PIDAttributed   bool     `json:"pid_attributed,omitempty"`
 	ProcessName     string   `json:"process_name,omitempty"`
 	ProcessPath     string   `json:"process_path,omitempty"`
 	FilesAffected   int      `json:"files_affected"`
@@ -465,8 +466,12 @@ func (m *RansomwareEntropyMonitor) recordAndEvaluate(rec burstEventRecord, now t
 		Timestamp:       now.Unix(),
 	}
 	if m.writerLookup != nil {
+		// Directory notifications carry no kernel PID; mark PIDAttributed=false
+		// so unverified writer hints are reported for triage without auto-killing
+		// unrelated high-IO processes.
 		if writers := m.writerLookup(10 * time.Second); len(writers) > 0 {
 			out.PID = writers[0].PID
+			out.PIDAttributed = false
 			out.ProcessName = writers[0].ProcessName
 			out.ProcessPath = writers[0].ProcessPath
 		}

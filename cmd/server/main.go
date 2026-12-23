@@ -279,7 +279,7 @@ func main() {
 					"detections": v.Detections,
 				},
 				Category:        "file",
-				Tags:            []string{"reputation", v.Source},
+				Tags:            []string{"reputation", v.Source, "attack.execution", "attack.t1204.002"},
 				Status:          "new",
 				Score:           85,
 				DetectionMethod: "file_reputation",
@@ -410,7 +410,7 @@ func main() {
 	uebaEngine := pipeline.NewUEBAEngine(pipeline.DefaultUEBAConfig(), "data", uebaStore)
 	server.uebaServer = NewUEBAServer(uebaEngine)
 
-	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsHub, detection.DefaultAlertServiceOptions())
+	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsAlertBroadcaster{hub: wsHub}, detection.DefaultAlertServiceOptions())
 	ingestService, err := ingest.New(eventPipeline, detectionEngine, alertService, eventWriter, ingest.Options{
 		EventTimeout:       cfg.EventTimeout,
 		AgentOS:            server.agentOS,
@@ -424,6 +424,41 @@ func main() {
 				ProcessPath: processPath,
 				Now:         ts,
 			})
+			return ok
+		},
+		ShouldExclude: func(alert detection.Alert, ev *pipeline.NormalizedEvent) bool {
+			if responseServer == nil || responseServer.responseMgr == nil {
+				return false
+			}
+			allowCtx := response.AllowContext{
+				HostID: alert.HostID,
+				RuleID: alert.RuleID,
+			}
+			if ev != nil {
+				if ev.Process != nil {
+					allowCtx.ProcessName = ev.Process.Name
+					allowCtx.ProcessPath = ev.Process.Path
+					allowCtx.SHA256 = ev.Process.Hash
+					allowCtx.CommandLine = ev.Process.CommandLine
+					allowCtx.User = ev.Process.User
+				}
+				if ev.Network != nil {
+					if allowCtx.ProcessName == "" {
+						allowCtx.ProcessName = ev.Network.ProcessName
+					}
+					allowCtx.RemoteIP = ev.Network.DstIP
+				}
+				if ev.Hash != nil {
+					allowCtx.FilePath = ev.Hash.FilePath
+					if allowCtx.SHA256 == "" {
+						allowCtx.SHA256 = ev.Hash.SHA256
+					}
+					if allowCtx.ProcessName == "" {
+						allowCtx.ProcessName = ev.Hash.ProcessName
+					}
+				}
+			}
+			ok, _ := responseServer.responseMgr.ShouldSuppressAlert(alert.RuleID, alert.Severity, allowCtx)
 			return ok
 		},
 	})
@@ -493,6 +528,7 @@ func main() {
 
 	// Agent deployment endpoints (install scripts, binaries, certs)
 	deployServer := NewDeployServer(cfg.DeployDir, cfg.MTLSCertDir, cfg.GRPCPort, tlsEnabled)
+	deployServer.SetAgentAPIKey(deriveAgentAPIKey(apiKey))
 
 	// Fleet & RMM manager (groups, software catalog, jobs, policies, resource history)
 	fleetMgr := fleet.NewManager("data")

@@ -105,6 +105,9 @@ func threatIntelAlert(lookup enrichment.Lookup, reputation *enrichment.IPReputat
 	if reputation.Country != "" {
 		tags = append(tags, "country:"+reputation.Country)
 	}
+	// The address is a command-and-control lead: the technique is not known
+	// from the reputation lookup, but the tactic is.
+	tags = append(tags, "attack.command_and_control")
 
 	return &detection.Alert{
 		ID:        fmt.Sprintf("threatintel_%s_%s_%d", lookup.HostID, lookup.IP, time.Now().Unix()),
