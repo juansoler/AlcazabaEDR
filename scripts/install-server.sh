@@ -5,8 +5,20 @@ set -euo pipefail
 # Uso:
 #   curl -fsSL https://raw.githubusercontent.com/juansoler/AlcazabaEDR/main/scripts/install-server.sh | bash
 
+DEFAULT_HOME="${HOME:-}"
+if [[ -z "$DEFAULT_HOME" ]]; then
+  DEFAULT_HOME="$(getent passwd "$(id -u)" 2>/dev/null | cut -d: -f6 || true)"
+fi
+if [[ -z "$DEFAULT_HOME" ]]; then
+  if [[ "$(id -u)" -eq 0 ]]; then
+    DEFAULT_HOME="/root"
+  else
+    DEFAULT_HOME="/tmp"
+  fi
+fi
+
 REPO_URL="${SENTINEL_REPO_URL:-https://github.com/juansoler/AlcazabaEDR.git}"
-INSTALL_DIR="${SENTINEL_SERVER_DIR:-$HOME/sentinel-edr}"
+INSTALL_DIR="${SENTINEL_SERVER_DIR:-$DEFAULT_HOME/sentinel-edr}"
 
 for cmd in git docker; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
