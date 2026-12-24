@@ -25,7 +25,7 @@ services:
       context: .
       dockerfile: Dockerfile.server
       args:
-        SENTINEL_VERSION: ${SENTINEL_VERSION:-1.42.1}
+        SENTINEL_VERSION: ${SENTINEL_VERSION:-1.42.2}
     environment:
       GRPC_PORT: ${GRPC_PORT:-50051}
       HTTP_PORT: ${HTTP_PORT:-8080}
