@@ -150,6 +150,8 @@ type Server struct {
 	// without PostgreSQL.
 	ingest            *ingest.Service
 	alertService      *detection.AlertService
+	alertEnrichment   *AlertEnrichmentStore
+	tiSettings        *ThreatIntelSettingsManager
 	pg                *postgres.Client
 	onActionRes       func(*pb.ActionResult)
 	onAlert           func(detection.Alert)
@@ -159,6 +161,7 @@ type Server struct {
 	maintenanceServer *MaintenanceServer
 	uebaServer        *UEBAServer
 	protectionServer  *ProtectionServer
+	updateManager     *UpdateManager
 }
 
 const agentOfflineTimeoutSeconds = 90
@@ -217,10 +220,45 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 
 	result := s.ingest.Process(ctx, event)
 
-	// Reputation lookups cost a quota and send the address to third parties,
-	// so they only concern the addresses behind alerts.
-	if result.Alerted() && result.Normalized != nil && result.Normalized.Network != nil {
-		s.queueThreatIntel(event.HostId, event.EventId, result.Normalized.Network.DstIP)
+	// Keep a bounded cache of recent processes per (host, pid) so network alerts
+	// can attach cmdline, parent and user even if the process exits quickly.
+	if s.alertEnrichment != nil && result.Normalized != nil && result.Normalized.Process != nil {
+		s.alertEnrichment.RecordProcess(event.HostId, result.Normalized.Process)
+	}
+
+	// Automated triage enrichment: attach cached process context, query RDAP/rDNS,
+	// queue IP reputation (which attaches clean and malicious results alike to the
+	// alert), and dispatch read-only inspect_pid on high/critical alerts with a PID.
+	if result.Alerted() && result.Normalized != nil {
+		var remoteIP string
+		var remotePort int
+		var pid int
+		if result.Normalized.Network != nil {
+			remoteIP = result.Normalized.Network.DstIP
+			remotePort = result.Normalized.Network.DstPort
+			pid = result.Normalized.Network.PID
+		} else if result.Normalized.Process != nil {
+			pid = result.Normalized.Process.PID
+		}
+		for _, alert := range result.Alerts {
+			if s.alertEnrichment != nil {
+				s.alertEnrichment.Ensure(alert.ID, event.EventId, alert.RuleID, remoteIP, remotePort, int(alert.Score))
+				if pid > 0 {
+					if snap, ok := s.alertEnrichment.LookupProcess(event.HostId, pid); ok {
+						s.alertEnrichment.AttachProcessContext(alert.ID, snap)
+					}
+				}
+				if remoteIP != "" {
+					s.queueRDAPLookup(alert.ID, remoteIP)
+				}
+			}
+			if remoteIP != "" {
+				s.queueThreatIntelWithAlert(event.HostId, event.EventId, alert.ID, remoteIP)
+			}
+			if pid > 0 {
+				s.queueAutoInspect(event.HostId, alert.ID, event.EventId, pid, alert.Severity)
+			}
+		}
 	}
 
 	if s.hashReputation != nil && result.Normalized != nil && !result.Duplicate {
@@ -505,6 +543,17 @@ func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.Hear
 
 func (s *Server) ReportActionResult(ctx context.Context, req *pb.ActionResult) (*pb.HeartbeatResponse, error) {
 	if req != nil {
+		if s.alertEnrichment != nil && strings.HasPrefix(req.ActionId, "inspect_") {
+			msg := string(req.Result)
+			if msg == "" {
+				msg = req.ErrorMessage
+			}
+			s.alertEnrichment.CompleteInspection(req.ActionId, req.Success, msg)
+			return &pb.HeartbeatResponse{
+				Success:   true,
+				Timestamp: time.Now().Unix(),
+			}, nil
+		}
 		log.Printf("Action result from agent: action_id=%s success=%v err=%q", req.ActionId, req.Success, req.ErrorMessage)
 		if s.onActionRes != nil {
 			s.onActionRes(req)

@@ -54,6 +54,12 @@ type IntegrationInfo struct {
 	Items       int    `json:"items,omitempty"`
 }
 
+func (p *SystemStatusProvider) InvalidateYaraCache() {
+	p.yaraMu.Lock()
+	p.yaraCachedAt = time.Time{}
+	p.yaraMu.Unlock()
+}
+
 func (p *SystemStatusProvider) yaraSummary() (winCount int, winSHA string, linuxCount int, linuxSHA string) {
 	p.yaraMu.Lock()
 	defer p.yaraMu.Unlock()

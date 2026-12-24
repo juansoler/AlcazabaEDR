@@ -436,7 +436,13 @@ func (m *MasterEngine) SetURLReputationEngine(rep URLReputationEvaluator) {
 	m.urlRep = rep
 }
 
+// ReloadSigmaRules hot-reloads the Sigma rule corpus from disk without
+// interrupting active event evaluation.
+func (m *MasterEngine) ReloadSigmaRules() error {
+	return m.sigmaEngine.LoadSigmaRules()
+}
+
 // SigmaRuleCount reports how many Sigma rules are loaded.
 func (m *MasterEngine) SigmaRuleCount() int {
-	return len(m.sigmaEngine.sigmaRules)
+	return m.sigmaEngine.RuleCount()
 }

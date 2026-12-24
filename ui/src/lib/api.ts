@@ -32,7 +32,7 @@ export async function apiFetchRelative(path: string, options: RequestInit = {}):
   return fetch(`/api/v1${path}`, { ...options, headers });
 }
 
-import type { Agent, AllowlistEntry, DashboardStats, HostGroup, IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus } from './types';
+import type { Agent, AllowlistEntry, DashboardStats, HostGroup, IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus, ThreatIntelSettings, ThreatIntelSettingsUpdate } from './types';
 
 export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
   const engines = (raw.detection_engines || raw.detectionEngines) as Record<string, unknown> | undefined;
@@ -411,5 +411,24 @@ export async function fetchEmailQuarantine() {
 export async function deleteEmailQuarantine(id: string) {
   const res = await apiFetch(`/email/quarantine/${encodeURIComponent(id)}`, { method: 'DELETE' });
   if (!res.ok) throw new Error(`Error eliminando correo (${res.status})`);
+  return res.json();
+}
+
+export async function fetchThreatIntelSettings(): Promise<ThreatIntelSettings> {
+  const res = await apiFetch('/settings/threat-intel');
+  if (!res.ok) throw new Error(`Error cargando configuración de API Keys (${res.status})`);
+  return res.json();
+}
+
+export async function updateThreatIntelSettings(payload: ThreatIntelSettingsUpdate): Promise<ThreatIntelSettings> {
+  const res = await apiFetch('/settings/threat-intel', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error guardando configuración (${res.status})`);
+  }
   return res.json();
 }

@@ -183,15 +183,28 @@ export function formatAlertForAI(alert: Alert): string {
       lines.push(`- **Score:** ${alert.score}/100`);
     }
     if (alert.scoreBreakdown) {
-      const sb = alert.scoreBreakdown;
-      lines.push(
-        `- **Desglose:** base=${sb.baseScore}, severidad=${sb.severityWeight}, comportamiento=${sb.behaviorWeight}, reputación=${sb.reputationWeight}, final=${sb.finalScore}`
-      );
-      if (sb.factors && sb.factors.length > 0) {
-        for (const factor of sb.factors) {
-          const desc = factor.description ? `: ${factor.description}` : '';
-          lines.push(`  - ${factor.name} (${Math.round(factor.weight * 100)}%)${desc}`);
-        }
+      const sb = alert.scoreBreakdown as unknown as Record<string, unknown>;
+      const base = sb.baseScore ?? sb.base_score;
+      const sev = sb.severityWeight ?? sb.severity_weight;
+      const beh = sb.behaviorWeight ?? sb.behavior_weight;
+      const rep = sb.reputationWeight ?? sb.reputation_weight;
+      const final = sb.finalScore ?? sb.final_score;
+      const parts: string[] = [];
+      if (base !== undefined) parts.push(`base=${base}`);
+      if (sev !== undefined) parts.push(`severidad=${sev}`);
+      if (beh !== undefined) parts.push(`comportamiento=${beh}`);
+      if (rep !== undefined) parts.push(`reputación=${rep}`);
+      if (final !== undefined) parts.push(`final=${final}`);
+      if (parts.length > 0) {
+        lines.push(`- **Desglose:** ${parts.join(', ')}`);
+      }
+      const factors = Array.isArray(sb.factors) ? sb.factors : [];
+      for (const factor of factors as Array<{ name?: string; weight?: number; description?: string }>) {
+        const w = typeof factor.weight === 'number'
+          ? (Math.abs(factor.weight) > 1 ? Math.round(factor.weight) : Math.round(factor.weight * 100))
+          : 0;
+        const desc = factor.description ? `: ${factor.description}` : '';
+        lines.push(`  - ${factor.name || 'factor'} (${w}%)${desc}`);
       }
     }
   }
@@ -223,8 +236,45 @@ export function formatAlertForAI(alert: Alert): string {
 
   if (alert.recommendedActions && alert.recommendedActions.length > 0) {
     lines.push('', '## Acciones Recomendadas por el EDR');
-    for (const action of alert.recommendedActions) {
-      lines.push(`- [${action.priority}] **${action.label}** (${action.type}): ${action.description}`);
+    for (const action of alert.recommendedActions as unknown[]) {
+      if (typeof action === 'string') {
+        lines.push(`- ${action}`);
+      } else if (action && typeof action === 'object') {
+        const a = action as Record<string, unknown>;
+        const priority = a.priority ?? 'recommended';
+        const label = a.label ?? a.action ?? a.type ?? 'Acción';
+        const type = a.type ?? '';
+        const desc = a.description ?? '';
+        const suffix = desc ? `: ${desc}` : '';
+        lines.push(`- [${priority}] **${label}**${type ? ` (${type})` : ''}${suffix}`);
+      }
+    }
+  }
+
+  if (alert.enrichment) {
+    const enr = alert.enrichment;
+    lines.push('', '## Enriquecimiento Automático (Auto-Triaje)');
+    if (enr.verdict_hint) {
+      lines.push(`- **Veredicto automático:** ${enr.verdict_hint} (score ajustado: ${enr.adjusted_score ?? enr.original_score ?? 'N/A'}/100)`);
+    }
+    if (enr.rdap) {
+      lines.push(`- **RDAP/WHOIS:** org=${enr.rdap.organization || 'N/A'}, net=${enr.rdap.network_name || 'N/A'}, country=${enr.rdap.country || 'N/A'}, cidr=${enr.rdap.cidr || 'N/A'}`);
+      if (enr.rdap.reverse_dns?.length) {
+        lines.push(`- **Reverse DNS (PTR):** ${enr.rdap.reverse_dns.join(', ')}`);
+      }
+    }
+    if (enr.ip_reputation) {
+      lines.push(`- **Reputación IP:** score=${enr.ip_reputation.score}, verdict=${enr.ip_reputation.verdict}, asn=${enr.ip_reputation.asn || 'N/A'} ${enr.ip_reputation.asn_name || ''}`.trim());
+    }
+    if (enr.process_inspect?.alive) {
+      lines.push(`- **Inspección PID (${enr.process_inspect.pid}):** cmdline=\`${enr.process_inspect.command_line || ''}\`, user=${enr.process_inspect.user || 'N/A'}, stdio_socket=${Boolean(enr.process_inspect.stdio_socket)}`);
+    } else if (enr.process_context?.command_line) {
+      lines.push(`- **Contexto de Proceso (${enr.process_context.pid}):** cmdline=\`${enr.process_context.command_line}\`, parent=${enr.process_context.parent_name || enr.process_context.parent_pid || 'N/A'}`);
+    }
+    if (enr.factors?.length) {
+      for (const f of enr.factors) {
+        lines.push(`  - ${f.name} (${f.delta >= 0 ? `+${f.delta}` : f.delta}): ${f.detail}`);
+      }
     }
   }
 

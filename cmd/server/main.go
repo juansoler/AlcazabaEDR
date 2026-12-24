@@ -208,15 +208,25 @@ func main() {
 	log.Printf("gRPC listener ready on %s (TLS: %v)", grpcAddr, tlsEnabled)
 
 	// Threat intel: asynchronous reputation lookups for the addresses behind
-	// alerts. It stays off until a source is configured, because every lookup
-	// sends the address to a third party and spends a quota.
-	threatIntelCfg := threatIntelConfigFromEnv()
-	var threatIntelWorker *enrichment.ThreatIntelWorker
-	if threatIntelCfg != nil {
-		threatIntelWorker = enrichment.NewThreatIntelWorker(enrichment.NewThreatIntelClient(threatIntelCfg))
+	// alerts. Always create the worker so API keys saved from the Admin Panel
+	// take effect immediately without restarting the server.
+	alertEnrichment := NewAlertEnrichmentStore()
+	threatIntelWorker := enrichment.NewThreatIntelWorker(nil)
+	tiSettings := NewThreatIntelSettingsManager(context.Background(), pgClient, func(updatedCfg *enrichment.ThreatIntelConfig) {
+		if len(updatedCfg.EnabledSources()) > 0 {
+			threatIntelWorker.SetQuerier(enrichment.NewThreatIntelClient(updatedCfg))
+			log.Printf("Threat intel enrichment reloaded for: %s", strings.Join(updatedCfg.EnabledSources(), ", "))
+		} else {
+			threatIntelWorker.SetQuerier(nil)
+			log.Println("Threat intel enrichment disabled (no source enabled)")
+		}
+	})
+	threatIntelCfg := tiSettings.BuildEnrichmentConfig()
+	if len(threatIntelCfg.EnabledSources()) > 0 {
+		threatIntelWorker.SetQuerier(enrichment.NewThreatIntelClient(threatIntelCfg))
 		log.Printf("Threat intel enrichment enabled for: %s", strings.Join(threatIntelCfg.EnabledSources(), ", "))
 	} else {
-		log.Println("Threat intel enrichment disabled (no source configured)")
+		log.Println("Threat intel enrichment waiting for API keys (configure in Admin Panel or env)")
 	}
 
 	knownHashes := detection.NewKnownHashStore()
@@ -254,6 +264,8 @@ func main() {
 		agents:          make(map[string]*AgentInfo),
 		eventPipeline:   eventPipeline,
 		threatIntel:     threatIntelWorker,
+		alertEnrichment: alertEnrichment,
+		tiSettings:      tiSettings,
 		knownHashes:     knownHashes,
 		pg:              pgClient,
 	}
@@ -483,6 +495,7 @@ func main() {
 	threatIntelCtx, cancelThreatIntel := context.WithCancel(context.Background())
 	defer cancelThreatIntel()
 	if threatIntelWorker != nil {
+		threatIntelWorker.SetResultHandler(server.handleThreatIntelResult)
 		threatIntelWorker.SetFindingHandler(server.handleThreatIntelFinding)
 		go threatIntelWorker.Start(threatIntelCtx)
 	}
@@ -603,6 +616,30 @@ func main() {
 		server.sysStatus.policyCount = 1
 	}
 
+	updateCtx, cancelUpdate := context.WithCancel(context.Background())
+	server.updateManager = NewUpdateManager(UpdateManagerConfig{
+		CurrentVersion:  version,
+		DetectionEngine: detectionEngine,
+		SysStatus:       server.sysStatus,
+		ThreatFox:       threatFoxClient,
+		URLFeeds:        urlFeeds,
+		WSHub:           wsHub,
+		OnSyncAgents: func(ctx context.Context) {
+			agentKey := deriveAgentAPIKey(apiKey)
+			for _, hostID := range streamManager.ConnectedHosts() {
+				actionID := fmt.Sprintf("rules_sync_%d", time.Now().UnixNano())
+				params := actionDispatchParams{
+					TargetID:   hostID,
+					TargetType: "host",
+					AlertID:    "management",
+					APIKey:     agentKey,
+				}
+				_, _ = responseServer.dispatchConfirmedAndWait(ctx, actionID, hostID, "update_rules", params, "Sync YARA rules after server signature reload", 10*time.Second)
+			}
+		},
+	})
+	server.updateManager.Start(updateCtx)
+
 	registerRoutes(router, server, chClient, streamManager, wsHub, responseServer, deployServer, fleetServer, apiKey, cfg.CORSOrigins, tlsEnabled)
 
 	go func() {
@@ -625,7 +662,8 @@ func main() {
 	// Flush the events still queued in memory.
 	stopWriter()
 	<-eventWriter.Done()
-	// Stop the async threat intel worker.
+	// Stop the async threat intel worker and update checker.
+	cancelUpdate()
 	cancelThreatIntel()
 	log.Println("Server stopped")
 }

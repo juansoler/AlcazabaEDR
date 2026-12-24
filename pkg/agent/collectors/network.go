@@ -23,6 +23,15 @@ type NetworkData struct {
 	PID           int       `json:"pid"`
 	ProcessName   string    `json:"process_name"`
 	ProcessPath   string    `json:"process_path"`
+	CommandLine   string    `json:"command_line,omitempty"`
+	ParentPID     int       `json:"parent_pid,omitempty"`
+	ParentName    string    `json:"parent_name,omitempty"`
+	ParentPath    string    `json:"parent_path,omitempty"`
+	User          string    `json:"user,omitempty"`
+	StdinSocket   bool      `json:"stdin_socket,omitempty"`
+	StdoutSocket  bool      `json:"stdout_socket,omitempty"`
+	StderrSocket  bool      `json:"stderr_socket,omitempty"`
+	StdioSocket   bool      `json:"stdio_socket,omitempty"`
 	FirstSeen     time.Time `json:"first_seen"`
 }
 
@@ -123,6 +132,20 @@ func (c *NetworkCollector) attachProcess(conn *NetworkData, lookup ProcessLookup
 	conn.ProcessName = "unknown"
 	if lookup == nil || conn.PID <= 0 {
 		return
+	}
+	if ctxLookup, ok := lookup.(ProcessContextLookup); ok {
+		if ctx, found := ctxLookup.LookupProcessContext(conn.PID); found {
+			conn.ProcessName = ctx.Name
+			conn.ProcessPath = ctx.Path
+			conn.CommandLine = ctx.CommandLine
+			conn.ParentPID = ctx.ParentPID
+			conn.ParentName = ctx.ParentName
+			conn.ParentPath = ctx.ParentPath
+			conn.User = ctx.User
+			conn.StdinSocket, conn.StdoutSocket, conn.StderrSocket = readStdioSockets(conn.PID)
+			conn.StdioSocket = conn.StdinSocket || conn.StdoutSocket || conn.StderrSocket
+			return
+		}
 	}
 	if name, path, ok := lookup.LookupProcess(conn.PID); ok {
 		conn.ProcessName = name

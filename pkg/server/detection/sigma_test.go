@@ -2,6 +2,7 @@ package detection
 
 import (
 	"context"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -385,5 +386,81 @@ func TestSigma_RuleFilesLoadAndMatch(t *testing.T) {
 		if !strings.Contains(alert.RuleID, "-") && alert.RuleID == "" {
 			t.Errorf("alert without a rule ID: %+v", alert)
 		}
+	}
+}
+
+// Standalone journalctl --rotate is routine log maintenance and must not fire
+// proc_creation_lnx_clear_syslog.yml (3fcc9b35-39e4-44c0-a2ad-9e82b6902b31).
+// Destructive vacuuming and syslog removal must still be detected.
+func TestSigma_ClearSyslogJournalctlRotate(t *testing.T) {
+	path := filepath.Join("..", "..", "..", "rules", "sigma", "linux", "process_creation", "proc_creation_lnx_clear_syslog.yml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read rule: %v", err)
+	}
+	engine := engineWith(t, parseRule(t, string(data)))
+
+	tests := []struct {
+		name      string
+		image     string
+		cmdLine   string
+		wantMatch bool
+	}{
+		{
+			name:      "standalone journalctl rotate is benign",
+			image:     "/usr/bin/journalctl",
+			cmdLine:   "journalctl --rotate",
+			wantMatch: false,
+		},
+		{
+			name:      "journalctl rotate with full path is benign",
+			image:     "/usr/bin/journalctl",
+			cmdLine:   "/usr/bin/journalctl --rotate",
+			wantMatch: false,
+		},
+		{
+			name:      "journalctl vacuum-time",
+			image:     "/usr/bin/journalctl",
+			cmdLine:   "journalctl --vacuum-time=1s",
+			wantMatch: true,
+		},
+		{
+			name:      "journalctl vacuum-size",
+			image:     "/usr/bin/journalctl",
+			cmdLine:   "journalctl --vacuum-size=1M",
+			wantMatch: true,
+		},
+		{
+			name:      "journalctl rotate and vacuum-time together",
+			image:     "/usr/bin/journalctl",
+			cmdLine:   "journalctl --rotate --vacuum-time=1s",
+			wantMatch: true,
+		},
+		{
+			name:      "journalctl rotate chained with vacuum",
+			image:     "/bin/sh",
+			cmdLine:   "journalctl --rotate && journalctl --vacuum-time=1s",
+			wantMatch: true,
+		},
+		{
+			name:      "rm syslog",
+			image:     "/usr/bin/rm",
+			cmdLine:   "rm -f /var/log/syslog",
+			wantMatch: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ev := processEvent(filepath.Base(tt.image), tt.image, tt.cmdLine, "/usr/sbin/cron")
+			alerts, err := engine.EvaluateEvent(context.Background(), ev, "linux")
+			if err != nil {
+				t.Fatalf("EvaluateEvent: %v", err)
+			}
+			gotMatch := len(alerts) > 0
+			if gotMatch != tt.wantMatch {
+				t.Errorf("%q: match = %v (alerts=%v), want %v", tt.cmdLine, gotMatch, alertIDs(alerts), tt.wantMatch)
+			}
+		})
 	}
 }

@@ -375,6 +375,108 @@ export interface Alert {
   scoreBreakdown?: ScoreBreakdown;
   recommendedActions?: RecommendedAction[];
   event?: SecurityEvent;
+  enrichment?: AlertEnrichment;
+}
+
+export interface AlertEnrichment {
+  alert_id: string;
+  rule_id?: string;
+  remote_ip?: string;
+  remote_port?: number;
+  original_score?: number;
+  adjusted_score?: number;
+  verdict_hint?: 'likely_fp' | 'needs_review' | 'likely_tp' | string;
+  factors?: Array<{ name: string; delta: number; detail: string }>;
+  ip_reputation?: {
+    ip: string;
+    score: number;
+    verdict: string;
+    country?: string;
+    asn?: string;
+    asn_name?: string;
+    scanner?: boolean;
+    common_service?: boolean;
+    known_clean?: boolean;
+    sources?: string[];
+  };
+  rdap?: {
+    ip: string;
+    network_name?: string;
+    organization?: string;
+    country?: string;
+    cidr?: string;
+    reverse_dns?: string[];
+    error?: string;
+  };
+  process_context?: {
+    pid: number;
+    name?: string;
+    path?: string;
+    command_line?: string;
+    parent_pid?: number;
+    parent_name?: string;
+    parent_path?: string;
+    user?: string;
+  };
+  process_inspect?: {
+    pid: number;
+    alive: boolean;
+    name?: string;
+    exe?: string;
+    deleted_exe?: boolean;
+    command_line?: string;
+    cwd?: string;
+    user?: string;
+    parent_pid?: number;
+    stdio_socket?: boolean;
+    stdin_socket?: boolean;
+    stdout_socket?: boolean;
+    stderr_socket?: boolean;
+    sha256?: string;
+    parent_chain?: Array<{ pid: number; name: string; exe?: string; command_line?: string }>;
+    fd_targets?: Record<string, string>;
+  };
+  updated_at?: string;
+}
+
+export interface ThreatIntelSettings {
+  abuseipdb_enabled: boolean;
+  abuseipdb_key_set: boolean;
+  abuseipdb_key_mask?: string;
+  greynoise_enabled: boolean;
+  greynoise_key_set: boolean;
+  greynoise_key_mask?: string;
+  alienvault_enabled: boolean;
+  alienvault_key_set: boolean;
+  alienvault_key_mask?: string;
+  virustotal_key_set: boolean;
+  virustotal_key_mask?: string;
+  abusech_key_set: boolean;
+  abusech_key_mask?: string;
+  rdap_enabled: boolean;
+  rdns_enabled: boolean;
+  auto_inspect_enabled: boolean;
+  storage_mode: 'postgres' | 'memory' | string;
+  enabled_sources: string[];
+}
+
+export interface ThreatIntelSettingsUpdate {
+  abuseipdb_api_key?: string;
+  abuseipdb_clear?: boolean;
+  abuseipdb_enabled?: boolean;
+  greynoise_api_key?: string;
+  greynoise_clear?: boolean;
+  greynoise_enabled?: boolean;
+  alienvault_enabled?: boolean;
+  alienvault_api_key?: string;
+  alienvault_clear?: boolean;
+  virustotal_api_key?: string;
+  virustotal_clear?: boolean;
+  abusech_auth_key?: string;
+  abusech_clear?: boolean;
+  rdap_enabled?: boolean;
+  rdns_enabled?: boolean;
+  auto_inspect_enabled?: boolean;
 }
 
 export interface ScoreBreakdown {
@@ -795,4 +897,30 @@ export interface QuarantinedEmailRecord {
   attachments?: EmailAttachmentFinding[];
   alert_id?: string;
   blocked_at: number;
+}
+
+export interface SystemUpdateStatus {
+  current_version: string;
+  latest_version: string;
+  update_available: boolean;
+  release_url: string;
+  release_notes: string;
+  published_at: string;
+  signatures_update_available: boolean;
+  latest_rules_sha: string;
+  latest_rules_message: string;
+  latest_rules_date: string;
+  latest_rules_url: string;
+  applied_rules_sha: string;
+  last_checked_at: string;
+  last_signatures_reload_at: string;
+  server_auto_update_configured: boolean;
+  rules_auto_update_configured: boolean;
+  updating: boolean;
+  reloading_signatures: boolean;
+  update_error: string;
+  check_error: string;
+  manual_command: string;
+  repo: string;
+  enabled: boolean;
 }

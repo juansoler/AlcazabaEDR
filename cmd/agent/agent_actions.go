@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"sentinel/pkg/agent/collectors"
 	"sentinel/pkg/agent/livequery"
 	"sentinel/pkg/agent/posture"
 	"sentinel/pkg/agent/sysmgmt"
@@ -104,6 +105,7 @@ var supportedActions = map[string]bool{
 	"set_policy":               true,
 	"sync_maintenance_windows": true,
 	"live_query":               true,
+	"inspect_pid":              true,
 	"posture_scan":             true,
 	"software_inventory":       true,
 	"system_resources":         true,
@@ -231,6 +233,25 @@ func executeAction(action *pb.Action) actionResult {
 		raw, err := json.Marshal(res)
 		if err != nil {
 			return actionFail("live_query encode failed: %v", err)
+		}
+		return actionResult{Success: true, Message: string(raw)}
+	case "inspect_pid":
+		pid, err := collectors.ParsePIDString(params.TargetID)
+		if err != nil {
+			if params.PID != "" {
+				pid, err = collectors.ParsePIDString(params.PID)
+			}
+		}
+		if err != nil {
+			return actionFail("inspect_pid invalid pid: %v", err)
+		}
+		info, err := collectors.InspectPID(pid)
+		if err != nil {
+			return actionFail("inspect_pid failed: %v", err)
+		}
+		raw, err := json.Marshal(info)
+		if err != nil {
+			return actionFail("inspect_pid encode failed: %v", err)
 		}
 		return actionResult{Success: true, Message: string(raw)}
 	case "posture_scan":

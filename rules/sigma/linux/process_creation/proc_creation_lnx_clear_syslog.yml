@@ -8,7 +8,7 @@ references:
     - https://www.virustotal.com/gui/file/54d60fd58d7fa3475fa123985bfc1594df26da25c1f5fbc7dfdba15876dd8ac5/behavior
 author: Max Altgelt (Nextron Systems), Roberto Rodriguez (Cyb3rWard0g), OTR (Open Threat Research), MSTIC
 date: 2021-10-15
-modified: 2025-10-15
+modified: 2026-12-24
 tags:
     - attack.defense-evasion
     - attack.t1070.002
@@ -79,7 +79,13 @@ detection:
     selection_unique_journalctl:
         CommandLine|contains:
             - 'journalctl --vacuum'
-            - 'journalctl --rotate' # archives current journal files and creates new empty ones
+    selection_unique_journalctl_rotate_vacuum:
+        # Rotating alone is routine maintenance (cron/logrotate); only alert
+        # when combined with vacuuming to purge archived journal logs.
+        CommandLine|contains|all:
+            - 'journalctl'
+            - '--rotate'
+            - '--vacuum'
     condition: (selection_file and 1 of selection_command_*) or 1 of selection_unique_*
 falsepositives:
     - Log rotation.

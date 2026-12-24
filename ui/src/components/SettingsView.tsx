@@ -1,6 +1,7 @@
 import {
   Info, RefreshCw, Download, ShieldAlert, ShieldCheck, Database, FileCheck2, KeyRound, CheckCircle2, XCircle, Eye
 } from 'lucide-react';
+import { ThreatIntelSettingsPanel } from '@/components/ThreatIntelSettingsPanel';
 import type { Alert, DashboardStats, PreventionMode, SystemStatus } from '@/lib/types';
 
 export function SettingsView({
@@ -276,6 +277,9 @@ export function SettingsView({
           </div>
         </div>
       </div>
+
+      {/* Admin Panel API Keys & Auto-Triage Configuration */}
+      <ThreatIntelSettingsPanel onSaved={onRefresh} />
 
       {/* APIs & External Integrations */}
       <div className="bg-slate-900 rounded-xl border border-slate-700 p-6">

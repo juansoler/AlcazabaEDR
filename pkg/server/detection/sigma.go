@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -141,6 +142,7 @@ func (d *SigmaDetection) UnmarshalYAML(value *yaml.Node) error {
 }
 
 type DetectionEngine struct {
+	mu            sync.RWMutex
 	sigmaRules    []SigmaRule
 	categoryIndex map[string][]int
 	enabled       bool
@@ -205,7 +207,8 @@ func NewDetectionEngine() *DetectionEngine {
 
 // LoadSigmaRules loads the built-in rules and every rule file under
 // rules/sigma, then compiles the conditions once. Compiling at load time
-// keeps the per-event path to matching only.
+// keeps the per-event path to matching only. It is safe to call again at
+// runtime to hot-reload rules without blocking ongoing evaluations.
 func (d *DetectionEngine) LoadSigmaRules() error {
 	rules := builtinSigmaRules()
 	for i := range rules {
@@ -219,47 +222,86 @@ func (d *DetectionEngine) LoadSigmaRules() error {
 		rules = append(rules, fileRules...)
 	}
 
-	d.sigmaRules = rules
-	d.compile()
-	d.lastCompile = time.Now()
+	skipped := compileRules(rules)
+	idx := buildCategoryIndex(rules)
 
-	loaded := len(rules) - d.skippedRules
+	d.mu.Lock()
+	d.sigmaRules = rules
+	d.skippedRules = skipped
+	d.categoryIndex = idx
+	d.lastCompile = time.Now()
+	d.mu.Unlock()
+
+	loaded := len(rules) - skipped
 	log.Printf("sigma: %d rules loaded from %s (%d skipped as unsupported)",
-		loaded, getSigmaRulesPath(), d.skippedRules)
+		loaded, getSigmaRulesPath(), skipped)
 	return nil
 }
 
-// compile parses every condition and rejects the rules that use constructs
-// this engine does not implement.
+// compile compiles the engine's current rules in place.
 func (d *DetectionEngine) compile() {
-	d.skippedRules = 0
-	for i := range d.sigmaRules {
-		rule := &d.sigmaRules[i]
+	d.mu.Lock()
+	d.skippedRules = compileRules(d.sigmaRules)
+	d.categoryIndex = buildCategoryIndex(d.sigmaRules)
+	d.mu.Unlock()
+}
+
+// compileRules parses every condition and rejects rules that use constructs
+// this engine does not implement, returning the number of skipped rules.
+func compileRules(rules []SigmaRule) int {
+	skipped := 0
+	for i := range rules {
+		rule := &rules[i]
 		rule.compileErr = nil
 
 		if rule.Detection.Condition == "" {
 			rule.compileErr = fmt.Errorf("rule has no condition")
-			d.skippedRules++
+			skipped++
 			continue
 		}
 		node, err := parseSigmaCondition(rule.Detection.Condition)
 		if err != nil {
 			rule.compileErr = err
-			d.skippedRules++
+			skipped++
 			continue
 		}
 		rule.condition = node
 
 		if err := validateSigmaSelectors(rule.Detection.Selectors); err != nil {
 			rule.compileErr = err
-			d.skippedRules++
+			skipped++
 			continue
 		}
 		if err := validateConditionSelectors(node, rule.Detection.Selectors); err != nil {
 			rule.compileErr = err
-			d.skippedRules++
+			skipped++
 		}
 	}
+	return skipped
+}
+
+func buildCategoryIndex(rules []SigmaRule) map[string][]int {
+	idx := make(map[string][]int, 8)
+	for i := range rules {
+		if rules[i].compileErr != nil {
+			continue
+		}
+		cat := strings.ToLower(rules[i].Log.Category)
+		idx[cat] = append(idx[cat], i)
+	}
+	return idx
+}
+
+func (d *DetectionEngine) RuleCount() int {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return len(d.sigmaRules)
+}
+
+func (d *DetectionEngine) LastCompile() time.Time {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.lastCompile
 }
 
 // validateConditionSelectors rejects a rule whose condition references a
@@ -399,15 +441,30 @@ func (d *DetectionEngine) loadSigmaRuleFromFile(filePath string) (*SigmaRule, er
 // source. A rule that fails to evaluate is skipped silently: it was already
 // reported at load time.
 func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]Alert, error) {
-	if !d.enabled || event == nil {
+	if !d.IsEnabled() || event == nil {
 		return nil, nil
 	}
 
 	eventData := d.eventToMap(event)
 	var alerts []Alert
 
-	for _, idx := range d.candidateRuleIndices(event.EventType) {
-		rule := &d.sigmaRules[idx]
+	d.mu.RLock()
+	rules := d.sigmaRules
+	idxMap := d.categoryIndex
+	d.mu.RUnlock()
+
+	if idxMap == nil {
+		d.mu.Lock()
+		if d.categoryIndex == nil {
+			d.categoryIndex = buildCategoryIndex(d.sigmaRules)
+		}
+		rules = d.sigmaRules
+		idxMap = d.categoryIndex
+		d.mu.Unlock()
+	}
+
+	for _, idx := range candidateRuleIndicesFromMap(idxMap, event.EventType) {
+		rule := &rules[idx]
 		if !d.matchesLogSource(rule, event, agentOS) {
 			continue
 		}
@@ -426,23 +483,7 @@ func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, ag
 	return alerts, nil
 }
 
-func (d *DetectionEngine) ensureCategoryIndex() {
-	if d.categoryIndex != nil {
-		return
-	}
-	idx := make(map[string][]int, 8)
-	for i := range d.sigmaRules {
-		if d.sigmaRules[i].compileErr != nil {
-			continue
-		}
-		cat := strings.ToLower(d.sigmaRules[i].Log.Category)
-		idx[cat] = append(idx[cat], i)
-	}
-	d.categoryIndex = idx
-}
-
-func (d *DetectionEngine) candidateRuleIndices(et pb.EventType) []int {
-	d.ensureCategoryIndex()
+func candidateRuleIndicesFromMap(idxMap map[string][]int, et pb.EventType) []int {
 	var cats []string
 	switch et {
 	case pb.EventType_EVENT_TYPE_PROCESS:
@@ -454,9 +495,9 @@ func (d *DetectionEngine) candidateRuleIndices(et pb.EventType) []int {
 	}
 	var out []int
 	for _, cat := range cats {
-		out = append(out, d.categoryIndex[cat]...)
+		out = append(out, idxMap[cat]...)
 	}
-	out = append(out, d.categoryIndex[""]...)
+	out = append(out, idxMap[""]...)
 	return out
 }
 
@@ -870,15 +911,20 @@ func addressOrRaw(ip string) string {
 }
 
 func (d *DetectionEngine) GetRuleStats() map[string]int {
+	d.mu.RLock()
+	rules := d.sigmaRules
+	skipped := d.skippedRules
+	d.mu.RUnlock()
+
 	stats := map[string]int{
-		"total_rules": len(d.sigmaRules),
-		"skipped":     d.skippedRules,
+		"total_rules": len(rules),
+		"skipped":     skipped,
 	}
 
 	severityCount := map[string]int{}
 	evaluable := 0
-	for i := range d.sigmaRules {
-		rule := &d.sigmaRules[i]
+	for i := range rules {
+		rule := &rules[i]
 		if rule.compileErr != nil {
 			continue
 		}
@@ -902,8 +948,18 @@ func (d *DetectionEngine) GetRuleStats() map[string]int {
 	return stats
 }
 
-func (d *DetectionEngine) Enable()  { d.enabled = true }
-func (d *DetectionEngine) Disable() { d.enabled = false }
+func (d *DetectionEngine) Enable() {
+	d.mu.Lock()
+	d.enabled = true
+	d.mu.Unlock()
+}
+func (d *DetectionEngine) Disable() {
+	d.mu.Lock()
+	d.enabled = false
+	d.mu.Unlock()
+}
 func (d *DetectionEngine) IsEnabled() bool {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
 	return d.enabled
 }

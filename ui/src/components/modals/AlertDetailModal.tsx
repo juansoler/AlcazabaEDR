@@ -762,15 +762,99 @@ function AlertDetailsContent({ alert }: { alert: Alert }) {
           {alert.scoreBreakdown && (
             <div className="mt-4 space-y-2">
               <h4 className="text-xs font-medium text-slate-400">Desglose del Score</h4>
-              {alert.scoreBreakdown.factors?.map((factor, i) => (
+              {alert.scoreBreakdown.factors?.map((factor, i) => {
+                const pct = Math.abs(factor.weight) > 1 ? Math.round(factor.weight) : Math.round(factor.weight * 100);
+                return (
                 <div key={i} className="flex items-center justify-between text-sm">
                   <span className="text-slate-300">{factor.name}</span>
                   <div className="flex items-center gap-2">
                     <div className="w-24 h-1.5 bg-slate-700 rounded-full overflow-hidden">
-                      <div className="h-full bg-emerald-500" style={{ width: `${factor.weight * 100}%` }} />
+                      <div className="h-full bg-emerald-500" style={{ width: `${Math.min(100, Math.max(0, pct))}%` }} />
                     </div>
-                    <span className="text-slate-400 w-8">{Math.round(factor.weight * 100)}%</span>
+                    <span className="text-slate-400 w-10 text-right">{pct}%</span>
                   </div>
+                </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Automated Enrichment / Auto-Triage */}
+      {alert.enrichment && (
+        <div className="bg-slate-800/50 border border-slate-700 rounded-lg p-4 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-sm font-medium text-slate-300">Auto-Triaje y Enriquecimiento</h3>
+            {alert.enrichment.verdict_hint && (
+              <span className={`text-xs px-2 py-0.5 rounded-full font-semibold ${
+                alert.enrichment.verdict_hint === 'likely_tp'
+                  ? 'bg-red-500/20 text-red-300 border border-red-500/40'
+                  : alert.enrichment.verdict_hint === 'likely_fp'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40'
+                  : 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+              }`}>
+                {alert.enrichment.verdict_hint === 'likely_tp'
+                  ? 'Probable TP'
+                  : alert.enrichment.verdict_hint === 'likely_fp'
+                  ? 'Probable FP'
+                  : 'Requiere revisión'}{' '}
+                ({alert.enrichment.adjusted_score ?? alert.enrichment.original_score}/100)
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+            {alert.enrichment.rdap && (
+              <div className="bg-slate-900/70 rounded-lg p-3 space-y-1">
+                <div className="text-slate-400 font-medium">RDAP / WHOIS y DNS</div>
+                <div><span className="text-slate-500">Organización:</span> <span className="text-slate-200">{alert.enrichment.rdap.organization || '—'}</span></div>
+                <div><span className="text-slate-500">Red / CIDR:</span> <span className="text-slate-200 font-mono">{alert.enrichment.rdap.network_name || '—'} {alert.enrichment.rdap.cidr ? `(${alert.enrichment.rdap.cidr})` : ''}</span></div>
+                <div><span className="text-slate-500">País:</span> <span className="text-slate-200">{alert.enrichment.rdap.country || '—'}</span></div>
+                {alert.enrichment.rdap.reverse_dns && alert.enrichment.rdap.reverse_dns.length > 0 && (
+                  <div><span className="text-slate-500">PTR:</span> <span className="text-cyan-300 font-mono">{alert.enrichment.rdap.reverse_dns.join(', ')}</span></div>
+                )}
+              </div>
+            )}
+
+            {alert.enrichment.ip_reputation && (
+              <div className="bg-slate-900/70 rounded-lg p-3 space-y-1">
+                <div className="text-slate-400 font-medium">Reputación IP</div>
+                <div><span className="text-slate-500">Score:</span> <span className="text-slate-200 font-mono">{alert.enrichment.ip_reputation.score}/100 ({alert.enrichment.ip_reputation.verdict})</span></div>
+                <div><span className="text-slate-500">ASN:</span> <span className="text-slate-200 font-mono">{alert.enrichment.ip_reputation.asn || '—'} {alert.enrichment.ip_reputation.asn_name || ''}</span></div>
+                {alert.enrichment.ip_reputation.sources && alert.enrichment.ip_reputation.sources.length > 0 && (
+                  <div><span className="text-slate-500">Fuentes:</span> <span className="text-slate-200">{alert.enrichment.ip_reputation.sources.join(', ')}</span></div>
+                )}
+              </div>
+            )}
+
+            {(alert.enrichment.process_inspect?.alive || alert.enrichment.process_context?.command_line) && (
+              <div className="bg-slate-900/70 rounded-lg p-3 space-y-1 md:col-span-2">
+                <div className="text-slate-400 font-medium">
+                  Contexto del Proceso (PID {alert.enrichment.process_inspect?.pid ?? alert.enrichment.process_context?.pid})
+                </div>
+                <div className="font-mono text-emerald-300 break-all">
+                  {alert.enrichment.process_inspect?.command_line || alert.enrichment.process_context?.command_line || '—'}
+                </div>
+                {alert.enrichment.process_inspect?.alive && (
+                  <div className="text-slate-400 flex flex-wrap gap-3 pt-1">
+                    <span>user: <strong className="text-slate-200">{alert.enrichment.process_inspect.user || '—'}</strong></span>
+                    <span>stdio_socket: <strong className={alert.enrichment.process_inspect.stdio_socket ? 'text-red-400' : 'text-emerald-400'}>{String(Boolean(alert.enrichment.process_inspect.stdio_socket))}</strong></span>
+                    {alert.enrichment.process_inspect.cwd && <span>cwd: <span className="font-mono text-slate-200">{alert.enrichment.process_inspect.cwd}</span></span>}
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
+
+          {alert.enrichment.factors && alert.enrichment.factors.length > 0 && (
+            <div className="space-y-1 pt-1">
+              {alert.enrichment.factors.map((f, i) => (
+                <div key={i} className="flex items-start justify-between gap-2 text-xs">
+                  <span className="text-slate-300">{f.detail}</span>
+                  <span className={`font-mono shrink-0 ${f.delta >= 0 ? 'text-red-400' : 'text-emerald-400'}`}>
+                    {f.delta >= 0 ? `+${f.delta}` : f.delta}
+                  </span>
                 </div>
               ))}
             </div>

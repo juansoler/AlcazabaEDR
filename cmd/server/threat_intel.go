@@ -44,10 +44,23 @@ func threatIntelConfigFromEnv() *enrichment.ThreatIntelConfig {
 // queueThreatIntel asks the reputation worker about the remote address of an
 // event that raised an alert.
 func (s *Server) queueThreatIntel(hostID, eventID, ip string) {
+	s.queueThreatIntelWithAlert(hostID, eventID, "", ip)
+}
+
+func (s *Server) queueThreatIntelWithAlert(hostID, eventID, alertID, ip string) {
 	if s.threatIntel == nil || !enrichment.IsPublicIP(ip) {
 		return
 	}
-	s.threatIntel.Queue(enrichment.Lookup{IP: ip, HostID: hostID, EventID: eventID})
+	s.threatIntel.Queue(enrichment.Lookup{IP: ip, HostID: hostID, EventID: eventID, AlertID: alertID})
+}
+
+// handleThreatIntelResult attaches every completed IP reputation lookup (clean or
+// malicious) to its originating alert for contextual triage and re-scoring.
+func (s *Server) handleThreatIntelResult(lookup enrichment.Lookup, reputation *enrichment.IPReputation) {
+	if s.alertEnrichment == nil || reputation == nil {
+		return
+	}
+	s.alertEnrichment.AttachIPReputation(lookup.AlertID, lookup.EventID, reputation)
 }
 
 // handleThreatIntelFinding turns a confirmed malicious address into an alert.

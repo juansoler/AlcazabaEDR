@@ -53,6 +53,24 @@ type ProcessLookup interface {
 	LookupProcess(pid int) (name, path string, ok bool)
 }
 
+// ProcessContext holds extended metadata resolved from the process snapshot.
+type ProcessContext struct {
+	Name        string
+	Path        string
+	CommandLine string
+	ParentPID   int
+	ParentName  string
+	ParentPath  string
+	User        string
+}
+
+// ProcessContextLookup is an optional extension of ProcessLookup that returns
+// command line, parent metadata and user when available.
+type ProcessContextLookup interface {
+	ProcessLookup
+	LookupProcessContext(pid int) (ProcessContext, bool)
+}
+
 // procKey identifies a process by PID and creation time so that a reused PID
 // is reported as a new process instead of being confused with the old one.
 type procKey struct {
@@ -231,6 +249,30 @@ func (c *ProcessCollector) LookupProcess(pid int) (name, path string, ok bool) {
 		return "", "", false
 	}
 	return p.Name, p.ExePath, true
+}
+
+// LookupProcessContext implements ProcessContextLookup from the most recent snapshot.
+func (c *ProcessCollector) LookupProcessContext(pid int) (ProcessContext, bool) {
+	if pid <= 0 {
+		return ProcessContext{}, false
+	}
+	c.mu.Lock()
+	p, found := c.snapshot[uint32(pid)]
+	if !found {
+		c.mu.Unlock()
+		return ProcessContext{}, false
+	}
+	parentName, parentPath := resolveParent(p, c.snapshot)
+	c.mu.Unlock()
+	return ProcessContext{
+		Name:        p.Name,
+		Path:        p.ExePath,
+		CommandLine: p.CommandLine,
+		ParentPID:   int(p.ParentProcessID),
+		ParentName:  parentName,
+		ParentPath:  parentPath,
+		User:        processUserForEntry(p),
+	}, true
 }
 
 func (c *ProcessCollector) setSnapshot(byPID map[uint32]ProcessEntry) {

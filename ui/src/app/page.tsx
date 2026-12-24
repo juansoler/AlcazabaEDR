@@ -4,11 +4,12 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, Activity, AlertTriangle, Server, History, Settings,
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
-  Package, Cpu, CalendarClock, Globe
+  Package, Cpu, CalendarClock, Globe, Download
 } from 'lucide-react';
 import type {
   ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats, HostGroup,
-  Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus
+  Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus,
+  SystemUpdateStatus
 } from '@/lib/types';
 import {
   apiFetch, getAlertsWebSocketUrl, normalizeAgent, normalizeAllowlist, normalizeEvent,
@@ -31,6 +32,7 @@ import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
 import { ConsoleModal } from '@/components/modals/ConsoleModal';
 import { EndpointManageModal } from '@/components/modals/EndpointManageModal';
+import { UpdateModal } from '@/components/modals/UpdateModal';
 
 export default function SentinelDashboard() {
   // Estado de navegación
@@ -40,6 +42,9 @@ export default function SentinelDashboard() {
   // Estado de datos
   const [stats, setStats] = useState<DashboardStats | null>(null);
   const [systemStatus, setSystemStatus] = useState<SystemStatus | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<SystemUpdateStatus | null>(null);
+  const [showUpdateModal, setShowUpdateModal] = useState(false);
+  const [dismissedUpdateBanner, setDismissedUpdateBanner] = useState(false);
   const [agents, setAgents] = useState<Agent[]>([]);
   const [groups, setGroups] = useState<HostGroup[]>([]);
   const [alerts, setAlerts] = useState<Alert[]>([]);
@@ -160,6 +165,15 @@ export default function SentinelDashboard() {
                 fetchQuarantine();
               } else if (kind === 'policy_updated') {
                 fetchSystemStatus();
+              } else if (kind === 'update_available') {
+                setDismissedUpdateBanner(false);
+                fetchUpdateStatus();
+                addNotification('Hay una nueva versión o actualización de firmas disponible', 'info');
+              } else if (kind === 'update_status' || kind === 'signatures_updated') {
+                fetchUpdateStatus();
+                if (kind === 'signatures_updated') {
+                  fetchSystemStatus();
+                }
               } else if (kind === 'fleet_job_updated') {
                 if (msg.payload.status === 'completed' || msg.payload.status === 'failed' || msg.payload.status === 'partial') {
                   addNotification(`Trabajo de software ${msg.payload.job_id}: ${msg.payload.status}`, msg.payload.status === 'completed' ? 'success' : 'warning');
@@ -192,6 +206,7 @@ export default function SentinelDashboard() {
       await Promise.all([
         fetchStats(),
         fetchSystemStatus(),
+        fetchUpdateStatus(),
         fetchAgents(),
         fetchGroups(),
         fetchAlerts(),
@@ -215,6 +230,46 @@ export default function SentinelDashboard() {
     } catch (error) {
       console.error('Error fetching system status:', error);
     }
+  };
+
+  const fetchUpdateStatus = async () => {
+    try {
+      const response = await apiFetch('/system/updates');
+      if (response.ok) {
+        const data: SystemUpdateStatus = await response.json();
+        setUpdateStatus(data);
+      }
+    } catch {
+      // ignore transient errors
+    }
+  };
+
+  const handleCheckUpdates = async () => {
+    const response = await apiFetch('/system/updates/check', { method: 'POST' });
+    if (response.ok) {
+      const data: SystemUpdateStatus = await response.json();
+      setUpdateStatus(data);
+      if (data.update_available || data.signatures_update_available) {
+        setDismissedUpdateBanner(false);
+      }
+    } else {
+      throw new Error('check failed');
+    }
+  };
+
+  const handleTriggerServerUpdate = async () => {
+    const response = await apiFetch('/system/update', { method: 'POST' });
+    const data = await response.json();
+    if (data.data) setUpdateStatus(data.data);
+    return data;
+  };
+
+  const handleUpdateSignatures = async () => {
+    const response = await apiFetch('/system/signatures/update', { method: 'POST' });
+    const data = await response.json();
+    if (data.data) setUpdateStatus(data.data);
+    await fetchSystemStatus();
+    return data;
   };
 
   const fetchStats = async () => {
@@ -790,6 +845,44 @@ export default function SentinelDashboard() {
 
         {/* Main Content */}
         <main className="flex-1 p-6 overflow-auto">
+          {/* Update / Signatures Banner */}
+          {updateStatus && (updateStatus.update_available || updateStatus.signatures_update_available) && !dismissedUpdateBanner && (
+            <div className="mb-4 px-4 py-3 rounded-xl bg-emerald-900/35 border border-emerald-600/60 flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-3 text-sm text-emerald-100">
+                <Download className="w-5 h-5 text-emerald-400 shrink-0" />
+                <div>
+                  <span className="font-semibold">
+                    {updateStatus.update_available
+                      ? `Nueva versión disponible: ${updateStatus.latest_version}`
+                      : 'Nuevas firmas y reglas disponibles'}
+                  </span>
+                  <span className="text-emerald-200/80 ml-2 text-xs">
+                    {updateStatus.update_available && updateStatus.signatures_update_available
+                      ? `Versión actual ${updateStatus.current_version} · También hay nuevas firmas (${updateStatus.latest_rules_sha}).`
+                      : updateStatus.update_available
+                      ? `Versión actual ${updateStatus.current_version}. Al actualizar el servidor, los agentes se auto-actualizan.`
+                      : `Commit ${updateStatus.latest_rules_sha}${updateStatus.latest_rules_message ? `: ${updateStatus.latest_rules_message}` : ''}`}
+                  </span>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => setShowUpdateModal(true)}
+                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                >
+                  Ver y actualizar
+                </button>
+                <button
+                  onClick={() => setDismissedUpdateBanner(true)}
+                  className="p-1 text-emerald-300/70 hover:text-white"
+                  title="Ocultar aviso"
+                >
+                  <XCircle className="w-4 h-4" />
+                </button>
+              </div>
+            </div>
+          )}
+
           {/* DASHBOARD */}
           {activeTab === 'dashboard' && (
             <DashboardView
@@ -971,6 +1064,17 @@ export default function SentinelDashboard() {
           onClose={() => setManageAgent(null)}
           onQuickAction={setPendingAction}
           onNotify={addNotification}
+        />
+      )}
+
+      {/* Update & Signatures Modal */}
+      {showUpdateModal && updateStatus && (
+        <UpdateModal
+          status={updateStatus}
+          onClose={() => setShowUpdateModal(false)}
+          onCheckNow={handleCheckUpdates}
+          onUpdateServer={handleTriggerServerUpdate}
+          onUpdateSignatures={handleUpdateSignatures}
         />
       )}
     </div>

@@ -3,6 +3,7 @@ package enrichment
 import (
 	"context"
 	"log"
+	"sync"
 	"sync/atomic"
 )
 
@@ -18,11 +19,16 @@ type Lookup struct {
 	IP      string
 	HostID  string
 	EventID string
+	AlertID string
 }
 
 // FindingHandler is invoked when reputation intelligence flags an address as
 // malicious. It runs on the worker goroutine and must not block for long.
 type FindingHandler func(lookup Lookup, reputation *IPReputation)
+
+// ResultHandler is invoked for every completed lookup (malicious or clean),
+// allowing the server to enrich the originating alert with ASN/reputation data.
+type ResultHandler func(lookup Lookup, reputation *IPReputation)
 
 // ThreatIntelWorkerStats aggregates the worker counters.
 type ThreatIntelWorkerStats struct {
@@ -36,13 +42,15 @@ type ThreatIntelWorkerStats struct {
 // reputation. It runs fully async: callers only enqueue, the worker paces the
 // lookups and reports malicious addresses through a handler.
 type ThreatIntelWorker struct {
-	querier  ReputationQuerier
-	queue    chan Lookup
-	handler  FindingHandler
-	lookups  atomic.Int64
-	findings atomic.Int64
-	errors   atomic.Int64
-	dropped  atomic.Int64
+	mu            sync.RWMutex
+	querier       ReputationQuerier
+	queue         chan Lookup
+	handler       FindingHandler
+	resultHandler ResultHandler
+	lookups       atomic.Int64
+	findings      atomic.Int64
+	errors        atomic.Int64
+	dropped       atomic.Int64
 }
 
 func NewThreatIntelWorker(querier ReputationQuerier) *ThreatIntelWorker {
@@ -52,10 +60,25 @@ func NewThreatIntelWorker(querier ReputationQuerier) *ThreatIntelWorker {
 	}
 }
 
+// SetQuerier hot-swaps the underlying reputation querier (for live settings reload).
+func (w *ThreatIntelWorker) SetQuerier(querier ReputationQuerier) {
+	w.mu.Lock()
+	w.querier = querier
+	w.mu.Unlock()
+}
+
 // SetFindingHandler registers the callback for confirmed malicious addresses.
-// It must be called before Start.
 func (w *ThreatIntelWorker) SetFindingHandler(handler FindingHandler) {
+	w.mu.Lock()
 	w.handler = handler
+	w.mu.Unlock()
+}
+
+// SetResultHandler registers the callback invoked for every completed lookup.
+func (w *ThreatIntelWorker) SetResultHandler(handler ResultHandler) {
+	w.mu.Lock()
+	w.resultHandler = handler
+	w.mu.Unlock()
 }
 
 // Queue adds a lookup. It never blocks: when the queue is full the lookup is
@@ -86,19 +109,46 @@ func (w *ThreatIntelWorker) Start(ctx context.Context) {
 }
 
 func (w *ThreatIntelWorker) process(ctx context.Context, lookup Lookup) {
+	w.mu.RLock()
+	querier := w.querier
+	w.mu.RUnlock()
+	if querier == nil {
+		return
+	}
+
 	w.lookups.Add(1)
 
-	reputation, err := w.querier.GetReputation(ctx, lookup.IP)
+	reputation, err := querier.GetReputation(ctx, lookup.IP)
 	if err != nil {
 		w.errors.Add(1)
 		return
 	}
-	if reputation == nil || reputation.Score < MaliciousScore {
+	if reputation == nil {
+		return
+	}
+
+	w.reportResult(lookup, reputation)
+
+	if reputation.Score < MaliciousScore {
 		return
 	}
 
 	w.findings.Add(1)
 	w.report(lookup, reputation)
+}
+
+func (w *ThreatIntelWorker) reportResult(lookup Lookup, reputation *IPReputation) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			log.Printf("threat intel: result handler panicked for %s: %v", lookup.IP, recovered)
+		}
+	}()
+	w.mu.RLock()
+	handler := w.resultHandler
+	w.mu.RUnlock()
+	if handler != nil {
+		handler(lookup, reputation)
+	}
 }
 
 // report invokes the handler. A panic in the enrichment path is logged instead
@@ -109,7 +159,10 @@ func (w *ThreatIntelWorker) report(lookup Lookup, reputation *IPReputation) {
 			log.Printf("threat intel: finding handler panicked for %s: %v", lookup.IP, recovered)
 		}
 	}()
-	if handler := w.handler; handler != nil {
+	w.mu.RLock()
+	handler := w.handler
+	w.mu.RUnlock()
+	if handler != nil {
 		handler(lookup, reputation)
 	}
 }

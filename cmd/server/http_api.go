@@ -47,6 +47,7 @@ type AlertResponse struct {
 	ScoreBreakdown     interface{}            `json:"scoreBreakdown,omitempty"`
 	RecommendedActions interface{}            `json:"recommendedActions,omitempty"`
 	JEV                interface{}            `json:"jev,omitempty"`
+	Enrichment         *AlertEnrichment       `json:"enrichment,omitempty"`
 }
 
 // toAlertResponse converts a storage AlertRecord to the UI-compatible response.
@@ -322,6 +323,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			resp := make([]AlertResponse, len(alerts))
 			for i, a := range alerts {
 				resp[i] = toAlertResponse(a)
+				if server != nil && server.alertEnrichment != nil {
+					resp[i].Enrichment = server.alertEnrichment.Get(a.AlertID)
+				}
 			}
 
 			c.JSON(http.StatusOK, gin.H{
@@ -704,6 +708,14 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		// Web & Email protection endpoints (URL feeds, custom blocklist, email/attachment inspection)
 		if server != nil && server.protectionServer != nil {
 			server.protectionServer.SetupRoutes(api)
+		}
+
+		// Admin panel threat intel API keys & enrichment settings (masked GET, hot-reload PUT)
+		registerThreatIntelSettingsRoutes(api, server)
+
+		// Server version & signature update checker + hot reload
+		if server != nil && server.updateManager != nil {
+			server.updateManager.SetupRoutes(api)
 		}
 	}
 
