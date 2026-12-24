@@ -4,9 +4,50 @@
 // la API key en todas las peticiones.
 // ============================================
 
-export const API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080/api/v1';
-export const WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:8080/api/v1/ws';
-export const API_KEY = process.env.NEXT_PUBLIC_API_KEY || '';
+export let API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080/api/v1';
+export let WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:8080/api/v1/ws';
+export let API_KEY = process.env.NEXT_PUBLIC_API_KEY || '';
+export let UI_VERSION = process.env.NEXT_PUBLIC_UI_VERSION || '';
+
+export interface RuntimeConfig {
+  apiUrl: string;
+  wsUrl: string;
+  apiKey: string;
+  version?: string;
+}
+
+let runtimeConfigPromise: Promise<RuntimeConfig> | null = null;
+
+/**
+ * Loads runtime config from the Next.js `/config` route once per page load so
+ * prebuilt GHCR images can use container environment variables instead of
+ * build-time NEXT_PUBLIC_* values.
+ */
+export function loadRuntimeConfig(): Promise<RuntimeConfig> {
+  if (typeof window === 'undefined') {
+    return Promise.resolve({ apiUrl: API_URL, wsUrl: WS_URL, apiKey: API_KEY, version: UI_VERSION });
+  }
+  if (!runtimeConfigPromise) {
+    runtimeConfigPromise = fetch('/config', { cache: 'no-store' })
+      .then(async (res) => {
+        if (!res.ok) {
+          throw new Error(`config HTTP ${res.status}`);
+        }
+        const cfg = (await res.json()) as Partial<RuntimeConfig>;
+        if (cfg.apiUrl) API_URL = cfg.apiUrl;
+        if (cfg.wsUrl) WS_URL = cfg.wsUrl;
+        if (typeof cfg.apiKey === 'string') API_KEY = cfg.apiKey;
+        if (typeof cfg.version === 'string' && cfg.version) UI_VERSION = cfg.version;
+        return { apiUrl: API_URL, wsUrl: WS_URL, apiKey: API_KEY, version: UI_VERSION };
+      })
+      .catch(() => ({ apiUrl: API_URL, wsUrl: WS_URL, apiKey: API_KEY, version: UI_VERSION }));
+  }
+  return runtimeConfigPromise;
+}
+
+export function getApiKey(): string {
+  return API_KEY;
+}
 
 export function getAlertsWebSocketUrl(): string {
   const base = WS_URL.replace(/\/$/, '');

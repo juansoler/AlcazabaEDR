@@ -12,7 +12,7 @@ import type {
   SystemUpdateStatus
 } from '@/lib/types';
 import {
-  apiFetch, getAlertsWebSocketUrl, normalizeAgent, normalizeAllowlist, normalizeEvent,
+  apiFetch, getAlertsWebSocketUrl, loadRuntimeConfig, normalizeAgent, normalizeAllowlist, normalizeEvent,
   normalizeQuarantine, normalizeStats, normalizeSystemStatus
 } from '@/lib/api';
 import { COLORS, SEVERITY_ORDER, formatActionFeedback } from '@/lib/utils';
@@ -78,21 +78,27 @@ export default function SentinelDashboard() {
   const [lastUpdate, setLastUpdate] = useState<Date | null>(null);
   const [isAutoRefreshing, setIsAutoRefreshing] = useState(true);
   const [mounted, setMounted] = useState(false);
+  const [configReady, setConfigReady] = useState(false);
 
   // ============================================
   // EFECTOS
   // ============================================
 
   useEffect(() => {
-    fetchAllData();
+    loadRuntimeConfig().finally(() => setConfigReady(true));
   }, []);
 
   useEffect(() => {
-    if (isAutoRefreshing) {
+    if (!configReady) return;
+    fetchAllData();
+  }, [configReady]);
+
+  useEffect(() => {
+    if (configReady && isAutoRefreshing) {
       const interval = setInterval(fetchAllData, 3000);
       return () => clearInterval(interval);
     }
-  }, [isAutoRefreshing]);
+  }, [configReady, isAutoRefreshing]);
 
   useEffect(() => {
     setMounted(true);
@@ -119,6 +125,7 @@ export default function SentinelDashboard() {
   };
 
   useEffect(() => {
+    if (!configReady) return;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let closed = false;
@@ -195,7 +202,7 @@ export default function SentinelDashboard() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
-  }, []);
+  }, [configReady]);
 
   // ============================================
   // FUNCIONES DE API

@@ -3,7 +3,7 @@ import {
   Rocket, Copy, Check, Terminal as TerminalIcon, Server,
   ShieldCheck, AlertTriangle, RefreshCw, Monitor, HardDrive
 } from 'lucide-react';
-import { apiFetch, API_KEY } from '@/lib/api';
+import { apiFetch, getApiKey } from '@/lib/api';
 import type { Agent } from '@/lib/types';
 
 interface DeployInfo {
@@ -16,7 +16,7 @@ interface DeployInfo {
 export function DeployView({ agents }: { agents: Agent[] }) {
   const [info, setInfo] = useState<DeployInfo | null>(null);
   const [serverHost, setServerHost] = useState('');
-  const [apiKey, setApiKey] = useState(API_KEY);
+  const [apiKey, setApiKey] = useState(getApiKey());
   const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
