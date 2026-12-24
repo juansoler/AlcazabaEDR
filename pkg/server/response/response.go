@@ -81,9 +81,9 @@ type AllowlistEntry struct {
 	// condición presente debe cumplirse además de la coincidencia del valor.
 	// Ej.: dominio + proceso evita que una tarea legítima (rclone -> S3)
 	// abra la puerta a cualquier otro proceso exfiltrando por ese dominio.
-	ProcessName string `json:"process_name,omitempty"`
-	ProcessPath string `json:"process_path,omitempty"`
-	SHA256      string `json:"sha256,omitempty"`
+	ProcessName   string `json:"process_name,omitempty"`
+	ProcessPath   string `json:"process_path,omitempty"`
+	SHA256        string `json:"sha256,omitempty"`
 	URLPrefix     string `json:"url_prefix,omitempty"`     // prefijo de URL (p. ej. bucket S3)
 	AccessKey     string `json:"access_key,omitempty"`     // access key ID presente en URL o línea de comandos
 	HostID        string `json:"host_id,omitempty"`        // "" = todos los endpoints

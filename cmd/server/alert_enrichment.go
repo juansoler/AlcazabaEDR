@@ -15,8 +15,8 @@ import (
 )
 
 const (
-	maxCachedProcesses  = 20_000
-	maxAlertEnrichments = 5_000
+	maxCachedProcesses    = 20_000
+	maxAlertEnrichments   = 5_000
 	maxPendingInspections = 2_000
 )
 
@@ -89,8 +89,8 @@ type AlertEnrichment struct {
 }
 
 type pendingInspect struct {
-	alertID string
-	eventID string
+	alertID  string
+	eventID  string
 	queuedAt time.Time
 }
 

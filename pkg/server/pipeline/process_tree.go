@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	maxTrackedHosts         = 256
-	maxTrackedProcsPerHost  = 2048
-	processTreeNodeTTL      = 30 * time.Minute
+	maxTrackedHosts        = 256
+	maxTrackedProcsPerHost = 2048
+	processTreeNodeTTL     = 30 * time.Minute
 )
 
 // ProcessNode stores observed telemetry for one live or recently seen PID on a host.

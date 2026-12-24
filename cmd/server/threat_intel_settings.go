@@ -37,23 +37,23 @@ type ThreatIntelSettings struct {
 // ThreatIntelSettingsResponse is the safe API view returned to the UI.
 // Secret API keys are NEVER returned raw; only masked previews and flags.
 type ThreatIntelSettingsResponse struct {
-	AbuseIPDBEnabled   bool   `json:"abuseipdb_enabled"`
-	AbuseIPDBKeySet    bool   `json:"abuseipdb_key_set"`
-	AbuseIPDBKeyMask   string `json:"abuseipdb_key_mask,omitempty"`
-	GreyNoiseEnabled   bool   `json:"greynoise_enabled"`
-	GreyNoiseKeySet    bool   `json:"greynoise_key_set"`
-	GreyNoiseKeyMask   string `json:"greynoise_key_mask,omitempty"`
-	AlienVaultEnabled  bool   `json:"alienvault_enabled"`
-	AlienVaultKeySet   bool   `json:"alienvault_key_set"`
-	AlienVaultKeyMask  string `json:"alienvault_key_mask,omitempty"`
-	VirusTotalKeySet   bool   `json:"virustotal_key_set"`
-	VirusTotalKeyMask  string `json:"virustotal_key_mask,omitempty"`
-	AbuseCHKeySet      bool   `json:"abusech_key_set"`
-	AbuseCHKeyMask     string `json:"abusech_key_mask,omitempty"`
-	RDAPEnabled        bool   `json:"rdap_enabled"`
-	RDNSEnabled        bool   `json:"rdns_enabled"`
-	AutoInspectEnabled bool   `json:"auto_inspect_enabled"`
-	StorageMode        string `json:"storage_mode"` // "postgres" | "memory"
+	AbuseIPDBEnabled   bool     `json:"abuseipdb_enabled"`
+	AbuseIPDBKeySet    bool     `json:"abuseipdb_key_set"`
+	AbuseIPDBKeyMask   string   `json:"abuseipdb_key_mask,omitempty"`
+	GreyNoiseEnabled   bool     `json:"greynoise_enabled"`
+	GreyNoiseKeySet    bool     `json:"greynoise_key_set"`
+	GreyNoiseKeyMask   string   `json:"greynoise_key_mask,omitempty"`
+	AlienVaultEnabled  bool     `json:"alienvault_enabled"`
+	AlienVaultKeySet   bool     `json:"alienvault_key_set"`
+	AlienVaultKeyMask  string   `json:"alienvault_key_mask,omitempty"`
+	VirusTotalKeySet   bool     `json:"virustotal_key_set"`
+	VirusTotalKeyMask  string   `json:"virustotal_key_mask,omitempty"`
+	AbuseCHKeySet      bool     `json:"abusech_key_set"`
+	AbuseCHKeyMask     string   `json:"abusech_key_mask,omitempty"`
+	RDAPEnabled        bool     `json:"rdap_enabled"`
+	RDNSEnabled        bool     `json:"rdns_enabled"`
+	AutoInspectEnabled bool     `json:"auto_inspect_enabled"`
+	StorageMode        string   `json:"storage_mode"` // "postgres" | "memory"
 	EnabledSources     []string `json:"enabled_sources"`
 }
 

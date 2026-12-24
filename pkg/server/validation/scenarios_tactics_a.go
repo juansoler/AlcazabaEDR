@@ -27,16 +27,16 @@ func DefaultValidationCorpus() []Scenario {
 func scenariosTacticsPartA() []Scenario {
 	ts := testBaseUnix
 	emailEnc, _ := common.EncodeEmailPayload(common.EmailAnalysisResult{
-		FilePath:   `C:\Users\alice\Downloads\urgente_factura.eml`,
-		From:       "soporte@paypa1-security-verify.invalid",
-		ReplyTo:    "collector@drop-mail.invalid",
-		Subject:    "Urgente: verificacion de cuenta bloqueada",
-		SPFStatus:  "fail",
+		FilePath:    `C:\Users\alice\Downloads\urgente_factura.eml`,
+		From:        "soporte@paypa1-security-verify.invalid",
+		ReplyTo:     "collector@drop-mail.invalid",
+		Subject:     "Urgente: verificacion de cuenta bloqueada",
+		SPFStatus:   "fail",
 		DMARCStatus: "fail",
-		Verdict:    "malicious",
-		Severity:   "critical",
-		RiskScore:  92,
-		Reasons:    []string{"SPF/DMARC fallidos", "Adjunto ejecutable con doble extension"},
+		Verdict:     "malicious",
+		Severity:    "critical",
+		RiskScore:   92,
+		Reasons:     []string{"SPF/DMARC fallidos", "Adjunto ejecutable con doble extension"},
 		Attachments: []common.AttachmentFinding{
 			{
 				Filename:  "Factura_2026.pdf.exe",

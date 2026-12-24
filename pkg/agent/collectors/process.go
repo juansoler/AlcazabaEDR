@@ -275,12 +275,6 @@ func (c *ProcessCollector) LookupProcessContext(pid int) (ProcessContext, bool) 
 	}, true
 }
 
-func (c *ProcessCollector) setSnapshot(byPID map[uint32]ProcessEntry) {
-	c.mu.Lock()
-	c.snapshot = byPID
-	c.mu.Unlock()
-}
-
 // resolveParent returns the parent's name and image path. The OS only gives
 // us a parent PID, and PIDs are recycled: if the candidate parent is younger
 // than the child, the original parent already exited and the PID belongs to
