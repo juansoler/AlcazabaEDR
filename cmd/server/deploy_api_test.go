@@ -74,13 +74,20 @@ func TestLinuxScriptRenders(t *testing.T) {
 		`GRPC_ADDR="192.168.1.5:50051"`,
 		`TLS_ON=true`,
 		`/api/v1/deploy/download/linux`,
+		`mktemp "$INSTALL_DIR/sentinel-agent.XXXXXX"`,
+		`chmod 0755 "$TMP_BIN"`,
+		`mv -f "$TMP_BIN" "$INSTALL_DIR/sentinel-agent"`,
 		`sentinel-agent.service`,
-		`systemctl enable --now sentinel-agent`,
+		`systemctl enable sentinel-agent`,
+		`systemctl restart sentinel-agent`,
 	}
 	for _, want := range checks {
 		if !strings.Contains(out, want) {
 			t.Errorf("linux script missing %q", want)
 		}
+	}
+	if strings.Contains(out, `-o "$INSTALL_DIR/sentinel-agent"`) {
+		t.Error(`linux script must not download directly to "$INSTALL_DIR/sentinel-agent" (causes ETXTBSY on upgrade)`)
 	}
 }
 
@@ -110,13 +117,18 @@ func TestLinuxScriptVerifiesChecksum(t *testing.T) {
 	out := renderToString(t, linuxInstallScript, true)
 	for _, want := range []string{
 		`EXPECTED_SHA256="` + strings.Repeat("0", 64) + `"`,
-		`ACTUAL_SHA256=$(sha256sum "$INSTALL_DIR/sentinel-agent" | awk '{print $1}')`,
+		`ACTUAL_SHA256=$(sha256sum "$TMP_BIN" | awk '{print $1}')`,
 		`if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then`,
 		`exit 1`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("linux script missing checksum verification: %q", want)
 		}
+	}
+	sumIdx := strings.Index(out, `sha256sum "$TMP_BIN"`)
+	mvIdx := strings.Index(out, `mv -f "$TMP_BIN" "$INSTALL_DIR/sentinel-agent"`)
+	if sumIdx == -1 || mvIdx == -1 || sumIdx >= mvIdx {
+		t.Errorf("linux script must verify checksum of $TMP_BIN before moving it into place (sumIdx=%d, mvIdx=%d)", sumIdx, mvIdx)
 	}
 }
 

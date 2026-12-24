@@ -100,7 +100,8 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now sentinel-agent
+systemctl enable sentinel-agent
+systemctl restart sentinel-agent
 
 echo "[+] Sentinel EDR Agent (${VERSION}) instalado y activo en systemd."
 echo "    Estado: systemctl status sentinel-agent"

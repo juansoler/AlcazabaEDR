@@ -409,19 +409,22 @@ fi
 mkdir -p "$INSTALL_DIR" "$CERT_DIR"
 echo "[1/5] Install directory: $INSTALL_DIR"
 
-# 2. Download agent binary
+# 2. Download agent binary to a temporary file (avoids ETXTBSY on in-place upgrades)
 echo "[2/5] Downloading agent..."
-curl -fsSL -H "X-API-Key: $API_KEY" "$SERVER/api/v1/deploy/download/linux" -o "$INSTALL_DIR/sentinel-agent"
-chmod +x "$INSTALL_DIR/sentinel-agent"
+TMP_BIN=$(mktemp "$INSTALL_DIR/sentinel-agent.XXXXXX")
+trap 'rm -f "$TMP_BIN"' EXIT
+curl -fsSL -H "X-API-Key: $API_KEY" "$SERVER/api/v1/deploy/download/linux" -o "$TMP_BIN"
 
 # 2b. Verify the downloaded binary against the SHA256 published by the server
 echo "[2b/5] Verifying agent binary checksum..."
 EXPECTED_SHA256="{{.Checksums.Binaries.Linux.SHA256}}"
-ACTUAL_SHA256=$(sha256sum "$INSTALL_DIR/sentinel-agent" | awk '{print $1}')
+ACTUAL_SHA256=$(sha256sum "$TMP_BIN" | awk '{print $1}')
 if [ "$ACTUAL_SHA256" != "$EXPECTED_SHA256" ]; then
     echo "ERROR: agent binary checksum mismatch for linux. Expected $EXPECTED_SHA256, got $ACTUAL_SHA256." >&2
     exit 1
 fi
+chmod 0755 "$TMP_BIN"
+mv -f "$TMP_BIN" "$INSTALL_DIR/sentinel-agent"
 echo "[2b/5] Checksum OK"
 
 # 3. Download certificates (mTLS)
@@ -460,10 +463,11 @@ WantedBy=multi-user.target
 EOF
 chmod 600 /etc/systemd/system/sentinel-agent.service
 
-# 5. Enable and start
+# 5. Enable and start (or restart on upgrade)
 echo "[5/5] Starting service..."
 systemctl daemon-reload
-systemctl enable --now sentinel-agent
+systemctl enable sentinel-agent
+systemctl restart sentinel-agent
 
 sleep 2
 if systemctl is-active --quiet sentinel-agent; then
