@@ -1,0 +1,44 @@
+# Production override: pulls prebuilt server images from GHCR and enables
+# 1-click updates from the dashboard via Watchtower HTTP API.
+#
+# Usage:
+#   1. Set SENTINEL_UPDATE_WEBHOOK_TOKEN in .env (e.g. openssl rand -hex 24)
+#   2. docker compose -f docker-compose.yml -f docker-compose.ghcr.yml up -d
+#
+# Notes:
+#   - Only the `watchtower` container mounts /var/run/docker.sock (never `server`).
+#   - Watchtower is NOT exposed on any host port; it listens only on the internal
+#     Docker network and requires the Bearer token.
+#   - Periodic auto-restarts are disabled by default: updates happen only when
+#     you click "Actualizar servidor ahora" in the dashboard.
+#   - The `server` image includes /rules so Sigma & YARA rules update with the image.
+#   - Connected agents auto-update automatically once the new server is up.
+
+services:
+  server:
+    image: ghcr.io/juansoler/alcazabaedr-server:${SENTINEL_IMAGE_TAG:-latest}
+    build: !reset null
+    environment:
+      SENTINEL_SERVER_UPDATE_WEBHOOK: http://watchtower:8080/v1/update
+      SENTINEL_UPDATE_WEBHOOK_TOKEN: ${SENTINEL_UPDATE_WEBHOOK_TOKEN:?Set SENTINEL_UPDATE_WEBHOOK_TOKEN in .env}
+      SENTINEL_UPDATE_INTERVAL: ${SENTINEL_UPDATE_INTERVAL:-5m}
+    volumes: !override
+      - ./certs:/certs:ro
+      - server_data:/data
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+
+  watchtower:
+    image: containrrr/watchtower:1.7.1
+    restart: unless-stopped
+    environment:
+      WATCHTOWER_HTTP_API_UPDATE: "true"
+      WATCHTOWER_HTTP_API_TOKEN: ${SENTINEL_UPDATE_WEBHOOK_TOKEN:?Set SENTINEL_UPDATE_WEBHOOK_TOKEN in .env}
+      WATCHTOWER_HTTP_API_PERIODIC_POLLS: "false"
+      WATCHTOWER_LABEL_ENABLE: "true"
+      WATCHTOWER_CLEANUP: "true"
+      WATCHTOWER_INCLUDE_RESTARTING: "true"
+      DOCKER_API_VERSION: "1.44"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+    command: ["--http-api-update"]

@@ -34,8 +34,9 @@ RUN apk add --no-cache ca-certificates
 
 COPY --from=builder /server /server
 COPY --from=builder /deploy /deploy
+COPY rules/ /rules/
 
-RUN mkdir -p /rules /certs
+RUN mkdir -p /certs
 
 ENV DEPLOY_DIR=/deploy
 

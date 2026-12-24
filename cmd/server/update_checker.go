@@ -24,7 +24,7 @@ import (
 const (
 	defaultUpdateRepo     = "juansoler/AlcazabaEDR"
 	defaultUpdateAPIBase  = "https://api.github.com"
-	defaultUpdateInterval = 30 * time.Minute
+	defaultUpdateInterval = 5 * time.Minute
 	maxReleaseNotesLen    = 2000
 )
 
@@ -139,7 +139,7 @@ func NewUpdateManager(cfg UpdateManagerConfig) *UpdateManager {
 	rulesWebhook := strings.TrimSpace(os.Getenv("SENTINEL_SIGNATURES_UPDATE_WEBHOOK"))
 	rulesScript := strings.TrimSpace(os.Getenv("SENTINEL_RULES_UPDATE_SCRIPT"))
 
-	manualCmd := fmt.Sprintf("cd ~/sentinel-edr && git pull --ff-only && docker compose up -d --build")
+	manualCmd := "if [ -d /opt/alcazaba-edr/.git ]; then cd /opt/alcazaba-edr; else cd ~/sentinel-edr; fi && git pull --ff-only && docker compose up -d --build"
 
 	return &UpdateManager{
 		httpClient:      client,

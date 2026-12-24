@@ -706,9 +706,25 @@ export default function SentinelDashboard() {
           <div>
             <div className="flex items-center gap-2">
               <h1 className="text-xl font-bold text-white">Sentinel EDR</h1>
-              <span className="px-2 py-0.5 text-xs font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 rounded">
+              <button
+                onClick={() => {
+                  if (!updateStatus) {
+                    fetchUpdateStatus();
+                  }
+                  setShowUpdateModal(true);
+                }}
+                title="Comprobar actualizaciones y firmas"
+                className={`px-2 py-0.5 text-xs font-mono border rounded transition-colors flex items-center gap-1.5 ${
+                  updateStatus && (updateStatus.update_available || updateStatus.signatures_update_available)
+                    ? 'bg-emerald-500/30 text-emerald-200 border-emerald-400/60 hover:bg-emerald-500/40'
+                    : 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30 hover:bg-emerald-500/30'
+                }`}
+              >
                 {systemStatus?.serverVersion || stats?.serverVersion || process.env.NEXT_PUBLIC_UI_VERSION || 'dev'}
-              </span>
+                {updateStatus && (updateStatus.update_available || updateStatus.signatures_update_available) && (
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-300 animate-pulse" />
+                )}
+              </button>
               <span className={`px-2 py-0.5 text-[11px] rounded-full border ${
                 wsConnected
                   ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
