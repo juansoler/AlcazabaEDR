@@ -62,6 +62,7 @@ type ActionParameters struct {
 	Packages         []string                        `json:"packages,omitempty"`
 	MaintenanceSync  *common.MaintenanceSyncPayload  `json:"maintenance_sync,omitempty"`
 	URLBlocklistSync *common.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
+	VPatchSync       *common.VirtualPatchSyncPayload `json:"vpatch_sync,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -104,6 +105,8 @@ var supportedActions = map[string]bool{
 	"delete_quarantine":        true,
 	"set_policy":               true,
 	"sync_maintenance_windows": true,
+	"sync_vpatch_rules":        true,
+	"vpatch_status":            true,
 	"live_query":               true,
 	"inspect_pid":              true,
 	"posture_scan":             true,
@@ -137,7 +140,7 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 	params.TargetID = strings.TrimSpace(params.TargetID)
 	if params.TargetID == "" {
 		switch kind {
-		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "live_query", "posture_scan", "software_inventory",
+		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "sync_vpatch_rules", "vpatch_status", "live_query", "posture_scan", "software_inventory",
 			"system_resources", "software_install", "software_update", "software_uninstall",
 			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control":
 			params.TargetID = globalState.HostID()
@@ -189,6 +192,10 @@ func executeAction(action *pb.Action) actionResult {
 		return unblockDomainOrURL(params.TargetID)
 	case "sync_url_blocklist":
 		return syncURLBlocklistAction(params.URLBlocklistSync)
+	case "sync_vpatch_rules":
+		return applyVPatchSync(params.VPatchSync)
+	case "vpatch_status":
+		return getVPatchStatus()
 	case "allow":
 		return addToAllowlist(params.TargetID)
 	case "isolate":

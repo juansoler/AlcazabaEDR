@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -36,6 +37,7 @@ import (
 	"sentinel/pkg/server/response"
 	"sentinel/pkg/server/storage"
 	"sentinel/pkg/server/storage/postgres"
+	"sentinel/pkg/server/vpatch"
 )
 
 func loadServerTLSConfig(certsDir string) (*tls.Config, error) {
@@ -212,7 +214,8 @@ func main() {
 	// take effect immediately without restarting the server.
 	alertEnrichment := NewAlertEnrichmentStore()
 	threatIntelWorker := enrichment.NewThreatIntelWorker(nil)
-	tiSettings := NewThreatIntelSettingsManager(context.Background(), pgClient, func(updatedCfg *enrichment.ThreatIntelConfig) {
+	var tiSettings *ThreatIntelSettingsManager
+	tiSettings = NewThreatIntelSettingsManager(context.Background(), pgClient, func(updatedCfg *enrichment.ThreatIntelConfig) {
 		if len(updatedCfg.EnabledSources()) > 0 {
 			threatIntelWorker.SetQuerier(enrichment.NewThreatIntelClient(updatedCfg))
 			log.Printf("Threat intel enrichment reloaded for: %s", strings.Join(updatedCfg.EnabledSources(), ", "))
@@ -220,7 +223,11 @@ func main() {
 			threatIntelWorker.SetQuerier(nil)
 			log.Println("Threat intel enrichment disabled (no source enabled)")
 		}
+		if tiSettings != nil {
+			urlFeeds.SetURLhausAuthKey(tiSettings.AbuseCHAuthKey())
+		}
 	})
+	urlFeeds.SetURLhausAuthKey(tiSettings.AbuseCHAuthKey())
 	threatIntelCfg := tiSettings.BuildEnrichmentConfig()
 	if len(threatIntelCfg.EnabledSources()) > 0 {
 		threatIntelWorker.SetQuerier(enrichment.NewThreatIntelClient(threatIntelCfg))
@@ -348,6 +355,9 @@ func main() {
 	// Alerts are persisted before they are broadcast; every event goes
 	// through the single ingest path.
 	onAlertFn := func(alert detection.Alert) {
+		if server.vpatchServer != nil {
+			server.vpatchServer.RecordFromAlert(alert)
+		}
 		autoContained := responseServer.EvaluateAutoPrevention(alert)
 		if notifier != nil && (strings.EqualFold(alert.Severity, "high") || strings.EqualFold(alert.Severity, "critical")) {
 			subject := fmt.Sprintf("[Sentinel %s] %s on %s", strings.ToUpper(alert.Severity), alert.RuleTitle, alert.HostID)
@@ -431,6 +441,10 @@ func main() {
 		SequenceCorrelator: pipeline.NewSequenceCorrelator(),
 		UEBA:               uebaEngine,
 		IsInMaintenanceWindow: func(hostID, processPath string, ts time.Time) bool {
+			if processPath == "host_summary" {
+				_, ok := maintenanceMgr.MatchActiveForHost(hostID, ts, 0, 0)
+				return ok
+			}
 			_, ok := maintenanceMgr.MatchForHost(common.WindowMatchInput{
 				HostID:      hostID,
 				ProcessPath: processPath,
@@ -548,7 +562,74 @@ func main() {
 	fleetServer := NewFleetServer(fleetMgr, server, responseServer, wsHub, apiKey)
 	responseServer.onFleetActionResult = fleetServer.HandleActionResult
 	responseServer.onInventoryCollected = fleetServer.RecordInventoryAndEvaluate
-	server.onHeartbeat = fleetMgr.RecordResourceSample
+	server.onHeartbeat = func(hostID string, status map[string]string) {
+		fleetMgr.RecordResourceSample(hostID, status)
+
+		readRaw, hasRead := status["disk_read_mbps"]
+		writeRaw, hasWrite := status["disk_write_mbps"]
+		if !hasRead && !hasWrite {
+			return
+		}
+		readMBps := -1.0
+		if hasRead && readRaw != "" {
+			if v, err := strconv.ParseFloat(readRaw, 64); err == nil {
+				readMBps = v
+			}
+		}
+		writeMBps := -1.0
+		if hasWrite && writeRaw != "" {
+			if v, err := strconv.ParseFloat(writeRaw, 64); err == nil {
+				writeMBps = v
+			}
+		}
+		now := time.Now()
+		findings := uebaEngine.ObserveHostDiskIO(hostID, now, readMBps, writeMBps)
+		if len(findings) == 0 {
+			return
+		}
+		var alerts []detection.Alert
+		for _, f := range findings {
+			if _, ok := maintenanceMgr.MatchActiveForHost(f.HostID, now, 0, f.Value); ok {
+				continue
+			}
+			alerts = append(alerts, detection.Alert{
+				ID:          fmt.Sprintf("ueba_%s_%s_%d", f.MetricName, f.HostID, now.UnixNano()),
+				RuleID:      "ueba/hourly_resource_anomaly",
+				RuleTitle:   fmt.Sprintf("UEBA: Anomalía horaria de %s", f.MetricName),
+				Severity:    "high",
+				Description: fmt.Sprintf("Consumo anómalo de %s (%.1f MB/s vs media %.1f ± %.1f a las %02d:00h).", f.MetricName, f.Value, f.Mean, f.StdDev, f.HourOfDay),
+				HostID:      f.HostID,
+				EventID:     fmt.Sprintf("hb_disk_%d", now.UnixNano()),
+				Timestamp:   now,
+				EventData: map[string]interface{}{
+					"metric":      f.MetricName,
+					"value":       f.Value,
+					"mean":        f.Mean,
+					"std_dev":     f.StdDev,
+					"threshold":   f.Threshold,
+					"hour_of_day": f.HourOfDay,
+					"is_weekend":  f.IsWeekend,
+				},
+				Category:        "ueba",
+				Tags:            []string{"ueba", "baseline_anomaly"},
+				Status:          "new",
+				Score:           75,
+				DetectionMethod: "ueba",
+				DetectionType:   "behavioral_baseline",
+				Engine:          "ueba_engine",
+				EngineVersion:   "1",
+				Source:          "pipeline",
+			})
+		}
+		if len(alerts) > 0 {
+			published := alertService.PublishAll(context.Background(), alerts)
+			if onAlertFn != nil {
+				for _, a := range published {
+					go onAlertFn(a)
+				}
+			}
+		}
+	}
 
 	protectionServer := NewProtectionServer(urlFeeds, server, responseServer, streamManager, wsHub, "data")
 	protectionServer.urlRep = urlRepEngine
@@ -588,10 +669,17 @@ func main() {
 		}()
 	}
 
+	vpatchMgr := vpatch.NewManager("data")
+	kevClient := vpatch.NewKEVClient("data", "", nil)
+	vpatchServer := NewVPatchServer(vpatchMgr, kevClient, fleetMgr, streamManager, wsHub)
+	server.vpatchServer = vpatchServer
+	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
+
 	server.onStreamConnected = func(hostID string) {
 		fleetServer.DispatchQueuedJobsForHost(hostID)
 		maintenanceServer.SyncHost(hostID)
 		protectionServer.SyncHost(hostID)
+		_ = vpatchServer.SyncHost(hostID)
 	}
 
 	server.sysStatus = &SystemStatusProvider{
@@ -603,6 +691,8 @@ func main() {
 		urlFeeds:              urlFeeds,
 		urlRep:                urlRepEngine,
 		emailQuarantineCount:  protectionServer.EmailQuarantineCount,
+		vpatchMgr:             vpatchMgr,
+		kevClient:             kevClient,
 		threatIntelCfg:        threatIntelCfg,
 		smtpEnabled:           notifier != nil,
 		smtpHost:              strings.TrimSpace(os.Getenv("SMTP_HOST")),

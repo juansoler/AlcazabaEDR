@@ -186,18 +186,25 @@ func TestResourceHistoryRingBuffer(t *testing.T) {
 	mgr := NewManager(t.TempDir())
 	for i := 0; i < 70; i++ {
 		mgr.RecordResourceSample("host-1", map[string]string{
-			"cpu_percent":   "12.5",
-			"mem_percent":   "50.0",
-			"mem_used_mb":   "4096",
-			"mem_total_mb":  "8192",
-			"disk_percent":  "40.0",
-			"disk_used_gb":  "100.0",
-			"disk_total_gb": "250.0",
-			"proc_count":    "120",
+			"cpu_percent":     "12.5",
+			"mem_percent":     "50.0",
+			"mem_used_mb":     "4096",
+			"mem_total_mb":    "8192",
+			"disk_percent":    "40.0",
+			"disk_used_gb":    "100.0",
+			"disk_total_gb":   "250.0",
+			"disk_io_percent": "18.4",
+			"disk_read_mbps":  "12.2",
+			"disk_write_mbps": "4.8",
+			"proc_count":      "120",
 		})
 	}
 	hist := mgr.GetResourceHistory("host-1")
 	if len(hist) != 60 {
 		t.Fatalf("expected ring buffer capped at 60, got %d", len(hist))
+	}
+	last := hist[len(hist)-1]
+	if last.DiskIOPercent != 18.4 || last.DiskReadMBps != 12.2 || last.DiskWriteMBps != 4.8 {
+		t.Fatalf("unexpected disk IO sample: %+v", last)
 	}
 }

@@ -84,8 +84,11 @@ export function FleetResourcesView({
   const avgDisk = onlineAgents.length > 0
     ? onlineAgents.reduce((s, a) => s + (a.diskPercent ?? 0), 0) / onlineAgents.length
     : 0;
+  const avgDiskIo = onlineAgents.length > 0
+    ? onlineAgents.reduce((s, a) => s + (a.diskIoPercent ?? 0), 0) / onlineAgents.length
+    : 0;
   const overloadedCount = agents.filter(a =>
-    (a.cpuPercent ?? 0) > 85 || (a.memPercent ?? 0) > 85 || (a.diskPercent ?? 0) > 85
+    (a.cpuPercent ?? 0) > 85 || (a.memPercent ?? 0) > 85 || (a.diskIoPercent ?? 0) > 85
   ).length;
 
   const createGroup = async (e: React.FormEvent) => {
@@ -185,7 +188,7 @@ export function FleetResourcesView({
     time: new Date(s.timestamp * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
     CPU: s.cpu_percent,
     RAM: s.mem_percent,
-    Disco: s.disk_percent,
+    'Disco I/O': s.disk_io_percent ?? 0,
   }));
 
   return (
@@ -222,7 +225,7 @@ export function FleetResourcesView({
       {/* RESOURCES TAB */}
       {subTab === 'resources' && (
         <div className="space-y-5">
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+          <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
               <div className="text-xs text-slate-400">CPU Media Flota</div>
               <div className="text-2xl font-bold text-emerald-400 mt-1">{avgCpu.toFixed(1)}%</div>
@@ -232,7 +235,11 @@ export function FleetResourcesView({
               <div className="text-2xl font-bold text-blue-400 mt-1">{avgMem.toFixed(1)}%</div>
             </div>
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
-              <div className="text-xs text-slate-400">Disco Medio</div>
+              <div className="text-xs text-slate-400">Disco I/O Medio</div>
+              <div className="text-2xl font-bold text-cyan-400 mt-1">{avgDiskIo.toFixed(1)}%</div>
+            </div>
+            <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
+              <div className="text-xs text-slate-400">Espacio Medio</div>
               <div className="text-2xl font-bold text-amber-400 mt-1">{avgDisk.toFixed(1)}%</div>
             </div>
             <div className="bg-slate-900 border border-slate-800 rounded-xl p-4">
@@ -250,7 +257,8 @@ export function FleetResourcesView({
                   <th className="text-left p-3">Equipo</th>
                   <th className="text-left p-3">CPU</th>
                   <th className="text-left p-3">Memoria RAM</th>
-                  <th className="text-left p-3">Disco</th>
+                  <th className="text-left p-3">Disco I/O (L/E)</th>
+                  <th className="text-left p-3">Espacio</th>
                   <th className="text-right p-3">Procesos</th>
                   <th className="text-right p-3">Acciones</th>
                 </tr>
@@ -259,6 +267,9 @@ export function FleetResourcesView({
                 {agents.map(a => {
                   const cpu = a.cpuPercent ?? 0;
                   const mem = a.memPercent ?? 0;
+                  const diskIo = a.diskIoPercent ?? 0;
+                  const diskRead = a.diskReadMbps ?? 0;
+                  const diskWrite = a.diskWriteMbps ?? 0;
                   const disk = a.diskPercent ?? 0;
                   return (
                     <tr
@@ -288,10 +299,22 @@ export function FleetResourcesView({
                           <div className={`h-full ${metricBarColor(mem)}`} style={{ width: `${Math.min(100, mem)}%` }} />
                         </div>
                       </td>
+                      <td className="p-3 w-44">
+                        <div className="flex justify-between text-xs mb-1">
+                          <span>{diskIo.toFixed(1)}%</span>
+                          <span className="text-slate-500">L {diskRead.toFixed(1)} / E {diskWrite.toFixed(1)} MB/s</span>
+                        </div>
+                        <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
+                          <div
+                            className={`h-full ${diskIo >= 85 ? 'bg-red-500' : diskIo >= 65 ? 'bg-amber-500' : 'bg-cyan-500'}`}
+                            style={{ width: `${Math.min(100, diskIo)}%` }}
+                          />
+                        </div>
+                      </td>
                       <td className="p-3 w-40">
                         <div className="flex justify-between text-xs mb-1">
                           <span>{disk.toFixed(1)}%</span>
-                          <span className="text-slate-500">{a.diskUsedGb ?? 0}/{a.diskTotalGb ?? 0}GB</span>
+                          <span className="text-slate-500">{Math.round(a.diskUsedGb ?? 0)}/{Math.round(a.diskTotalGb ?? 0)}GB</span>
                         </div>
                         <div className="h-1.5 bg-slate-800 rounded-full overflow-hidden">
                           <div className={`h-full ${metricBarColor(disk)}`} style={{ width: `${Math.min(100, disk)}%` }} />
@@ -338,7 +361,7 @@ export function FleetResourcesView({
                     <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: 12 }} />
                     <Area type="monotone" dataKey="CPU" stroke="#10b981" fill="#10b981" fillOpacity={0.2} />
                     <Area type="monotone" dataKey="RAM" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.15} />
-                    <Area type="monotone" dataKey="Disco" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.1} />
+                    <Area type="monotone" dataKey="Disco I/O" stroke="#06b6d4" fill="#06b6d4" fillOpacity={0.15} />
                   </AreaChart>
                 </ResponsiveContainer>
               </div>

@@ -20,6 +20,7 @@ const (
 	BehaviorRansomNote          BehaviorKind = "ransom_note"
 	BehaviorCPUAnomaly          BehaviorKind = "cpu_anomaly"
 	BehaviorDiskAnomaly         BehaviorKind = "disk_anomaly"
+	BehaviorDiskReadAnomaly     BehaviorKind = "disk_read_anomaly"
 	BehaviorNetExfilAnomaly     BehaviorKind = "net_exfil_anomaly"
 	BehaviorCompositeRansomware BehaviorKind = "composite_ransomware"
 )
@@ -61,6 +62,7 @@ type BehaviorSignals struct {
 	PrecursorVSS           bool
 	SustainedCPUAnomaly    bool
 	DiskWriteAnomaly       bool
+	DiskReadAnomaly        bool
 	FirstSeenUnsigned      bool
 	UserOrTempPath         bool
 	UnseenLineage          bool
@@ -105,6 +107,10 @@ func ComputeCompositeRiskScore(s BehaviorSignals) (int, string, []string) {
 	if s.DiskWriteAnomaly && !s.MaintenanceWindowMatch {
 		score += 30
 		reasons = append(reasons, "Tasa anómala de escritura en disco sin preaviso (+30)")
+	}
+	if s.DiskReadAnomaly && !s.MaintenanceWindowMatch {
+		score += 25
+		reasons = append(reasons, "Tasa anómala de lectura en disco sin preaviso (+25)")
 	}
 	if s.FirstSeenUnsigned {
 		score += 25

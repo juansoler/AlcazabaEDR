@@ -191,9 +191,32 @@ func (e *UEBAEngine) hostStateLocked(hostID string) *hostUEBAState {
 	return st
 }
 
+type uebaMetricSample struct {
+	name  string
+	val   float64
+	floor float64
+}
+
 // ObserveResource updates the (is_weekend, hour_of_day, metric) EWMA buckets
 // and returns findings when consecutive samples exceed the learned threshold.
 func (e *UEBAEngine) ObserveResource(hostID string, ts time.Time, cpuPct, diskWriteMBps, netOutMBps float64) []UEBAFinding {
+	return e.observeMetrics(hostID, ts, []uebaMetricSample{
+		{"cpu_pct", cpuPct, e.cfg.MinCPUFloor},
+		{"disk_write_mbps", diskWriteMBps, e.cfg.MinDiskFloorMBps},
+		{"net_out_mbps", netOutMBps, e.cfg.MinNetFloorMBps},
+	})
+}
+
+// ObserveHostDiskIO updates the hourly EWMA buckets for aggregate host disk
+// read and write throughput (MB/s). Pass a negative value to skip a metric.
+func (e *UEBAEngine) ObserveHostDiskIO(hostID string, ts time.Time, diskReadMBps, diskWriteMBps float64) []UEBAFinding {
+	return e.observeMetrics(hostID, ts, []uebaMetricSample{
+		{"disk_read_mbps", diskReadMBps, e.cfg.MinDiskFloorMBps},
+		{"disk_write_mbps", diskWriteMBps, e.cfg.MinDiskFloorMBps},
+	})
+}
+
+func (e *UEBAEngine) observeMetrics(hostID string, ts time.Time, metrics []uebaMetricSample) []UEBAFinding {
 	if hostID == "" {
 		return nil
 	}
@@ -203,16 +226,6 @@ func (e *UEBAEngine) ObserveResource(hostID string, ts time.Time, cpuPct, diskWr
 	wd := ts.Weekday()
 	isWeekend := wd == time.Saturday || wd == time.Sunday
 	hour := ts.Hour()
-
-	metrics := []struct {
-		name  string
-		val   float64
-		floor float64
-	}{
-		{"cpu_pct", cpuPct, e.cfg.MinCPUFloor},
-		{"disk_write_mbps", diskWriteMBps, e.cfg.MinDiskFloorMBps},
-		{"net_out_mbps", netOutMBps, e.cfg.MinNetFloorMBps},
-	}
 
 	e.mu.Lock()
 	defer e.mu.Unlock()

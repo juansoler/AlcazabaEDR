@@ -558,6 +558,7 @@ type actionDispatchParams struct {
 	Message          string                      `json:"message,omitempty"`
 	Packages         []string                    `json:"packages,omitempty"`
 	URLBlocklistSync *pb.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
+	VPatchSync       *pb.VirtualPatchSyncPayload `json:"vpatch_sync,omitempty"`
 }
 
 func (rs *ResponseServer) dispatchConfirmedAndWait(ctx context.Context, actionID, hostID, actionType string, params actionDispatchParams, reason string, waitTimeout time.Duration) (string, string) {

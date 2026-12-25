@@ -12,6 +12,7 @@ import (
 
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/rules"
+	"sentinel/pkg/server/vpatch"
 )
 
 // SystemStatusProvider aggregates non-secret runtime status of databases,
@@ -25,6 +26,8 @@ type SystemStatusProvider struct {
 	urlFeeds              *enrichment.URLFeedManager
 	urlRep                *enrichment.URLReputationEngine
 	emailQuarantineCount  func() int
+	vpatchMgr             *vpatch.Manager
+	kevClient             *vpatch.KEVClient
 	threatIntelCfg        *enrichment.ThreatIntelConfig
 	smtpEnabled           bool
 	smtpHost              string
@@ -162,7 +165,36 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 		greyNoise := p.threatIntelCfg != nil && p.threatIntelCfg.GreyNoiseEnabled
 		otx := p.threatIntelCfg != nil && p.threatIntelCfg.AlienVaultEnabled
 
+		var vpStats vpatch.Stats
+		if p.vpatchMgr != nil {
+			vpStats = p.vpatchMgr.Stats()
+		}
+		var kevCount int
+		if p.kevClient != nil {
+			kevCount, _ = p.kevClient.Stats()
+		}
+
 		integrations = []IntegrationInfo{
+			{
+				ID:          "virtual_patching",
+				Name:        "Escudo Virtual / CVE Shield",
+				Category:    "virtual_patch",
+				Tier:        "local",
+				Enabled:     vpStats.ActiveRules > 0,
+				Configured:  p.vpatchMgr != nil,
+				Description: "Capa externa WAF L7, anti-DDoS, microsegmentación de puertos y guardia runtime para CVEs sin parchear",
+				Items:       vpStats.ActiveRules,
+			},
+			{
+				ID:          "cisa_kev",
+				Name:        "CISA KEV (Exploits Activos)",
+				Category:    "virtual_patch",
+				Tier:        "free",
+				Enabled:     kevCount > 0,
+				Configured:  p.kevClient != nil,
+				Description: "Catálogo oficial de vulnerabilidades CVE explotadas activamente para priorizar blindaje virtual",
+				Items:       kevCount,
+			},
 			{
 				ID:          "virustotal",
 				Name:        "VirusTotal",
@@ -255,10 +287,10 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 				ID:          "urlhaus",
 				Name:        "URLhaus (abuse.ch)",
 				Category:    "url_reputation",
-				Tier:        "free",
+				Tier:        "api_key",
 				Enabled:     urlStats.Enabled && urlStats.Config.URLhausEnabled,
-				Configured:  urlStats.Config.URLhausEnabled,
-				Description: "Base de datos pública de URLs maliciosas y distribución de malware",
+				Configured:  urlStats.Config.URLhausEnabled && (urlStats.Config.URLhausAuthKey != "" || urlStats.Config.URLhausURL != enrichment.DefaultURLhausFeedURL),
+				Description: "Base de datos de URLs maliciosas y malware de abuse.ch (requiere ABUSECH_AUTH_KEY gratuito en auth.abuse.ch)",
 				Items:       urlStats.SourceCounts["urlhaus"],
 			},
 			{
@@ -298,7 +330,7 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 				Tier:        "free",
 				Enabled:     urlStats.Enabled && urlStats.Config.PhishStatsEnabled,
 				Configured:  urlStats.Config.PhishStatsEnabled,
-				Description: "Base de datos de phishing con puntuación de riesgo (PHISHSTATS_ENABLED)",
+				Description: "API pública de phishing con puntuación de riesgo (PHISHSTATS_ENABLED, PHISHSTATS_API_KEY opcional)",
 				Items:       urlStats.SourceCounts["phishstats"],
 			},
 			{
@@ -308,7 +340,7 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 				Tier:        "free",
 				Enabled:     urlStats.Enabled && urlStats.Config.PhishingDBEnabled,
 				Configured:  urlStats.Config.PhishingDBEnabled,
-				Description: "Phishing-Database/Phishing.Database: enlaces, dominios e IPs activas de phishing (PHISHING_DB_ENABLED)",
+				Description: "Phishing.Database (phish.co.za): enlaces, dominios e IPs activas de phishing (PHISHING_DB_ENABLED)",
 				Items:       urlStats.SourceCounts["phishing_database"],
 			},
 			{

@@ -137,7 +137,7 @@ export function MaintenanceWindowsView({ agents }: { agents: Agent[] }) {
             Preavisos y Comportamiento Normal (UEBA)
           </h2>
           <p className="text-sm text-slate-400 mt-1">
-            Declara tareas programadas intensivas (backups, ETLs) con identidad verificada y consulta el perfil horario aprendido por cada equipo.
+            Declara tareas programadas intensivas (backups, ETLs, indexación) con uso elevado de CPU, lectura o escritura de disco con identidad verificada y consulta el perfil horario aprendido por cada equipo.
           </p>
         </div>
         <div className="flex items-center gap-2 bg-slate-900 p-1 rounded-lg border border-slate-800">
@@ -319,7 +319,7 @@ export function MaintenanceWindowsView({ agents }: { agents: Agent[] }) {
                 />
               </div>
               <div>
-                <label className="block text-xs text-slate-400 mb-1">Tope Disco (MB/s)</label>
+                <label className="block text-xs text-slate-400 mb-1">Tope Disco I/O (L/E MB/s)</label>
                 <input
                   type="number"
                   min={10}
@@ -387,7 +387,7 @@ export function MaintenanceWindowsView({ agents }: { agents: Agent[] }) {
                             <span>Hasta: {new Date(w.ends_at * 1000).toLocaleString()}</span>
                           )}
                           <span>Tope CPU: {w.max_cpu_percent || 100}%</span>
-                          <span>Tope Disco: {w.max_disk_mbps || '-'} MB/s</span>
+                          <span>Tope Disco I/O: {w.max_disk_mbps || '-'} MB/s</span>
                         </div>
                       </div>
                       {!isRevoked && (

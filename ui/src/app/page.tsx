@@ -2,7 +2,7 @@
 
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Shield, Activity, AlertTriangle, Server, History, Settings,
+  Shield, ShieldCheck, Activity, AlertTriangle, Server, History, Settings,
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
   Package, Cpu, CalendarClock, Globe, Download
 } from 'lucide-react';
@@ -28,6 +28,7 @@ import { SoftwareView } from '@/components/SoftwareView';
 import { FleetResourcesView } from '@/components/FleetResourcesView';
 import { MaintenanceWindowsView } from '@/components/MaintenanceWindowsView';
 import { WebEmailProtectionView } from '@/components/WebEmailProtectionView';
+import { VirtualPatchingView } from '@/components/VirtualPatchingView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
 import { ConsoleModal } from '@/components/modals/ConsoleModal';
@@ -36,7 +37,7 @@ import { UpdateModal } from '@/components/modals/UpdateModal';
 
 export default function SentinelDashboard() {
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // Estado de datos
@@ -812,6 +813,7 @@ export default function SentinelDashboard() {
               { id: 'fleet', icon: Cpu, label: 'Grupos y Recursos' },
               { id: 'preavisos', icon: CalendarClock, label: 'Preavisos y UEBA' },
               { id: 'protection', icon: Globe, label: 'Web y Correo' },
+              { id: 'vpatch', icon: ShieldCheck, label: 'Escudo CVE' },
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
               { id: 'deploy', icon: Rocket, label: 'Desplegar' },
@@ -1017,6 +1019,11 @@ export default function SentinelDashboard() {
           {/* WEB & EMAIL PROTECTION */}
           {activeTab === 'protection' && (
             <WebEmailProtectionView onNotify={addNotification} />
+          )}
+
+          {/* VIRTUAL PATCHING / CVE SHIELD */}
+          {activeTab === 'vpatch' && (
+            <VirtualPatchingView agents={agents} onNotify={addNotification} />
           )}
 
           {/* SETTINGS */}

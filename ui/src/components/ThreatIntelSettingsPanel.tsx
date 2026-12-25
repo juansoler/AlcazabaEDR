@@ -286,8 +286,8 @@ export function ThreatIntelSettingsPanel({ onSaved }: { onSaved?: () => void }) 
           placeholder="Pega tu VIRUSTOTAL_API_KEY"
         />
         <KeyField
-          label="Abuse.ch (MalwareBazaar / ThreatFox)"
-          description="Auth key para consultas autenticadas a los feeds de Abuse.ch."
+          label="Abuse.ch (URLhaus / MalwareBazaar / ThreatFox)"
+          description="Auth key gratuito de auth.abuse.ch para los feeds autenticados de URLhaus, MalwareBazaar y ThreatFox."
           keySet={Boolean(settings?.abusech_key_set)}
           keyMask={settings?.abusech_key_mask}
           value={abuseChKey}

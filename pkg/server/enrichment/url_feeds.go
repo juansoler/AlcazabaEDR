@@ -22,14 +22,14 @@ import (
 )
 
 const (
-	DefaultURLhausFeedURL       = "https://urlhaus.abuse.ch/downloads/text_online/"
+	DefaultURLhausFeedURL       = "https://urlhaus-api.abuse.ch/v1/urls/recent/limit/1000/"
 	DefaultOpenPhishFeedURL     = "https://openphish.com/feed.txt"
 	DefaultPhishTankFeedURL     = "https://data.phishtank.com/data/online-valid.csv.gz"
 	DefaultPhishuntFeedURL      = "https://phishunt.io/feed.txt"
-	DefaultPhishStatsFeedURL    = "https://phishstats.info/phish_score.csv"
-	DefaultPhishingDBFeedURL    = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-links-ACTIVE.txt"
-	DefaultPhishingDBDomainsURL = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-domains-ACTIVE.txt"
-	DefaultPhishingDBIPsURL     = "https://raw.githubusercontent.com/Phishing-Database/Phishing.Database/master/phishing-IPs-ACTIVE.txt"
+	DefaultPhishStatsFeedURL    = "https://api.phishstats.info/api/phishing?_where=(score,gt,4)&_sort=-id&_size=100&_p=0"
+	DefaultPhishingDBFeedURL    = "https://phish.co.za/latest/phishing-links-ACTIVE.txt"
+	DefaultPhishingDBDomainsURL = "https://phish.co.za/latest/phishing-domains-ACTIVE.txt"
+	DefaultPhishingDBIPsURL     = "https://phish.co.za/latest/phishing-IPs-ACTIVE.txt"
 
 	maxURLFeedBytes        = 128 << 20 // 128 MiB per feed
 	urlFeedTimeout         = 30 * time.Second
@@ -57,6 +57,7 @@ type URLFeedConfig struct {
 	Enabled              bool
 	URLhausEnabled       bool
 	URLhausURL           string
+	URLhausAuthKey       string
 	OpenPhishEnabled     bool
 	OpenPhishURL         string
 	PhishTankEnabled     bool
@@ -66,6 +67,7 @@ type URLFeedConfig struct {
 	PhishuntURL          string
 	PhishStatsEnabled    bool
 	PhishStatsURL        string
+	PhishStatsAPIKey     string
 	PhishingDBEnabled    bool
 	PhishingDBURL        string
 	PhishingDBDomainsURL string
@@ -136,6 +138,7 @@ func URLFeedConfigFromEnv(dataDir string) URLFeedConfig {
 		Enabled:              enabled,
 		URLhausEnabled:       urlhausEnabled,
 		URLhausURL:           urlhausURL,
+		URLhausAuthKey:       strings.TrimSpace(os.Getenv("ABUSECH_AUTH_KEY")),
 		OpenPhishEnabled:     openphishEnabled,
 		OpenPhishURL:         openphishURL,
 		PhishTankEnabled:     phishtankEnabled,
@@ -145,6 +148,7 @@ func URLFeedConfigFromEnv(dataDir string) URLFeedConfig {
 		PhishuntURL:          phishuntURL,
 		PhishStatsEnabled:    phishstatsEnabled,
 		PhishStatsURL:        phishstatsURL,
+		PhishStatsAPIKey:     strings.TrimSpace(os.Getenv("PHISHSTATS_API_KEY")),
 		PhishingDBEnabled:    phishingDBEnabled,
 		PhishingDBURL:        phishingDBURL,
 		PhishingDBDomainsURL: phishingDBDomainsURL,
@@ -343,11 +347,23 @@ func (m *URLFeedManager) SetThreatFox(tf *ThreatFoxClient) {
 	m.mu.Unlock()
 }
 
+// SetURLhausAuthKey updates the abuse.ch Auth-Key used for URLhaus API v1 requests.
+func (m *URLFeedManager) SetURLhausAuthKey(key string) {
+	if m == nil {
+		return
+	}
+	m.mu.Lock()
+	m.cfg.URLhausAuthKey = strings.TrimSpace(key)
+	m.mu.Unlock()
+}
+
 // Config returns the active feed configuration.
 func (m *URLFeedManager) Config() URLFeedConfig {
 	if m == nil {
 		return URLFeedConfig{}
 	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
 	return m.cfg
 }
 
@@ -536,7 +552,7 @@ func (m *URLFeedManager) RefreshAll(ctx context.Context) error {
 
 	if m.cfg.URLhausEnabled && m.cfg.URLhausURL != "" {
 		runFeed("urlhaus", func() ([]URLIndicator, error) {
-			return m.fetchTextFeed(ctx, m.cfg.URLhausURL, "urlhaus", "malware_url")
+			return m.fetchURLhaus(ctx, m.cfg.URLhausURL)
 		})
 	}
 	if m.cfg.OpenPhishEnabled && m.cfg.OpenPhishURL != "" {
@@ -556,7 +572,7 @@ func (m *URLFeedManager) RefreshAll(ctx context.Context) error {
 	}
 	if m.cfg.PhishStatsEnabled && m.cfg.PhishStatsURL != "" {
 		runFeed("phishstats", func() ([]URLIndicator, error) {
-			return m.fetchPhishStatsCSV(ctx, m.cfg.PhishStatsURL)
+			return m.fetchPhishStats(ctx, m.cfg.PhishStatsURL)
 		})
 	}
 	if m.cfg.PhishingDBEnabled && (m.cfg.PhishingDBURL != "" || m.cfg.PhishingDBDomainsURL != "" || m.cfg.PhishingDBIPsURL != "") {
@@ -834,14 +850,139 @@ func (m *URLFeedManager) fetchPhishTankCSV(ctx context.Context, feedURL string) 
 	return nil, fetchErr
 }
 
-func (m *URLFeedManager) fetchPhishStatsCSV(ctx context.Context, feedURL string) ([]URLIndicator, error) {
-	body, err := m.doGet(ctx, feedURL)
+func (m *URLFeedManager) fetchURLhaus(ctx context.Context, feedURL string) ([]URLIndicator, error) {
+	m.mu.RLock()
+	authKey := strings.TrimSpace(m.cfg.URLhausAuthKey)
+	m.mu.RUnlock()
+
+	if feedURL == DefaultURLhausFeedURL && authKey == "" {
+		return nil, fmt.Errorf("requiere ABUSECH_AUTH_KEY (gratis en auth.abuse.ch; configúralo en Ajustes → Threat Intel o variable de entorno)")
+	}
+
+	var headers map[string]string
+	if authKey != "" {
+		headers = map[string]string{
+			"Auth-Key": authKey,
+			"Accept":   "application/json",
+		}
+	}
+
+	body, err := m.doGetWithHeaders(ctx, feedURL, "Sentinel-EDR/1.0", headers)
 	if err != nil {
+		if authKey != "" && strings.Contains(err.Error(), authKey) {
+			return nil, fmt.Errorf("%s", strings.ReplaceAll(err.Error(), authKey, "***"))
+		}
 		return nil, err
 	}
 	defer body.Close()
 
-	cr := csv.NewReader(io.LimitReader(body, maxURLFeedBytes))
+	raw, err := io.ReadAll(io.LimitReader(body, maxURLFeedBytes))
+	if err != nil {
+		return nil, err
+	}
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+
+	if trimmed[0] == '{' {
+		var resp struct {
+			QueryStatus string `json:"query_status"`
+			URLs        []struct {
+				ID        string `json:"id"`
+				URL       string `json:"url"`
+				URLStatus string `json:"url_status"`
+				Threat    string `json:"threat"`
+			} `json:"urls"`
+		}
+		if err := json.Unmarshal(trimmed, &resp); err != nil {
+			return nil, fmt.Errorf("urlhaus JSON decode: %w", err)
+		}
+		if resp.QueryStatus != "" && !strings.EqualFold(resp.QueryStatus, "ok") && !strings.EqualFold(resp.QueryStatus, "no_results") {
+			return nil, fmt.Errorf("urlhaus API status: %s", resp.QueryStatus)
+		}
+		out := make([]URLIndicator, 0, len(resp.URLs))
+		for _, entry := range resp.URLs {
+			if entry.URLStatus != "" && !strings.EqualFold(entry.URLStatus, "online") {
+				continue
+			}
+			norm, host, ok := common.NormalizeURL(entry.URL)
+			if !ok {
+				continue
+			}
+			out = append(out, URLIndicator{
+				ID:         entry.ID,
+				URL:        norm,
+				Domain:     host,
+				Source:     "urlhaus",
+				Category:   "malware_url",
+				ThreatType: entry.Threat,
+			})
+		}
+		return out, nil
+	}
+
+	var out []URLIndicator
+	scanner := bufio.NewScanner(bytes.NewReader(trimmed))
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		norm, host, ok := common.NormalizeURL(line)
+		if !ok {
+			continue
+		}
+		out = append(out, URLIndicator{
+			URL:      norm,
+			Domain:   host,
+			Source:   "urlhaus",
+			Category: "malware_url",
+		})
+	}
+	return out, scanner.Err()
+}
+
+func parsePhishStatsPayload(raw []byte) ([]URLIndicator, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, nil
+	}
+	if trimmed[0] == '<' {
+		return nil, fmt.Errorf("phishstats returned HTML instead of JSON/CSV")
+	}
+
+	if trimmed[0] == '[' {
+		type phishStatsRecord struct {
+			ID    json.RawMessage `json:"id"`
+			URL   string          `json:"url"`
+			Score float64         `json:"score"`
+		}
+		var records []phishStatsRecord
+		if err := json.Unmarshal(trimmed, &records); err != nil {
+			return nil, fmt.Errorf("phishstats JSON decode: %w", err)
+		}
+		out := make([]URLIndicator, 0, len(records))
+		for _, item := range records {
+			norm, host, ok := common.NormalizeURL(item.URL)
+			if !ok {
+				continue
+			}
+			idStr := strings.Trim(strings.TrimSpace(string(item.ID)), `"`)
+			out = append(out, URLIndicator{
+				ID:       idStr,
+				URL:      norm,
+				Domain:   host,
+				Source:   "phishstats",
+				Category: "phishing",
+				Reason:   fmt.Sprintf("PhishStats score %.1f", item.Score),
+			})
+		}
+		return out, nil
+	}
+
+	cr := csv.NewReader(bytes.NewReader(trimmed))
 	cr.FieldsPerRecord = -1
 	cr.Comment = '#'
 	var out []URLIndicator
@@ -868,11 +1009,67 @@ func (m *URLFeedManager) fetchPhishStatsCSV(ctx context.Context, feedURL string)
 	return out, nil
 }
 
+func (m *URLFeedManager) fetchPhishStats(ctx context.Context, feedURL string) ([]URLIndicator, error) {
+	m.mu.RLock()
+	apiKey := strings.TrimSpace(m.cfg.PhishStatsAPIKey)
+	dataDir := strings.TrimSpace(m.cfg.DataDir)
+	m.mu.RUnlock()
+
+	useDiskCache := dataDir != "" && strings.Contains(strings.ToLower(feedURL), "phishstats.info")
+	var cachePath string
+	if useDiskCache {
+		cachePath = filepath.Join(dataDir, "feeds_cache", "phishstats.cache")
+	}
+
+	headers := map[string]string{
+		"Accept": "application/json",
+	}
+	if apiKey != "" {
+		headers["X-API-Key"] = apiKey
+	}
+
+	var fetchErr error
+	body, err := m.doGetWithHeaders(ctx, feedURL, "Sentinel-EDR/1.0", headers)
+	if err != nil {
+		fetchErr = err
+	} else {
+		raw, rErr := io.ReadAll(io.LimitReader(body, maxURLFeedBytes))
+		_ = body.Close()
+		if rErr != nil {
+			fetchErr = rErr
+		} else {
+			items, pErr := parsePhishStatsPayload(raw)
+			if pErr == nil {
+				if useDiskCache && len(items) > 0 {
+					if mkErr := os.MkdirAll(filepath.Dir(cachePath), 0o755); mkErr == nil {
+						_ = os.WriteFile(cachePath, raw, 0o644)
+					}
+				}
+				return items, nil
+			}
+			fetchErr = pErr
+		}
+	}
+
+	if useDiskCache {
+		if raw, rErr := os.ReadFile(cachePath); rErr == nil {
+			if items, pErr := parsePhishStatsPayload(raw); pErr == nil && len(items) > 0 {
+				return items, nil
+			}
+		}
+	}
+	return nil, fetchErr
+}
+
 func (m *URLFeedManager) doGet(ctx context.Context, targetURL string) (io.ReadCloser, error) {
 	return m.doGetWithUA(ctx, targetURL, "Sentinel-EDR/1.0")
 }
 
 func (m *URLFeedManager) doGetWithUA(ctx context.Context, targetURL, userAgent string) (io.ReadCloser, error) {
+	return m.doGetWithHeaders(ctx, targetURL, userAgent, nil)
+}
+
+func (m *URLFeedManager) doGetWithHeaders(ctx context.Context, targetURL, userAgent string, headers map[string]string) (io.ReadCloser, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, urlFeedTimeout)
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
 	if err != nil {
@@ -883,6 +1080,11 @@ func (m *URLFeedManager) doGetWithUA(ctx context.Context, targetURL, userAgent s
 		userAgent = "Sentinel-EDR/1.0"
 	}
 	req.Header.Set("User-Agent", userAgent)
+	for k, v := range headers {
+		if k != "" && v != "" {
+			req.Header.Set(k, v)
+		}
+	}
 	resp, err := m.client.Do(req)
 	if err != nil {
 		cancel()

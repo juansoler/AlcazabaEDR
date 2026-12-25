@@ -300,10 +300,10 @@ func TestURLFeedManager_PhishTankGoogleShareDoesNotBlockGoogle(t *testing.T) {
 }
 
 func TestURLFeedManager_PhishingDBLinksDomainsAndIPs(t *testing.T) {
-	if !strings.Contains(DefaultPhishingDBFeedURL, "Phishing-Database/Phishing.Database") ||
-		!strings.Contains(DefaultPhishingDBDomainsURL, "Phishing-Database/Phishing.Database") ||
-		!strings.Contains(DefaultPhishingDBIPsURL, "Phishing-Database/Phishing.Database") {
-		t.Fatalf("expected canonical Phishing-Database/Phishing.Database URLs, got %q %q %q",
+	if !strings.Contains(DefaultPhishingDBFeedURL, "phish.co.za/latest/") ||
+		!strings.Contains(DefaultPhishingDBDomainsURL, "phish.co.za/latest/") ||
+		!strings.Contains(DefaultPhishingDBIPsURL, "phish.co.za/latest/") {
+		t.Fatalf("expected official phish.co.za/latest/ URLs, got %q %q %q",
 			DefaultPhishingDBFeedURL, DefaultPhishingDBDomainsURL, DefaultPhishingDBIPsURL)
 	}
 
@@ -354,5 +354,115 @@ func TestURLFeedManager_PhishingDBLinksDomainsAndIPs(t *testing.T) {
 	}
 	if st := mgr.Stats(); st.TotalIPs != 1 {
 		t.Fatalf("expected TotalIPs=1, got %d", st.TotalIPs)
+	}
+}
+
+func TestURLFeedManager_URLhausAPIv1JSONAndAuthKey(t *testing.T) {
+	var calls int
+	var seenAuthKey string
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls++
+			seenAuthKey = r.Header.Get("Auth-Key")
+			body := `{
+				"query_status": "ok",
+				"urls": [
+					{"id": "101", "url": "https://active-malware.example/drop.exe", "url_status": "online", "threat": "malware_download"},
+					{"id": "102", "url": "https://dead-malware.example/old.exe", "url_status": "offline", "threat": "malware_download"}
+				]
+			}`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	mgr := NewURLFeedManager(URLFeedConfig{
+		Enabled:        true,
+		URLhausEnabled: true,
+		URLhausURL:     DefaultURLhausFeedURL,
+		DataDir:        t.TempDir(),
+	}, client)
+
+	err := mgr.RefreshAll(context.Background())
+	if err == nil {
+		t.Fatal("expected error when ABUSECH_AUTH_KEY is missing for DefaultURLhausFeedURL")
+	}
+	if calls != 0 {
+		t.Fatalf("expected 0 HTTP calls without Auth-Key, got %d", calls)
+	}
+	if !strings.Contains(mgr.Stats().SourceErrors["urlhaus"], "ABUSECH_AUTH_KEY") {
+		t.Fatalf("expected actionable ABUSECH_AUTH_KEY error, got %q", mgr.Stats().SourceErrors["urlhaus"])
+	}
+
+	mgr.SetURLhausAuthKey("test-abusech-key")
+	if err := mgr.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("RefreshAll with Auth-Key failed: %v", err)
+	}
+	if calls != 1 || seenAuthKey != "test-abusech-key" {
+		t.Fatalf("expected 1 call with Auth-Key header, got calls=%d key=%q", calls, seenAuthKey)
+	}
+	if ind, ok := mgr.MatchURL("https://active-malware.example/drop.exe"); !ok || ind.Source != "urlhaus" {
+		t.Fatalf("expected online URLhaus entry to match, got ok=%v ind=%+v", ok, ind)
+	}
+	if _, ok := mgr.MatchURL("https://dead-malware.example/old.exe"); ok {
+		t.Fatal("offline URLhaus entry must not be indexed")
+	}
+}
+
+func TestURLFeedManager_PhishStatsJSONHeaderAndCacheFallback(t *testing.T) {
+	var seenAPIKey string
+	statusCode := http.StatusOK
+	client := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			seenAPIKey = r.Header.Get("X-API-Key")
+			if statusCode != http.StatusOK {
+				return &http.Response{
+					StatusCode: statusCode,
+					Body:       io.NopCloser(strings.NewReader("rate limited")),
+					Header:     make(http.Header),
+				}, nil
+			}
+			body := `[
+				{"id": 55501, "url": "https://ps-phish.example/signin", "score": 8.5}
+			]`
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader(body)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+
+	mgr := NewURLFeedManager(URLFeedConfig{
+		Enabled:           true,
+		PhishStatsEnabled: true,
+		PhishStatsURL:     DefaultPhishStatsFeedURL,
+		PhishStatsAPIKey:  "psk_test_123",
+		DataDir:           t.TempDir(),
+	}, client)
+
+	if err := mgr.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("RefreshAll PhishStats JSON: %v", err)
+	}
+	if seenAPIKey != "psk_test_123" {
+		t.Fatalf("expected X-API-Key header 'psk_test_123', got %q", seenAPIKey)
+	}
+	if ind, ok := mgr.MatchURL("https://ps-phish.example/signin"); !ok || ind.Source != "phishstats" {
+		t.Fatalf("expected MatchURL from phishstats, got ok=%v ind=%+v", ok, ind)
+	}
+	if ind, ok := mgr.MatchDomain("ps-phish.example"); !ok || ind.Source != "phishstats" {
+		t.Fatalf("expected MatchDomain from phishstats, got ok=%v ind=%+v", ok, ind)
+	}
+
+	// Simulate HTTP 429 on subsequent refresh: should fall back to cached JSON.
+	statusCode = http.StatusTooManyRequests
+	if err := mgr.RefreshAll(context.Background()); err != nil {
+		t.Fatalf("expected disk cache fallback on HTTP 429, got %v", err)
+	}
+	if _, ok := mgr.MatchURL("https://ps-phish.example/signin"); !ok {
+		t.Fatal("expected cached PhishStats entry to remain matched after HTTP 429")
 	}
 }

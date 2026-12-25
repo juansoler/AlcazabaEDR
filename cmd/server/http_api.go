@@ -381,6 +381,8 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				sigCount, _ := strconv.Atoi(meta["signatures_count"])
 				quarCount, _ := strconv.Atoi(meta["quarantine_count"])
 				detCount, _ := strconv.Atoi(meta["detections_count"])
+				vpatchRules, _ := strconv.Atoi(meta["vpatch_active_rules"])
+				vpatchBlocked, _ := strconv.ParseInt(meta["vpatch_blocked_count"], 10, 64)
 				cpuPct, _ := strconv.ParseFloat(meta["cpu_percent"], 64)
 				memPct, _ := strconv.ParseFloat(meta["mem_percent"], 64)
 				memUsedMB, _ := strconv.ParseUint(meta["mem_used_mb"], 10, 64)
@@ -388,6 +390,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				diskPct, _ := strconv.ParseFloat(meta["disk_percent"], 64)
 				diskUsedGB, _ := strconv.ParseFloat(meta["disk_used_gb"], 64)
 				diskTotalGB, _ := strconv.ParseFloat(meta["disk_total_gb"], 64)
+				diskIOPct, _ := strconv.ParseFloat(meta["disk_io_percent"], 64)
+				diskReadMBps, _ := strconv.ParseFloat(meta["disk_read_mbps"], 64)
+				diskWriteMBps, _ := strconv.ParseFloat(meta["disk_write_mbps"], 64)
 				osUptimeSec, _ := strconv.ParseUint(meta["os_uptime_sec"], 10, 64)
 				procCount, _ := strconv.Atoi(meta["proc_count"])
 				cpuCores, _ := strconv.Atoi(meta["cpu_cores"])
@@ -423,6 +428,8 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 					"events_sent":           meta["events_sent"],
 					"quarantine_count":      quarCount,
 					"detections_count":      detCount,
+					"vpatch_active_rules":   vpatchRules,
+					"vpatch_blocked_count":  vpatchBlocked,
 					"cpu_percent":           cpuPct,
 					"mem_percent":           memPct,
 					"mem_used_mb":           memUsedMB,
@@ -430,6 +437,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 					"disk_percent":          diskPct,
 					"disk_used_gb":          diskUsedGB,
 					"disk_total_gb":         diskTotalGB,
+					"disk_io_percent":       diskIOPct,
+					"disk_read_mbps":        diskReadMBps,
+					"disk_write_mbps":       diskWriteMBps,
 					"os_uptime_sec":         osUptimeSec,
 					"proc_count":            procCount,
 					"os_version":            meta["os_version"],
@@ -708,6 +718,11 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		// Web & Email protection endpoints (URL feeds, custom blocklist, email/attachment inspection)
 		if server != nil && server.protectionServer != nil {
 			server.protectionServer.SetupRoutes(api)
+		}
+
+		// External Virtual Patching & CVE Shield endpoints
+		if server != nil && server.vpatchServer != nil {
+			server.vpatchServer.SetupRoutes(api)
 		}
 
 		// Admin panel threat intel API keys & enrichment settings (masked GET, hot-reload PUT)

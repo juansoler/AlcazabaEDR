@@ -153,6 +153,12 @@ func (m *ThreatIntelSettingsManager) AutoInspectEnabled() bool {
 	return m.settings.AutoInspectEnabled
 }
 
+func (m *ThreatIntelSettingsManager) AbuseCHAuthKey() string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.settings.AbuseCHAuthKey
+}
+
 func (m *ThreatIntelSettingsManager) Response() ThreatIntelSettingsResponse {
 	m.mu.RLock()
 	s := m.settings

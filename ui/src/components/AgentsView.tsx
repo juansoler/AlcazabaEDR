@@ -229,7 +229,7 @@ export function AgentsView({
 
                 {/* Compact Resource Telemetry & Group Badges */}
                 {(agent.memTotalMb ?? 0) > 0 && (
-                  <div className="pt-2 border-t border-slate-800/80 grid grid-cols-3 gap-2 text-[11px]">
+                  <div className="pt-2 border-t border-slate-800/80 grid grid-cols-2 gap-2.5 text-[11px]">
                     <div>
                       <div className="flex justify-between text-slate-400">
                         <span>CPU</span><span>{(agent.cpuPercent ?? 0).toFixed(0)}%</span>
@@ -248,10 +248,37 @@ export function AgentsView({
                     </div>
                     <div>
                       <div className="flex justify-between text-slate-400">
-                        <span>Disco</span><span>{(agent.diskPercent ?? 0).toFixed(0)}%</span>
+                        <span>Disco I/O</span><span>{(agent.diskIoPercent ?? 0).toFixed(0)}%</span>
                       </div>
                       <div className="h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
-                        <div className="h-full bg-amber-500" style={{ width: `${Math.min(100, agent.diskPercent ?? 0)}%` }} />
+                        <div
+                          className={`h-full ${
+                            (agent.diskIoPercent ?? 0) >= 85
+                              ? 'bg-red-500'
+                              : (agent.diskIoPercent ?? 0) >= 65
+                              ? 'bg-amber-500'
+                              : 'bg-cyan-500'
+                          }`}
+                          style={{ width: `${Math.min(100, agent.diskIoPercent ?? 0)}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5 truncate">
+                        L {(agent.diskReadMbps ?? 0).toFixed(1)} · E {(agent.diskWriteMbps ?? 0).toFixed(1)} MB/s
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex justify-between text-slate-400">
+                        <span>Espacio</span>
+                        <span>{Math.round(agent.diskUsedGb ?? 0)}/{Math.round(agent.diskTotalGb ?? 0)}GB</span>
+                      </div>
+                      <div className="h-1 bg-slate-800 rounded-full mt-0.5 overflow-hidden">
+                        <div
+                          className={`h-full ${(agent.diskPercent ?? 0) >= 90 ? 'bg-red-500' : 'bg-amber-500'}`}
+                          style={{ width: `${Math.min(100, agent.diskPercent ?? 0)}%` }}
+                        />
+                      </div>
+                      <div className="text-[10px] text-slate-500 mt-0.5">
+                        {(agent.diskPercent ?? 0).toFixed(0)}% ocupado
                       </div>
                     </div>
                   </div>

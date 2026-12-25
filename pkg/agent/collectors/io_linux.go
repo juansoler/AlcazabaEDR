@@ -9,23 +9,40 @@ import (
 	"strings"
 )
 
-// ReadProcessWriteBytes returns cumulative write_bytes from /proc/<pid>/io.
-func ReadProcessWriteBytes(pid uint32) (uint64, bool) {
+// ReadProcessIOBytes returns cumulative read_bytes and write_bytes from /proc/<pid>/io.
+func ReadProcessIOBytes(pid uint32) (readBytes, writeBytes uint64, ok bool) {
 	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/io", pid))
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	for _, line := range strings.Split(string(data), "\n") {
-		if strings.HasPrefix(line, "write_bytes:") {
-			val := strings.TrimSpace(strings.TrimPrefix(line, "write_bytes:"))
-			n, err := strconv.ParseUint(val, 10, 64)
-			if err != nil {
-				return 0, false
+		if strings.HasPrefix(line, "read_bytes:") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "read_bytes:"))
+			if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+				readBytes = n
+				ok = true
 			}
-			return n, true
+		} else if strings.HasPrefix(line, "write_bytes:") {
+			val := strings.TrimSpace(strings.TrimPrefix(line, "write_bytes:"))
+			if n, err := strconv.ParseUint(val, 10, 64); err == nil {
+				writeBytes = n
+				ok = true
+			}
 		}
 	}
-	return 0, false
+	return readBytes, writeBytes, ok
+}
+
+// ReadProcessWriteBytes returns cumulative write_bytes from /proc/<pid>/io.
+func ReadProcessWriteBytes(pid uint32) (uint64, bool) {
+	_, written, ok := ReadProcessIOBytes(pid)
+	return written, ok
+}
+
+// ReadProcessReadBytes returns cumulative read_bytes from /proc/<pid>/io.
+func ReadProcessReadBytes(pid uint32) (uint64, bool) {
+	read, _, ok := ReadProcessIOBytes(pid)
+	return read, ok
 }
 
 // ReadProcessCPUTimeNS returns cumulative utime+stime in nanoseconds from /proc/<pid>/stat.

@@ -192,6 +192,13 @@ func (m *Manager) MatchForHost(in common.WindowMatchInput) (*common.MaintenanceW
 	return common.MatchMaintenanceWindow(active, in)
 }
 
+// MatchActiveForHost checks whether any active maintenance window for hostID
+// allows the given host-level CPU and disk I/O load.
+func (m *Manager) MatchActiveForHost(hostID string, now time.Time, cpuPct, diskMBps float64) (*common.MaintenanceWindow, bool) {
+	active := m.List(hostID, true)
+	return common.MatchHostMaintenanceWindow(active, hostID, now, cpuPct, diskMBps)
+}
+
 // BuildSignedSyncPayload builds the host-scoped payload (including "*" windows)
 // and signs it with Ed25519 when privKeyHex is non-empty.
 func (m *Manager) BuildSignedSyncPayload(hostID, privKeyHex string) (*common.MaintenanceSyncPayload, error) {

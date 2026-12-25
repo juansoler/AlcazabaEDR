@@ -846,27 +846,33 @@ func (fs *FleetServer) GetFleetResources(c *gin.Context) {
 		diskPct, _ := strconv.ParseFloat(meta["disk_percent"], 64)
 		diskUsed, _ := strconv.ParseFloat(meta["disk_used_gb"], 64)
 		diskTotal, _ := strconv.ParseFloat(meta["disk_total_gb"], 64)
+		diskIOPct, _ := strconv.ParseFloat(meta["disk_io_percent"], 64)
+		diskReadMBps, _ := strconv.ParseFloat(meta["disk_read_mbps"], 64)
+		diskWriteMBps, _ := strconv.ParseFloat(meta["disk_write_mbps"], 64)
 		uptimeSec, _ := strconv.ParseUint(meta["os_uptime_sec"], 10, 64)
 		procCount, _ := strconv.Atoi(meta["proc_count"])
 		cpuCores, _ := strconv.Atoi(meta["cpu_cores"])
 
 		items = append(items, gin.H{
-			"host_id":       a.HostID,
-			"hostname":      a.Hostname,
-			"os":            a.OS,
-			"os_version":    meta["os_version"],
-			"status":        effectiveAgentStatus(a, streamConnected, time.Now().Unix()),
-			"cpu_percent":   cpuPct,
-			"cpu_cores":     cpuCores,
-			"mem_percent":   memPct,
-			"mem_used_mb":   memUsed,
-			"mem_total_mb":  memTotal,
-			"disk_percent":  diskPct,
-			"disk_used_gb":  diskUsed,
-			"disk_total_gb": diskTotal,
-			"os_uptime_sec": uptimeSec,
-			"proc_count":    procCount,
-			"groups":        fs.manager.GroupsForHost(a.HostID),
+			"host_id":         a.HostID,
+			"hostname":        a.Hostname,
+			"os":              a.OS,
+			"os_version":      meta["os_version"],
+			"status":          effectiveAgentStatus(a, streamConnected, time.Now().Unix()),
+			"cpu_percent":     cpuPct,
+			"cpu_cores":       cpuCores,
+			"mem_percent":     memPct,
+			"mem_used_mb":     memUsed,
+			"mem_total_mb":    memTotal,
+			"disk_percent":    diskPct,
+			"disk_used_gb":    diskUsed,
+			"disk_total_gb":   diskTotal,
+			"disk_io_percent": diskIOPct,
+			"disk_read_mbps":  diskReadMBps,
+			"disk_write_mbps": diskWriteMBps,
+			"os_uptime_sec":   uptimeSec,
+			"proc_count":      procCount,
+			"groups":          fs.manager.GroupsForHost(a.HostID),
 		})
 	}
 	fs.server.agentsMu.RUnlock()

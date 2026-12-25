@@ -414,5 +414,19 @@ func BenignEnterpriseScenarios() []Scenario {
 					`C:\Windows\System32\svchost.exe`, `C:\Windows\System32\svchost.exe`, `NT AUTHORITY\SYSTEM`, adminSHA256),
 			},
 		},
+		{
+			ID:        "BEN-21",
+			Name:      "Navegador Chrome accediendo legitimamente a su propio almacén Login Data",
+			Tactic:    "benign-browser",
+			Technique: "none",
+			AgentOS:   "windows",
+			Malicious: false,
+			Events: []*pb.Event{
+				makeProcEvent("ben-21", "WS-01", ts, 7300, 4100, "chrome.exe",
+					`C:\Program Files\Google\Chrome\Application\chrome.exe`,
+					`"C:\Program Files\Google\Chrome\Application\chrome.exe" --profile-directory="Default" --restore-last-session "C:\Users\alice\AppData\Local\Google\Chrome\User Data\Default\Login Data"`,
+					`C:\Windows\explorer.exe`, `C:\Windows\explorer.exe`, `CORP\alice`, benignSHA256),
+			},
+		},
 	}
 }

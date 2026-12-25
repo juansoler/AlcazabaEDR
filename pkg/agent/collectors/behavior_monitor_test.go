@@ -101,3 +101,23 @@ func TestBehaviorMonitor_SustainedCPUAndActiveWriters(t *testing.T) {
 		t.Fatalf("expected PID 502 as top writer, got %+v", writers)
 	}
 }
+
+func TestBehaviorMonitor_DetectsDiskReadSpikeAndRespectsAllowlist(t *testing.T) {
+	t0 := time.Unix(4000, 0)
+	mon := NewBehaviorMonitor(BehaviorThresholds{
+		DiskReadBytesPerSec: 20 << 20, // 20 MB/s
+		BaselineMultiplier:  4.0,
+	}, []string{"indexer.exe"})
+
+	mon.RecordDiskReadBytes(601, "exfil_reader.exe", `C:\Temp\exfil_reader.exe`, 0, t0)
+	mon.RecordDiskReadBytes(601, "exfil_reader.exe", `C:\Temp\exfil_reader.exe`, 1<<20, t0.Add(time.Second))
+	a := mon.RecordDiskReadBytes(601, "exfil_reader.exe", `C:\Temp\exfil_reader.exe`, 81<<20, t0.Add(2*time.Second))
+	if a == nil || a.Kind != AnomalyDiskRead {
+		t.Fatalf("expected disk read anomaly, got %+v", a)
+	}
+
+	mon.RecordDiskReadBytes(602, "indexer.exe", `C:\Program Files\indexer.exe`, 0, t0)
+	if got := mon.RecordDiskReadBytes(602, "indexer.exe", `C:\Program Files\indexer.exe`, 120<<20, t0.Add(time.Second)); got != nil {
+		t.Fatalf("allowlisted process should not trigger disk read anomaly: %+v", got)
+	}
+}

@@ -85,6 +85,8 @@ type AgentSnapshot struct {
 	DetectionsCount    int             `json:"detections_count"`
 	QuarantineCount    int             `json:"quarantine_count"`
 	AllowlistCount     int             `json:"allowlist_count"`
+	VPatchActiveRules  int             `json:"vpatch_active_rules"`
+	VPatchBlockedCount int64           `json:"vpatch_blocked_count"`
 	PreventionMode     string          `json:"prevention_mode"`
 	LocalUIURL         string          `json:"local_ui_url"`
 	ServerStatus       json.RawMessage `json:"server_status,omitempty"`
@@ -127,6 +129,8 @@ type agentRuntimeState struct {
 	detections         []LocalDetection
 	quarantine         []LocalQuarantineItem
 	suspendedPIDs      map[uint32]bool
+	vpatchActiveRules  int
+	vpatchBlockedCount int64
 }
 
 var globalState = &agentRuntimeState{
@@ -300,6 +304,13 @@ func (s *agentRuntimeState) SetServerStatus(raw json.RawMessage) {
 	s.mu.Unlock()
 }
 
+func (s *agentRuntimeState) SetVPatchStats(activeRules int, blockedCount int64) {
+	s.mu.Lock()
+	s.vpatchActiveRules = activeRules
+	s.vpatchBlockedCount = blockedCount
+	s.mu.Unlock()
+}
+
 func (s *agentRuntimeState) SetPreventionMode(mode string) {
 	mode = strings.ToLower(strings.TrimSpace(mode))
 	if mode == "" {
@@ -354,6 +365,8 @@ func (s *agentRuntimeState) HeartbeatStatus() map[string]string {
 		"update_error":          s.lastUpdateError,
 		"quarantine_count":      strconv.Itoa(len(s.quarantine)),
 		"detections_count":      strconv.Itoa(len(s.detections)),
+		"vpatch_active_rules":   strconv.Itoa(s.vpatchActiveRules),
+		"vpatch_blocked_count":  strconv.FormatInt(s.vpatchBlockedCount, 10),
 		"prevention_mode":       s.preventionMode,
 		"local_ip":              s.localIP,
 		"cpu_percent":           strconv.FormatFloat(qm.CPUPercent, 'f', 1, 64),
@@ -363,6 +376,9 @@ func (s *agentRuntimeState) HeartbeatStatus() map[string]string {
 		"disk_percent":          strconv.FormatFloat(qm.DiskPercent, 'f', 1, 64),
 		"disk_used_gb":          strconv.FormatFloat(qm.DiskUsedGB, 'f', 1, 64),
 		"disk_total_gb":         strconv.FormatFloat(qm.DiskTotalGB, 'f', 1, 64),
+		"disk_io_percent":       strconv.FormatFloat(qm.DiskIOPercent, 'f', 1, 64),
+		"disk_read_mbps":        strconv.FormatFloat(qm.DiskReadMBps, 'f', 1, 64),
+		"disk_write_mbps":       strconv.FormatFloat(qm.DiskWriteMBps, 'f', 1, 64),
 		"os_uptime_sec":         strconv.FormatUint(qm.OSUptimeSec, 10),
 		"proc_count":            strconv.Itoa(qm.ProcessCount),
 		"os_version":            qm.OSVersion,
@@ -411,6 +427,8 @@ func (s *agentRuntimeState) Snapshot() AgentSnapshot {
 		DetectionsCount:    len(s.detections),
 		QuarantineCount:    len(s.quarantine),
 		AllowlistCount:     len(loadAllowlistEntries()),
+		VPatchActiveRules:  s.vpatchActiveRules,
+		VPatchBlockedCount: s.vpatchBlockedCount,
 		PreventionMode:     s.preventionMode,
 		LocalUIURL:         s.localUIURL,
 		ServerStatus:       s.serverStatus,

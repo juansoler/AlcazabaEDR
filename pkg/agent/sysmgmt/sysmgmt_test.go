@@ -146,10 +146,16 @@ func TestCollectQuickMetricsAndResources(t *testing.T) {
 	if qm.CPUCores <= 0 || qm.MemTotalMB == 0 {
 		t.Fatalf("unexpected quick metrics: %+v", qm)
 	}
+	if qm.DiskIOPercent < 0 || qm.DiskIOPercent > 100 || qm.DiskReadMBps < 0 || qm.DiskWriteMBps < 0 {
+		t.Fatalf("unexpected quick disk IO metrics: %+v", qm)
+	}
 
 	res := CollectResources(context.Background(), "host-test")
 	if res.HostID != "host-test" || res.CPUCores <= 0 || res.MemTotalMB == 0 || len(res.Disks) == 0 {
 		t.Fatalf("unexpected system resources: %+v", res)
+	}
+	if res.DiskIOPercent < 0 || res.DiskIOPercent > 100 || res.DiskReadMBps < 0 || res.DiskWriteMBps < 0 {
+		t.Fatalf("unexpected resource disk IO metrics: %+v", res)
 	}
 }
 

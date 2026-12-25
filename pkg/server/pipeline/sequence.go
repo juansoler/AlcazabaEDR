@@ -73,6 +73,12 @@ func (s *SequenceCorrelator) Evaluate(ev *NormalizedEvent) []SequenceMatch {
 	if m, ok := s.checkUserWritableExecEgress(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
 		matches = append(matches, m)
 	}
+	if m, ok := s.checkInfostealerExfil(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
+		matches = append(matches, m)
+	}
+	if m, ok := s.checkServiceExploitEgress(ev, hist); ok && s.allowFire(ev.HostID, m.RuleID, ev.Timestamp) {
+		matches = append(matches, m)
+	}
 
 	return matches
 }
@@ -489,4 +495,77 @@ func (s *SequenceCorrelator) checkRansomwarePrecursor(ev *NormalizedEvent, hist 
 			"file_path":    behEv.Hash.FilePath,
 		},
 	}, true
+}
+
+func (s *SequenceCorrelator) checkInfostealerExfil(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {
+	if ev.Type != EventTypeNetwork || ev.Network == nil || !isExternalIP(ev.Network.DstAddr) {
+		return SequenceMatch{}, false
+	}
+	windowStart := ev.Timestamp.Add(-120 * time.Second)
+	for i := len(hist) - 1; i >= 0; i-- {
+		prev := hist[i]
+		if prev.Timestamp.Before(windowStart) {
+			break
+		}
+		if prev.Type == EventTypeProcess && prev.Process != nil {
+			if !hasInfostealerVaultAccess(strings.ToLower(baseName(prev.Process.Name)), prev.Process.CommandLine) {
+				continue
+			}
+			if !isDescendantOrSelfPID(hist, prev.Process.PID, ev.Network.PID) {
+				continue
+			}
+			return SequenceMatch{
+				RuleID:      "seq-infostealer-exfil",
+				Title:       "Sequence: Credential Vault Access Followed by External Exfiltration",
+				Severity:    "critical",
+				Score:       95,
+				Description: fmt.Sprintf("Process %q (PID %d) accessed credential vaults and sent outbound traffic to %s:%d within 120s.", prev.Process.Name, prev.Process.PID, ev.Network.DstIP, ev.Network.DstPort),
+				MitreTags:   []string{"attack.credential_access", "attack.t1555.003", "attack.exfiltration", "attack.t1041"},
+				EventData: map[string]interface{}{
+					"pid":            prev.Process.PID,
+					"process_name":   prev.Process.Name,
+					"remote_address": ev.Network.DstIP,
+					"remote_port":    ev.Network.DstPort,
+				},
+			}, true
+		}
+	}
+	return SequenceMatch{}, false
+}
+
+func (s *SequenceCorrelator) checkServiceExploitEgress(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {
+	if ev.Type != EventTypeNetwork || ev.Network == nil || !isExternalIP(ev.Network.DstAddr) {
+		return SequenceMatch{}, false
+	}
+	windowStart := ev.Timestamp.Add(-60 * time.Second)
+	for i := len(hist) - 1; i >= 0; i-- {
+		prev := hist[i]
+		if prev.Timestamp.Before(windowStart) {
+			break
+		}
+		if prev.Type == EventTypeProcess && prev.Process != nil {
+			if !webServerSpawnsShell(baseName(prev.Process.ParentName), strings.ToLower(baseName(prev.Process.Name))) {
+				continue
+			}
+			if !isDescendantOrSelfPID(hist, prev.Process.PID, ev.Network.PID) {
+				continue
+			}
+			return SequenceMatch{
+				RuleID:      "seq-cve-service-rce",
+				Title:       "Sequence: Exposed Service RCE Shell Making External Connection",
+				Severity:    "critical",
+				Score:       95,
+				Description: fmt.Sprintf("Service %q spawned %q (PID %d), followed within 60s by outbound connection to %s:%d.", prev.Process.ParentName, prev.Process.Name, prev.Process.PID, ev.Network.DstIP, ev.Network.DstPort),
+				MitreTags:   []string{"attack.initial_access", "attack.t1190", "attack.execution", "attack.t1059"},
+				EventData: map[string]interface{}{
+					"pid":            prev.Process.PID,
+					"process_name":   prev.Process.Name,
+					"parent_name":    prev.Process.ParentName,
+					"remote_address": ev.Network.DstIP,
+					"remote_port":    ev.Network.DstPort,
+				},
+			}, true
+		}
+	}
+	return SequenceMatch{}, false
 }

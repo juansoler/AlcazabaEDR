@@ -2,40 +2,46 @@ package sysmgmt
 
 // QuickMetrics holds lightweight endpoint resource metrics sent in every heartbeat.
 type QuickMetrics struct {
-	CPUPercent   float64 `json:"cpu_percent"`
-	MemPercent   float64 `json:"mem_percent"`
-	MemUsedMB    uint64  `json:"mem_used_mb"`
-	MemTotalMB   uint64  `json:"mem_total_mb"`
-	DiskPercent  float64 `json:"disk_percent"`
-	DiskUsedGB   float64 `json:"disk_used_gb"`
-	DiskTotalGB  float64 `json:"disk_total_gb"`
-	OSUptimeSec  uint64  `json:"os_uptime_sec"`
-	ProcessCount int     `json:"proc_count"`
-	OSVersion    string  `json:"os_version"`
-	CPUCores     int     `json:"cpu_cores"`
+	CPUPercent    float64 `json:"cpu_percent"`
+	MemPercent    float64 `json:"mem_percent"`
+	MemUsedMB     uint64  `json:"mem_used_mb"`
+	MemTotalMB    uint64  `json:"mem_total_mb"`
+	DiskPercent   float64 `json:"disk_percent"`
+	DiskUsedGB    float64 `json:"disk_used_gb"`
+	DiskTotalGB   float64 `json:"disk_total_gb"`
+	DiskIOPercent float64 `json:"disk_io_percent"`
+	DiskReadMBps  float64 `json:"disk_read_mbps"`
+	DiskWriteMBps float64 `json:"disk_write_mbps"`
+	OSUptimeSec   uint64  `json:"os_uptime_sec"`
+	ProcessCount  int     `json:"proc_count"`
+	OSVersion     string  `json:"os_version"`
+	CPUCores      int     `json:"cpu_cores"`
 }
 
 // SystemResources is the full endpoint resource snapshot returned on demand.
 type SystemResources struct {
-	HostID       string            `json:"host_id"`
-	OS           string            `json:"os"`
-	Arch         string            `json:"arch"`
-	OSVersion    string            `json:"os_version"`
-	CPUModel     string            `json:"cpu_model"`
-	CPUCores     int               `json:"cpu_cores"`
-	CPUPercent   float64           `json:"cpu_percent"`
-	LoadAvg      [3]float64        `json:"load_avg,omitempty"`
-	MemTotalMB   uint64            `json:"mem_total_mb"`
-	MemUsedMB    uint64            `json:"mem_used_mb"`
-	MemPercent   float64           `json:"mem_percent"`
-	SwapTotalMB  uint64            `json:"swap_total_mb"`
-	SwapUsedMB   uint64            `json:"swap_used_mb"`
-	Disks        []DiskUsage       `json:"disks"`
-	NetIO        []NetIOStat       `json:"net_io,omitempty"`
-	TopProcesses []ProcessResource `json:"top_processes"`
-	ProcessCount int               `json:"process_count"`
-	OSUptimeSec  uint64            `json:"os_uptime_sec"`
-	CollectedAt  int64             `json:"collected_at"`
+	HostID        string            `json:"host_id"`
+	OS            string            `json:"os"`
+	Arch          string            `json:"arch"`
+	OSVersion     string            `json:"os_version"`
+	CPUModel      string            `json:"cpu_model"`
+	CPUCores      int               `json:"cpu_cores"`
+	CPUPercent    float64           `json:"cpu_percent"`
+	LoadAvg       [3]float64        `json:"load_avg,omitempty"`
+	MemTotalMB    uint64            `json:"mem_total_mb"`
+	MemUsedMB     uint64            `json:"mem_used_mb"`
+	MemPercent    float64           `json:"mem_percent"`
+	SwapTotalMB   uint64            `json:"swap_total_mb"`
+	SwapUsedMB    uint64            `json:"swap_used_mb"`
+	Disks         []DiskUsage       `json:"disks"`
+	DiskIOPercent float64           `json:"disk_io_percent"`
+	DiskReadMBps  float64           `json:"disk_read_mbps"`
+	DiskWriteMBps float64           `json:"disk_write_mbps"`
+	NetIO         []NetIOStat       `json:"net_io,omitempty"`
+	TopProcesses  []ProcessResource `json:"top_processes"`
+	ProcessCount  int               `json:"process_count"`
+	OSUptimeSec   uint64            `json:"os_uptime_sec"`
+	CollectedAt   int64             `json:"collected_at"`
 }
 
 // DiskUsage describes one fixed filesystem/volume.

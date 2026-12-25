@@ -462,6 +462,47 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		return acted
 	}
 
+	// 0c. Virtual Patching & CVE Shield alerts => contain offending RCE process or block attacker IP.
+	if strings.HasPrefix(strings.ToLower(alert.RuleID), "vpatch/") {
+		layer := ""
+		actionTaken := ""
+		clientIP := ""
+		autoBlockAttacker := false
+		if alert.EventData != nil {
+			if v, ok := alert.EventData["layer"].(string); ok {
+				layer = strings.ToLower(strings.TrimSpace(v))
+			}
+			if v, ok := alert.EventData["action_taken"].(string); ok {
+				actionTaken = strings.ToLower(strings.TrimSpace(v))
+			}
+			if v, ok := alert.EventData["client_ip"].(string); ok {
+				clientIP = strings.TrimSpace(v)
+			}
+			if v, ok := alert.EventData["auto_block_attacker"].(bool); ok {
+				autoBlockAttacker = v
+			}
+		}
+		acted := false
+		if layer == "runtime_guard" && pidStr != "" && !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
+			if rs.prevention.reserveAutoTarget(alert.HostID, "vpatch_term:"+pidStr) {
+				if rs.dispatchAutoAction(alert, "terminate", pidStr, "process", filePath, false) {
+					rs.prevention.autoTerminated.Add(1)
+					acted = true
+				}
+			}
+		}
+		if autoBlockAttacker && actionTaken == "blocked" && clientIP != "" && !strings.HasPrefix(clientIP, "127.") && clientIP != "::1" {
+			if rs.prevention.reserveAutoTarget(alert.HostID, "vpatch_ip:"+clientIP) {
+				if rs.dispatchAutoAction(alert, "block", clientIP, "network", "", false) {
+					acted = true
+				}
+			}
+		}
+		if acted {
+			return true
+		}
+	}
+
 	// 1. High-certainty malware artifact (YARA, ThreatFox IOC, VirusTotal/MalwareBazaar/CIRCL)
 	if isHighCertaintyFileAlert(alert) && filePath != "" && !isProtectedAutoQuarantinePath(filePath) {
 		if !rs.prevention.reserveAutoTarget(alert.HostID, filePath) {

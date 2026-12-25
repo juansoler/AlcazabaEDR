@@ -79,14 +79,80 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 			allAlerts = append(allAlerts, i)
 		}
 	}
-	// Agent-side YARA, FIM, Registry, Behavior, URL, and Email matches.
+	// Agent-side YARA, FIM, Registry, Behavior, Virtual Patching, URL, and Email matches.
 	allAlerts = append(allAlerts, evaluateAgentYARAHit(event)...)
 	allAlerts = append(allAlerts, evaluateAgentFIMEvent(event)...)
 	allAlerts = append(allAlerts, evaluateAgentRegistryEvent(event)...)
 	allAlerts = append(allAlerts, evaluateAgentBehaviorEvent(event)...)
+	allAlerts = append(allAlerts, evaluateAgentVPatchEvent(event)...)
 	allAlerts = append(allAlerts, evaluateURLAndDNSEvent(ctx, event, urlMatcher, urlRep)...)
 	allAlerts = append(allAlerts, evaluateAgentEmailEvent(event, urlMatcher, hashMatcher)...)
 	return allAlerts, nil
+}
+
+func evaluateAgentVPatchEvent(event *pb.Event) []Alert {
+	h := event.GetHash()
+	if h == nil {
+		return nil
+	}
+	payload, ok := common.DecodeVirtualPatchPayload(h.ProcessName)
+	if !ok {
+		return nil
+	}
+	sev := strings.ToLower(strings.TrimSpace(payload.Severity))
+	switch sev {
+	case "critical", "high", "medium", "low":
+	default:
+		sev = "high"
+	}
+	score := 75.0
+	if payload.ActionTaken == "blocked" || payload.ActionTaken == "rate_limited" || payload.ActionTaken == "contained" {
+		score = 90.0
+	}
+	title := fmt.Sprintf("Escudo Virtual [%s]: %s", strings.ToUpper(payload.ActionTaken), payload.RuleName)
+	if payload.CVEID != "" {
+		title = fmt.Sprintf("Escudo %s [%s]: %s", payload.CVEID, strings.ToUpper(payload.ActionTaken), payload.RuleName)
+	}
+	desc := fmt.Sprintf("Capa externa %s protegió el servicio frente a %s (origen %s, %s %s, patrón %s).",
+		payload.Layer, payload.CVEID, payload.ClientIP, payload.Method, payload.Path, payload.PatternID)
+
+	return []Alert{{
+		ID:          fmt.Sprintf("vpatch_%s_%s_%d", payload.RuleID, event.HostId, time.Now().UnixNano()),
+		RuleID:      "vpatch/" + payload.RuleID,
+		RuleTitle:   title,
+		Severity:    sev,
+		Description: desc,
+		HostID:      event.HostId,
+		EventID:     event.EventId,
+		Timestamp:   time.Now(),
+		EventData: map[string]interface{}{
+			"rule_id":         payload.RuleID,
+			"cve_id":          payload.CVEID,
+			"rule_name":       payload.RuleName,
+			"layer":           payload.Layer,
+			"action_taken":    payload.ActionTaken,
+			"client_ip":       payload.ClientIP,
+			"method":          payload.Method,
+			"path":            payload.Path,
+			"pattern_id":      payload.PatternID,
+			"matched_snippet": payload.MatchedSnippet,
+			"upstream":        payload.Upstream,
+			"port":            payload.Port,
+			"process_name":    payload.ProcessName,
+			"pid":             payload.PID,
+		},
+		Category:        "virtual_patch",
+		Tags:            []string{"virtual_patch", "cve_shield", "attack.initial_access", "attack.t1190"},
+		Status:          "new",
+		Score:           score,
+		DetectionMethod: "virtual_patch",
+		DetectionType:   "cve_shield",
+		Engine:          "vpatch_shield",
+		EngineVersion:   "1",
+		Source:          "agent_vpatch",
+		IOCType:         "ip",
+		IOCValue:        payload.ClientIP,
+	}}
 }
 
 func evaluateAgentYARAHit(event *pb.Event) []Alert {
@@ -196,6 +262,10 @@ func evaluateAgentBehaviorEvent(event *pb.Event) []Alert {
 	case common.BehaviorDiskAnomaly:
 		title = "Anomalous Process Disk Write Rate"
 		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s disk write (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))
+	case common.BehaviorDiskReadAnomaly:
+		title = "Anomalous Process Disk Read Rate"
+		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s disk read (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))
+		tags = []string{"behavior", "exfiltration", "attack.collection", "attack.t1005"}
 	case common.BehaviorNetExfilAnomaly:
 		title = "Anomalous Process Outbound Network Rate"
 		desc = fmt.Sprintf("Process %q (PID %d) sustained %.1f MB/s outbound traffic (baseline %.1f MB/s).", payload.ProcessName, payload.PID, payload.RateValue/(1<<20), payload.BaselineValue/(1<<20))

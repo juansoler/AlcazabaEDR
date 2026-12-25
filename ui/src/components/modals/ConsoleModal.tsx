@@ -61,7 +61,7 @@ export function ConsoleModal({
         const d = await r.json().catch(() => ({}));
         if (!d.resources) return d.error || 'No se pudieron obtener recursos.';
         const res = d.resources;
-        return `CPU: ${res.cpu_percent}% (${res.cpu_cores} cores) | RAM: ${res.mem_used_mb}/${res.mem_total_mb} MB (${res.mem_percent}%)\nUptime OS: ${Math.floor((res.os_uptime_sec || 0) / 3600)}h | Procesos: ${res.process_count}\nDiscos:\n` +
+        return `CPU: ${res.cpu_percent}% (${res.cpu_cores} cores) | RAM: ${res.mem_used_mb}/${res.mem_total_mb} MB (${res.mem_percent}%)\nDisco I/O: ${res.disk_io_percent ?? 0}% (L: ${res.disk_read_mbps ?? 0} MB/s, E: ${res.disk_write_mbps ?? 0} MB/s)\nUptime OS: ${Math.floor((res.os_uptime_sec || 0) / 3600)}h | Procesos: ${res.process_count}\nEspacio en discos:\n` +
           (res.disks || []).map((dk: { mount: string; used_gb: number; total_gb: number; used_percent: number }) => `  ${dk.mount}: ${dk.used_gb}/${dk.total_gb} GB (${dk.used_percent}%)`).join('\n');
       }
       case 'apps': {

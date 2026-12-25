@@ -12,16 +12,19 @@ type AnomalyKind string
 
 const (
 	AnomalyDiskWrite AnomalyKind = "excessive_disk_write"
+	AnomalyDiskRead  AnomalyKind = "excessive_disk_read"
 	AnomalyNetOut    AnomalyKind = "excessive_net_out"
 	AnomalyCPUHigh   AnomalyKind = "excessive_cpu"
 )
 
 // BehaviorThresholds configures when a process is flagged for excessive
-// disk writes (possible ransomware), outbound network activity (possible exfiltration),
-// or sustained high CPU usage.
+// disk writes (possible ransomware), disk reads (possible exfiltration/staging),
+// outbound network activity (possible exfiltration), or sustained high CPU usage.
 type BehaviorThresholds struct {
-	// DiskWriteBytesPerSec is the absolute floor above which a spike is flagged.
+	// DiskWriteBytesPerSec is the absolute floor above which a write spike is flagged.
 	DiskWriteBytesPerSec uint64
+	// DiskReadBytesPerSec is the absolute floor above which a read spike is flagged.
+	DiskReadBytesPerSec uint64
 	// NetOutBytesPerSec is the absolute floor for outbound network bytes/sec.
 	NetOutBytesPerSec uint64
 	// CPUPercentFloor is the sustained CPU % floor above which a process is flagged.
@@ -37,6 +40,7 @@ type BehaviorThresholds struct {
 func DefaultBehaviorThresholds() BehaviorThresholds {
 	return BehaviorThresholds{
 		DiskWriteBytesPerSec: 30 << 20, // 30 MB/s sustained write
+		DiskReadBytesPerSec:  50 << 20, // 50 MB/s sustained read
 		NetOutBytesPerSec:    20 << 20, // 20 MB/s sustained outbound
 		CPUPercentFloor:      65.0,
 		CPUSustainedSamples:  15,
@@ -88,6 +92,7 @@ type BehaviorMonitor struct {
 	thresholds BehaviorThresholds
 	allowlist  map[string]bool
 	disk       map[uint32]*procSample
+	diskRead   map[uint32]*procSample
 	netOut     map[uint32]*procSample
 	cpu        map[uint32]*cpuSample
 }
@@ -95,6 +100,9 @@ type BehaviorMonitor struct {
 // NewBehaviorMonitor creates a monitor with the given thresholds and allowlisted
 // process names or paths (case-insensitive).
 func NewBehaviorMonitor(thresholds BehaviorThresholds, allowed []string) *BehaviorMonitor {
+	if thresholds.DiskReadBytesPerSec == 0 {
+		thresholds.DiskReadBytesPerSec = 50 << 20
+	}
 	if thresholds.CPUPercentFloor <= 0 {
 		thresholds.CPUPercentFloor = 65.0
 	}
@@ -111,6 +119,7 @@ func NewBehaviorMonitor(thresholds BehaviorThresholds, allowed []string) *Behavi
 		thresholds: thresholds,
 		allowlist:  al,
 		disk:       make(map[uint32]*procSample),
+		diskRead:   make(map[uint32]*procSample),
 		netOut:     make(map[uint32]*procSample),
 		cpu:        make(map[uint32]*cpuSample),
 	}
@@ -136,6 +145,12 @@ func (m *BehaviorMonitor) IsAllowed(name, path string) bool {
 // an anomaly if the rate exceeds both the baseline and the configured floor.
 func (m *BehaviorMonitor) RecordDiskBytes(pid uint32, name, path string, totalBytes uint64, now time.Time) *BehaviorAnomaly {
 	return m.record(m.disk, AnomalyDiskWrite, m.thresholds.DiskWriteBytesPerSec, pid, name, path, totalBytes, now)
+}
+
+// RecordDiskReadBytes records cumulative bytes read by pid at now and returns
+// an anomaly if the rate exceeds both the baseline and the configured floor.
+func (m *BehaviorMonitor) RecordDiskReadBytes(pid uint32, name, path string, totalBytes uint64, now time.Time) *BehaviorAnomaly {
+	return m.record(m.diskRead, AnomalyDiskRead, m.thresholds.DiskReadBytesPerSec, pid, name, path, totalBytes, now)
 }
 
 // RecordNetOutBytes records cumulative outbound bytes sent by pid at now.
@@ -291,6 +306,11 @@ func (m *BehaviorMonitor) PruneActivePIDs(active map[uint32]struct{}) {
 	for pid := range m.disk {
 		if _, alive := active[pid]; !alive {
 			delete(m.disk, pid)
+		}
+	}
+	for pid := range m.diskRead {
+		if _, alive := active[pid]; !alive {
+			delete(m.diskRead, pid)
 		}
 	}
 	for pid := range m.netOut {

@@ -157,3 +157,34 @@ func TestMaintenancePayloadSigning(t *testing.T) {
 		t.Fatal("expected tampered payload to fail verification")
 	}
 }
+
+func TestMatchHostMaintenanceWindow(t *testing.T) {
+	now := time.Date(2026, 12, 9, 3, 15, 0, 0, time.UTC)
+	windows := []MaintenanceWindow{
+		{
+			ID:            "mw-host",
+			HostID:        "host-a",
+			Name:          "Nightly ETL",
+			ProcessPath:   `C:\Tools\etl.exe`,
+			MaxCPUPercent: 90,
+			MaxDiskMBps:   200,
+			StartsAt:      now.Add(-time.Hour).Unix(),
+			EndsAt:        now.Add(time.Hour).Unix(),
+			Enabled:       true,
+		},
+	}
+
+	if w, ok := MatchHostMaintenanceWindow(windows, "host-a", now, 0, 150); !ok || w == nil || w.ID != "mw-host" {
+		t.Fatalf("expected host match within disk quota, got ok=%v w=%+v", ok, w)
+	}
+	if _, ok := MatchHostMaintenanceWindow(windows, "host-a", now, 0, 250); ok {
+		t.Fatal("expected mismatch when disk MB/s exceeds quota")
+	}
+	if _, ok := MatchHostMaintenanceWindow(windows, "host-b", now, 0, 100); ok {
+		t.Fatal("expected mismatch for different host")
+	}
+	windows[0].RevokedAt = now.Unix()
+	if _, ok := MatchHostMaintenanceWindow(windows, "host-a", now, 0, 100); ok {
+		t.Fatal("expected mismatch for revoked window")
+	}
+}

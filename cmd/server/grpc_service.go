@@ -161,6 +161,7 @@ type Server struct {
 	maintenanceServer *MaintenanceServer
 	uebaServer        *UEBAServer
 	protectionServer  *ProtectionServer
+	vpatchServer      *VPatchServer
 	updateManager     *UpdateManager
 }
 

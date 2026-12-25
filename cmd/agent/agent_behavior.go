@@ -73,8 +73,11 @@ func startBehaviorContainmentLoop(ctx context.Context) {
 				if p.ProcessID < minUserPID || p.ProcessID == uint32(os.Getpid()) || isProtectedProcess(p) {
 					continue
 				}
-				if written, ok := collectors.ReadProcessWriteBytes(p.ProcessID); ok {
+				if readBytes, written, ok := collectors.ReadProcessIOBytes(p.ProcessID); ok {
 					if anomaly := monitor.RecordDiskBytes(p.ProcessID, p.Name, p.ExePath, written, now); anomaly != nil {
+						handleProcessResourceAnomaly(anomaly, p, now)
+					}
+					if anomaly := monitor.RecordDiskReadBytes(p.ProcessID, p.Name, p.ExePath, readBytes, now); anomaly != nil {
 						handleProcessResourceAnomaly(anomaly, p, now)
 					}
 				}
@@ -132,7 +135,7 @@ func handleProcessResourceAnomaly(anomaly *collectors.BehaviorAnomaly, p collect
 	switch anomaly.Kind {
 	case collectors.AnomalyCPUHigh:
 		cpuPct = anomaly.RateBps
-	case collectors.AnomalyDiskWrite:
+	case collectors.AnomalyDiskWrite, collectors.AnomalyDiskRead:
 		diskMBps = anomaly.RateBps / (1 << 20)
 	}
 
@@ -153,6 +156,7 @@ func handleProcessResourceAnomaly(anomaly *collectors.BehaviorAnomaly, p collect
 	signals := common.BehaviorSignals{
 		SustainedCPUAnomaly: anomaly.Kind == collectors.AnomalyCPUHigh,
 		DiskWriteAnomaly:    anomaly.Kind == collectors.AnomalyDiskWrite,
+		DiskReadAnomaly:     anomaly.Kind == collectors.AnomalyDiskRead,
 		PrecedingNetExfil:   anomaly.Kind == collectors.AnomalyNetOut,
 		FirstSeenUnsigned:   p.ExePath != "" && !meta.signedValid,
 		UserOrTempPath:      isUserOrTempExecPath(p.ExePath),
@@ -172,6 +176,11 @@ func handleProcessResourceAnomaly(anomaly *collectors.BehaviorAnomaly, p collect
 		ruleID = "behavior/net-exfil-anomaly"
 		title = "Anomalía de tráfico saliente"
 		desc = fmt.Sprintf("Tráfico saliente inusual: %.1f MB/s (baseline %.1f MB/s)", anomaly.RateBps/(1<<20), anomaly.BaselineBps/(1<<20))
+	case collectors.AnomalyDiskRead:
+		kind = common.BehaviorDiskReadAnomaly
+		ruleID = "behavior/disk-read-anomaly"
+		title = "Anomalía de lectura en disco"
+		desc = fmt.Sprintf("Tasa de lectura inusual: %.1f MB/s (baseline %.1f MB/s)", anomaly.RateBps/(1<<20), anomaly.BaselineBps/(1<<20))
 	default:
 		kind = common.BehaviorDiskAnomaly
 		ruleID = "behavior/disk-write-anomaly"

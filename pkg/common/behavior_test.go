@@ -12,14 +12,23 @@ func TestComputeCompositeRiskScore(t *testing.T) {
 		t.Fatalf("canary hit score=%d sev=%s reasons=%v", score, sev, reasons)
 	}
 
-	// CPU + Disk anomaly suppressed when maintenance window matches
+	// CPU + Disk write + Disk read anomaly suppressed when maintenance window matches
 	score, sev, _ = ComputeCompositeRiskScore(BehaviorSignals{
 		SustainedCPUAnomaly:    true,
 		DiskWriteAnomaly:       true,
+		DiskReadAnomaly:        true,
 		MaintenanceWindowMatch: true,
 	})
 	if score != 0 || sev != "low" {
 		t.Fatalf("expected 0 when maintenance window matches, got %d (%s)", score, sev)
+	}
+
+	// Disk read anomaly without maintenance window scores +25
+	score, sev, reasons = ComputeCompositeRiskScore(BehaviorSignals{
+		DiskReadAnomaly: true,
+	})
+	if score != 25 || sev != "low" || len(reasons) != 1 {
+		t.Fatalf("expected 25 (low) for disk read anomaly alone, got %d (%s) reasons=%v", score, sev, reasons)
 	}
 
 	// CPU + Disk + unsigned first-seen + temp path without maintenance window

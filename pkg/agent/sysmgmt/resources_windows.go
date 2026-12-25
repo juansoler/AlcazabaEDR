@@ -27,7 +27,161 @@ var (
 	procGetDriveType       = kernel32.NewProc("GetDriveTypeW")
 	procGetDiskFreeSpaceEx = kernel32.NewProc("GetDiskFreeSpaceExW")
 	procGetProcessMemory   = psapi.NewProc("GetProcessMemoryInfo")
+
+	pdh                         = windows.NewLazySystemDLL("pdh.dll")
+	procPdhOpenQueryW           = pdh.NewProc("PdhOpenQueryW")
+	procPdhAddEnglishCounterW   = pdh.NewProc("PdhAddEnglishCounterW")
+	procPdhCollectQueryData     = pdh.NewProc("PdhCollectQueryData")
+	procPdhGetFormattedCounterV = pdh.NewProc("PdhGetFormattedCounterValue")
+	procPdhCloseQuery           = pdh.NewProc("PdhCloseQuery")
 )
+
+const (
+	pdhFmtDouble        = 0x00000200
+	pdhCStatusValidData = 0x00000000
+	pdhCStatusNewData   = 0x00000001
+)
+
+type pdhFmtCounterValueDouble struct {
+	CStatus     uint32
+	_           uint32
+	DoubleValue float64
+}
+
+type winDiskPDH struct {
+	query         uintptr
+	cActivity     uintptr
+	cReadBytes    uintptr
+	cWriteBytes   uintptr
+	isIdleCounter bool
+	initialized   bool
+}
+
+func (p *winDiskPDH) close() {
+	if p.query != 0 {
+		_, _, _ = procPdhCloseQuery.Call(p.query)
+		p.query = 0
+		p.cActivity = 0
+		p.cReadBytes = 0
+		p.cWriteBytes = 0
+		p.initialized = false
+	}
+}
+
+func (p *winDiskPDH) ensureOpen() bool {
+	if p.initialized {
+		return true
+	}
+	var q uintptr
+	r1, _, _ := procPdhOpenQueryW.Call(0, 0, uintptr(unsafe.Pointer(&q)))
+	if r1 != 0 || q == 0 {
+		return false
+	}
+	addCounter := func(path string) (uintptr, bool) {
+		ptr, err := syscall.UTF16PtrFromString(path)
+		if err != nil {
+			return 0, false
+		}
+		var h uintptr
+		rc, _, _ := procPdhAddEnglishCounterW.Call(q, uintptr(unsafe.Pointer(ptr)), 0, uintptr(unsafe.Pointer(&h)))
+		if rc != 0 || h == 0 {
+			return 0, false
+		}
+		return h, true
+	}
+	var cAct uintptr
+	isIdle := true
+	if h, ok := addCounter(`\PhysicalDisk(_Total)\% Idle Time`); ok {
+		cAct = h
+	} else if h, ok := addCounter(`\PhysicalDisk(_Total)\% Disk Time`); ok {
+		cAct = h
+		isIdle = false
+	}
+	cRead, _ := addCounter(`\PhysicalDisk(_Total)\Disk Read Bytes/sec`)
+	cWrite, _ := addCounter(`\PhysicalDisk(_Total)\Disk Write Bytes/sec`)
+	if cAct == 0 && cRead == 0 && cWrite == 0 {
+		_, _, _ = procPdhCloseQuery.Call(q)
+		return false
+	}
+	p.query = q
+	p.cActivity = cAct
+	p.cReadBytes = cRead
+	p.cWriteBytes = cWrite
+	p.isIdleCounter = isIdle
+	p.initialized = true
+	return true
+}
+
+func (p *winDiskPDH) collect() bool {
+	if !p.ensureOpen() {
+		return false
+	}
+	r1, _, _ := procPdhCollectQueryData.Call(p.query)
+	return r1 == 0
+}
+
+func readPDHDouble(counter uintptr) (float64, bool) {
+	if counter == 0 {
+		return 0, false
+	}
+	var val pdhFmtCounterValueDouble
+	r1, _, _ := procPdhGetFormattedCounterV.Call(counter, pdhFmtDouble, 0, uintptr(unsafe.Pointer(&val)))
+	if r1 != 0 {
+		return 0, false
+	}
+	if val.CStatus != pdhCStatusValidData && val.CStatus != pdhCStatusNewData {
+		return 0, false
+	}
+	if math.IsNaN(val.DoubleValue) || math.IsInf(val.DoubleValue, 0) {
+		return 0, false
+	}
+	return val.DoubleValue, true
+}
+
+func computeDiskActivePercent(idlePct float64) float64 {
+	active := 100.0 - idlePct
+	if active < 0 {
+		active = 0
+	}
+	if active > 100 {
+		active = 100
+	}
+	return math.Round(active*10) / 10
+}
+
+func clampDiskPercent(pct float64) float64 {
+	if pct < 0 {
+		return 0
+	}
+	if pct > 100 {
+		return 100
+	}
+	return math.Round(pct*10) / 10
+}
+
+func bytesPerSecToMBps(bps float64) float64 {
+	if bps <= 0 {
+		return 0
+	}
+	return math.Round((bps/(1024*1024))*10) / 10
+}
+
+func (p *winDiskPDH) readValues() (ioPct, readMBps, writeMBps float64) {
+	if raw, ok := readPDHDouble(p.cActivity); ok {
+		if p.isIdleCounter {
+			ioPct = computeDiskActivePercent(raw)
+		} else {
+			ioPct = clampDiskPercent(raw)
+		}
+	}
+	if raw, ok := readPDHDouble(p.cReadBytes); ok {
+		readMBps = bytesPerSecToMBps(raw)
+	}
+	if raw, ok := readPDHDouble(p.cWriteBytes); ok {
+		writeMBps = bytesPerSecToMBps(raw)
+	}
+	return ioPct, readMBps, writeMBps
+}
 
 type memoryStatusEx struct {
 	Length               uint32
@@ -55,15 +209,47 @@ type processMemoryCounters struct {
 }
 
 var (
-	lastCPUMu   sync.Mutex
-	lastIdle    uint64
-	lastKernel  uint64
-	lastUser    uint64
-	hasLastCPU  bool
-	cachedOSVer string
-	cachedCPU   string
-	staticOnce  sync.Once
+	lastCPUMu         sync.Mutex
+	lastIdle          uint64
+	lastKernel        uint64
+	lastUser          uint64
+	hasLastCPU        bool
+	quickDiskMu       sync.Mutex
+	quickDiskPDH      winDiskPDH
+	hasQuickDiskBase  bool
+	lastDiskSampleAt  time.Time
+	lastDiskIOPct     float64
+	lastDiskReadMBps  float64
+	lastDiskWriteMBps float64
+	cachedOSVer       string
+	cachedCPU         string
+	staticOnce        sync.Once
 )
+
+func sampleQuickDiskIO() (ioPct, readMBps, writeMBps float64) {
+	quickDiskMu.Lock()
+	defer quickDiskMu.Unlock()
+
+	if !hasQuickDiskBase {
+		if quickDiskPDH.collect() {
+			hasQuickDiskBase = true
+			lastDiskSampleAt = time.Now()
+		}
+		return 0, 0, 0
+	}
+	if time.Since(lastDiskSampleAt) < time.Second {
+		return lastDiskIOPct, lastDiskReadMBps, lastDiskWriteMBps
+	}
+	if !quickDiskPDH.collect() {
+		return lastDiskIOPct, lastDiskReadMBps, lastDiskWriteMBps
+	}
+	ioPct, readMBps, writeMBps = quickDiskPDH.readValues()
+	lastDiskSampleAt = time.Now()
+	lastDiskIOPct = ioPct
+	lastDiskReadMBps = readMBps
+	lastDiskWriteMBps = writeMBps
+	return ioPct, readMBps, writeMBps
+}
 
 func loadStaticHostInfo() {
 	staticOnce.Do(func() {
@@ -319,18 +505,23 @@ func CollectQuickMetrics() QuickMetrics {
 		lastCPUMu.Unlock()
 	}
 
+	diskIOPct, diskReadMBps, diskWriteMBps := sampleQuickDiskIO()
+
 	return QuickMetrics{
-		CPUPercent:   cpuPct,
-		MemPercent:   memPct,
-		MemUsedMB:    usedMB,
-		MemTotalMB:   totalMB,
-		DiskPercent:  diskPct,
-		DiskUsedGB:   diskUsed,
-		DiskTotalGB:  diskTotal,
-		OSUptimeSec:  readOSUptimeSec(),
-		ProcessCount: countProcessesFast(),
-		OSVersion:    cachedOSVer,
-		CPUCores:     runtime.NumCPU(),
+		CPUPercent:    cpuPct,
+		MemPercent:    memPct,
+		MemUsedMB:     usedMB,
+		MemTotalMB:    totalMB,
+		DiskPercent:   diskPct,
+		DiskUsedGB:    diskUsed,
+		DiskTotalGB:   diskTotal,
+		DiskIOPercent: diskIOPct,
+		DiskReadMBps:  diskReadMBps,
+		DiskWriteMBps: diskWriteMBps,
+		OSUptimeSec:   readOSUptimeSec(),
+		ProcessCount:  countProcessesFast(),
+		OSVersion:     cachedOSVer,
+		CPUCores:      runtime.NumCPU(),
 	}
 }
 
@@ -338,6 +529,10 @@ func CollectQuickMetrics() QuickMetrics {
 func CollectResources(ctx context.Context, hostID string) SystemResources {
 	loadStaticHostInfo()
 	i1, k1, u1, ok1 := readSystemTimes()
+	var diskPDH winDiskPDH
+	defer diskPDH.close()
+	diskBaseOK := diskPDH.collect()
+
 	select {
 	case <-ctx.Done():
 	case <-time.After(250 * time.Millisecond):
@@ -348,28 +543,35 @@ func CollectResources(ctx context.Context, hostID string) SystemResources {
 			cpuPct = computeCPUDelta(i1, k1, u1, i2, k2, u2)
 		}
 	}
+	var diskIOPct, diskReadMBps, diskWriteMBps float64
+	if diskBaseOK && diskPDH.collect() {
+		diskIOPct, diskReadMBps, diskWriteMBps = diskPDH.readValues()
+	}
 
 	totalMB, usedMB, memPct, swapTotal, swapUsed := readMemoryInfo()
 	disks := readFixedDisks()
 	topProcs, procCount := snapshotProcesses(totalMB)
 
 	return SystemResources{
-		HostID:       hostID,
-		OS:           runtime.GOOS,
-		Arch:         runtime.GOARCH,
-		OSVersion:    cachedOSVer,
-		CPUModel:     cachedCPU,
-		CPUCores:     runtime.NumCPU(),
-		CPUPercent:   cpuPct,
-		MemTotalMB:   totalMB,
-		MemUsedMB:    usedMB,
-		MemPercent:   memPct,
-		SwapTotalMB:  swapTotal,
-		SwapUsedMB:   swapUsed,
-		Disks:        disks,
-		TopProcesses: topProcs,
-		ProcessCount: procCount,
-		OSUptimeSec:  readOSUptimeSec(),
-		CollectedAt:  time.Now().Unix(),
+		HostID:        hostID,
+		OS:            runtime.GOOS,
+		Arch:          runtime.GOARCH,
+		OSVersion:     cachedOSVer,
+		CPUModel:      cachedCPU,
+		CPUCores:      runtime.NumCPU(),
+		CPUPercent:    cpuPct,
+		MemTotalMB:    totalMB,
+		MemUsedMB:     usedMB,
+		MemPercent:    memPct,
+		SwapTotalMB:   swapTotal,
+		SwapUsedMB:    swapUsed,
+		Disks:         disks,
+		DiskIOPercent: diskIOPct,
+		DiskReadMBps:  diskReadMBps,
+		DiskWriteMBps: diskWriteMBps,
+		TopProcesses:  topProcs,
+		ProcessCount:  procCount,
+		OSUptimeSec:   readOSUptimeSec(),
+		CollectedAt:   time.Now().Unix(),
 	}
 }

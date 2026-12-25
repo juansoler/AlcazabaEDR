@@ -19,20 +19,32 @@ type ioCounters struct {
 	OtherTransferCount  uint64
 }
 
-// ReadProcessWriteBytes returns cumulative bytes written by pid, or false if unavailable.
-func ReadProcessWriteBytes(pid uint32) (uint64, bool) {
+// ReadProcessIOBytes returns cumulative read and write transfer bytes for pid.
+func ReadProcessIOBytes(pid uint32) (readBytes, writeBytes uint64, ok bool) {
 	h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
 	if err != nil {
-		return 0, false
+		return 0, 0, false
 	}
 	defer windows.CloseHandle(h)
 
 	var counters ioCounters
 	r1, _, _ := procGetProcessIoCounters.Call(uintptr(h), uintptr(unsafe.Pointer(&counters)))
 	if r1 == 0 {
-		return 0, false
+		return 0, 0, false
 	}
-	return counters.WriteTransferCount, true
+	return counters.ReadTransferCount, counters.WriteTransferCount, true
+}
+
+// ReadProcessWriteBytes returns cumulative bytes written by pid, or false if unavailable.
+func ReadProcessWriteBytes(pid uint32) (uint64, bool) {
+	_, written, ok := ReadProcessIOBytes(pid)
+	return written, ok
+}
+
+// ReadProcessReadBytes returns cumulative bytes read by pid, or false if unavailable.
+func ReadProcessReadBytes(pid uint32) (uint64, bool) {
+	read, _, ok := ReadProcessIOBytes(pid)
+	return read, ok
 }
 
 // ReadProcessCPUTimeNS returns cumulative kernel+user CPU time in nanoseconds for pid.

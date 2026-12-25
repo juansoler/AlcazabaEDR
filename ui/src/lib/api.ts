@@ -179,6 +179,9 @@ export function normalizeAgent(raw: Record<string, unknown>): Agent {
     diskPercent: raw.disk_percent !== undefined ? Number(raw.disk_percent) : undefined,
     diskUsedGb: raw.disk_used_gb !== undefined ? Number(raw.disk_used_gb) : undefined,
     diskTotalGb: raw.disk_total_gb !== undefined ? Number(raw.disk_total_gb) : undefined,
+    diskIoPercent: raw.disk_io_percent !== undefined ? Number(raw.disk_io_percent) : undefined,
+    diskReadMbps: raw.disk_read_mbps !== undefined ? Number(raw.disk_read_mbps) : undefined,
+    diskWriteMbps: raw.disk_write_mbps !== undefined ? Number(raw.disk_write_mbps) : undefined,
     osUptimeSec: raw.os_uptime_sec !== undefined ? Number(raw.os_uptime_sec) : undefined,
     procCount: raw.proc_count !== undefined ? Number(raw.proc_count) : undefined,
     osVersion: raw.os_version ? String(raw.os_version) : undefined,
@@ -470,6 +473,105 @@ export async function updateThreatIntelSettings(payload: ThreatIntelSettingsUpda
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `Error guardando configuración (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchVPatchStatus() {
+  const res = await apiFetch('/vpatch/status');
+  if (!res.ok) throw new Error(`Error cargando estado Escudo CVE (${res.status})`);
+  return res.json();
+}
+
+export async function fetchVPatchRules() {
+  const res = await apiFetch('/vpatch/rules');
+  if (!res.ok) throw new Error(`Error cargando reglas Escudo CVE (${res.status})`);
+  return res.json();
+}
+
+export async function createVPatchRule(rule: Record<string, unknown>) {
+  const res = await apiFetch('/vpatch/rules', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(rule),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error creando escudo (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function updateVPatchRule(id: string, rule: Record<string, unknown>) {
+  const res = await apiFetch(`/vpatch/rules/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(rule),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error actualizando escudo (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function deleteVPatchRule(id: string) {
+  const res = await apiFetch(`/vpatch/rules/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error eliminando escudo (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function syncVPatchRules(hostId?: string) {
+  const suffix = hostId ? `?host_id=${encodeURIComponent(hostId)}` : '';
+  const res = await apiFetch(`/vpatch/sync${suffix}`, { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error sincronizando escudos (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function testVPatchPayload(payload: {
+  rule_id?: string;
+  client_ip?: string;
+  method?: string;
+  uri?: string;
+  query?: string;
+  headers?: Record<string, string>;
+  body?: string;
+}) {
+  const res = await apiFetch('/vpatch/test', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error probando payload (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function fetchVPatchEvents(limit = 100) {
+  const res = await apiFetch(`/vpatch/events?limit=${limit}`);
+  if (!res.ok) throw new Error(`Error cargando eventos Escudo CVE (${res.status})`);
+  return res.json();
+}
+
+export async function fetchVPatchExposure() {
+  const res = await apiFetch('/vpatch/exposure');
+  if (!res.ok) throw new Error(`Error cargando exposición CVE (${res.status})`);
+  return res.json();
+}
+
+export async function refreshKEVFeed() {
+  const res = await apiFetch('/vpatch/kev/refresh', { method: 'POST' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error actualizando CISA KEV (${res.status})`);
   }
   return res.json();
 }

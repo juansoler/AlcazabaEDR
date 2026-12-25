@@ -178,6 +178,33 @@ func MatchMaintenanceWindow(windows []MaintenanceWindow, in WindowMatchInput) (*
 	return nil, false
 }
 
+// MatchHostMaintenanceWindow returns the first active maintenance window for
+// hostID whose CPU and disk I/O quotas allow the observed host-level load.
+// This is used for host-wide UEBA telemetry that has no individual process path.
+func MatchHostMaintenanceWindow(windows []MaintenanceWindow, hostID string, now time.Time, cpuPct, diskMBps float64) (*MaintenanceWindow, bool) {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	for i := range windows {
+		w := windows[i]
+		if w.HostID != "*" && hostID != "" && !strings.EqualFold(strings.TrimSpace(w.HostID), strings.TrimSpace(hostID)) {
+			continue
+		}
+		if !IsWindowActiveAt(w, now) {
+			continue
+		}
+		if w.MaxCPUPercent > 0 && cpuPct > w.MaxCPUPercent {
+			continue
+		}
+		if w.MaxDiskMBps > 0 && diskMBps > w.MaxDiskMBps {
+			continue
+		}
+		cp := w
+		return &cp, true
+	}
+	return nil, false
+}
+
 // cronWindowMatches checks if now falls within [trigger, trigger + durationMinutes)
 // for a standard 5-field cron expression (minute hour dom month dow).
 func cronWindowMatches(expr string, durationMinutes int, now time.Time) bool {

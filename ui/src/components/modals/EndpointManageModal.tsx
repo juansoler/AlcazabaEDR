@@ -258,7 +258,7 @@ export function EndpointManageModal({
     time: new Date(s.timestamp * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
     CPU: s.cpu_percent,
     RAM: s.mem_percent,
-    Disco: s.disk_percent,
+    'Disco I/O': s.disk_io_percent ?? 0,
   }));
 
   const filteredApps = apps.filter(a =>
@@ -339,7 +339,7 @@ export function EndpointManageModal({
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+              <div className="grid grid-cols-2 md:grid-cols-5 gap-3">
                 <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3.5">
                   <div className="text-xs text-slate-400">CPU ({resources?.cpu_cores ?? agent.cpuCores ?? '?'} cores)</div>
                   <div className="text-2xl font-bold text-emerald-400 mt-1">
@@ -357,12 +357,21 @@ export function EndpointManageModal({
                   </div>
                 </div>
                 <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3.5">
-                  <div className="text-xs text-slate-400">Disco Principal</div>
+                  <div className="text-xs text-slate-400">Disco I/O (L/E)</div>
+                  <div className="text-2xl font-bold text-cyan-400 mt-1">
+                    {(resources?.disk_io_percent ?? agent.diskIoPercent ?? 0).toFixed(1)}%
+                  </div>
+                  <div className="text-[11px] text-slate-500 mt-0.5">
+                    L {(resources?.disk_read_mbps ?? agent.diskReadMbps ?? 0).toFixed(1)} · E {(resources?.disk_write_mbps ?? agent.diskWriteMbps ?? 0).toFixed(1)} MB/s
+                  </div>
+                </div>
+                <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3.5">
+                  <div className="text-xs text-slate-400">Espacio Disco</div>
                   <div className="text-2xl font-bold text-amber-400 mt-1">
                     {(resources?.disks?.[0]?.used_percent ?? agent.diskPercent ?? 0).toFixed(1)}%
                   </div>
                   <div className="text-[11px] text-slate-500 mt-0.5">
-                    {resources?.disks?.[0]?.used_gb ?? agent.diskUsedGb ?? 0} / {resources?.disks?.[0]?.total_gb ?? agent.diskTotalGb ?? 0} GB
+                    {Math.round(resources?.disks?.[0]?.used_gb ?? agent.diskUsedGb ?? 0)} / {Math.round(resources?.disks?.[0]?.total_gb ?? agent.diskTotalGb ?? 0)} GB
                   </div>
                 </div>
                 <div className="bg-slate-950/70 border border-slate-800 rounded-xl p-3.5">
@@ -388,7 +397,7 @@ export function EndpointManageModal({
                         <Tooltip contentStyle={{ backgroundColor: '#0f172a', borderColor: '#334155', fontSize: 12 }} />
                         <Area type="monotone" dataKey="CPU" stroke="#10b981" fill="#10b981" fillOpacity={0.18} />
                         <Area type="monotone" dataKey="RAM" stroke="#3b82f6" fill="#3b82f6" fillOpacity={0.15} />
-                        <Area type="monotone" dataKey="Disco" stroke="#f59e0b" fill="#f59e0b" fillOpacity={0.1} />
+                        <Area type="monotone" dataKey="Disco I/O" stroke="#06b6d4" fill="#06b6d4" fillOpacity={0.15} />
                       </AreaChart>
                     </ResponsiveContainer>
                   </div>

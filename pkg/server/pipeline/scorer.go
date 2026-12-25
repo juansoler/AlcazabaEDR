@@ -87,6 +87,18 @@ func (s *DefaultScorer) scoreProcess(score *scoreBuilder, proc *ProcessInfo) {
 	if hasUnauthorizedPersistenceTamper(proc.CommandLine) {
 		score.add("unauthorized_persistence_tamper", 55, "command line modifies privileged persistence or authentication trust files")
 	}
+
+	if hasClickFixLureExecution(proc.ParentName, name, proc.CommandLine) {
+		score.add("clickfix_lure_execution", 55, "explorer launched an interpreter fetching remote content (ClickFix pattern)")
+	}
+
+	if hasInfostealerVaultAccess(name, proc.CommandLine) {
+		score.add("infostealer_vault_access", 55, "non-browser process accessed browser or cloud credential vault paths")
+	}
+
+	if hasDataExfilToolUsage(proc.CommandLine) {
+		score.add("data_exfil_tool_usage", 50, "command line invokes cloud/file exfiltration tooling")
+	}
 }
 
 func (s *DefaultScorer) scoreNetwork(score *scoreBuilder, net *NetworkInfo) {
@@ -391,4 +403,56 @@ func hasDLLExportCommandArg(cmdLine string) bool {
 	}
 	lower := strings.ToLower(cmdLine)
 	return strings.Contains(lower, ".dll,") || strings.Contains(lower, ".ocx,")
+}
+
+func hasClickFixLureExecution(parentName, lowerName, cmdLine string) bool {
+	if cmdLine == "" || !strings.EqualFold(baseName(parentName), "explorer.exe") {
+		return false
+	}
+	switch lowerName {
+	case "mshta.exe", "powershell.exe", "pwsh.exe", "cmd.exe", "conhost.exe":
+	default:
+		return false
+	}
+	lower := strings.ToLower(cmdLine)
+	for _, kw := range []string{"http://", "https://", "iex(", "iex (", "irm ", "bitsadmin", "not a robot", "captcha"} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasInfostealerVaultAccess(lowerName, cmdLine string) bool {
+	if cmdLine == "" {
+		return false
+	}
+	switch lowerName {
+	case "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "chromium", "google-chrome", "firefox":
+		return false
+	}
+	lower := strings.ToLower(cmdLine)
+	for _, kw := range []string{`\login data`, `\local state`, "cookies.sqlite", "logins.json", "key4.db", `.aws\credentials`, `filezilla\recentservers.xml`} {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasDataExfilToolUsage(cmdLine string) bool {
+	if cmdLine == "" {
+		return false
+	}
+	lower := " " + strings.ToLower(cmdLine) + " "
+	if strings.Contains(lower, "rclone") && (strings.Contains(lower, " copy ") || strings.Contains(lower, " sync ") || strings.Contains(lower, " move ")) {
+		return true
+	}
+	if strings.Contains(lower, "mega-put") || strings.Contains(lower, "megacmd") {
+		return true
+	}
+	if strings.Contains(lower, "curl") && strings.Contains(lower, "--upload-file") {
+		return true
+	}
+	return false
 }

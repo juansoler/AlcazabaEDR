@@ -549,5 +549,178 @@ func builtinSigmaRules() []SigmaRule {
 			},
 			Tags: []string{"attack.persistence", "attack.t1098.004", "attack.t1574.006"},
 		},
+		{
+			ID:          "edr-023",
+			Title:       "ClickFix / Fake CAPTCHA Command Execution",
+			Description: "Detects interactive Windows Run/Explorer shell launches pulling remote payloads via mshta/powershell/curl/bitsadmin typical of ClickFix campaigns",
+			Level:       "critical",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/12/25",
+			Modified:    "2026/12/25",
+			Log: SigmaLog{
+				Category: "process_creation",
+				Product:  "windows",
+				Service:  "security",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection_parent": map[string]interface{}{
+						"ParentImage|endswith": `\explorer.exe`,
+					},
+					"selection_image": map[string]interface{}{
+						"Image|endswith": []string{
+							`\mshta.exe`,
+							`\powershell.exe`,
+							`\pwsh.exe`,
+							`\cmd.exe`,
+							`\conhost.exe`,
+						},
+					},
+					"selection_lure": map[string]interface{}{
+						"CommandLine|contains": []string{
+							"http://",
+							"https://",
+							"iex(",
+							"iex (",
+							"irm ",
+							"bitsadmin",
+							"not a robot",
+							"captcha",
+							"verification",
+						},
+					},
+				},
+				Condition: "selection_parent and selection_image and selection_lure",
+			},
+			Tags: []string{"attack.initial_access", "attack.execution", "attack.t1204.002", "attack.t1059.001"},
+		},
+		{
+			ID:          "edr-024",
+			Title:       "Infostealer Browser & Cloud Credential Vault Access",
+			Description: "Detects non-browser processes accessing Chrome/Edge/Brave/Firefox password vaults or cloud credential stores",
+			Level:       "critical",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/12/25",
+			Modified:    "2026/12/25",
+			Log: SigmaLog{
+				Category: "process_creation",
+				Product:  "windows",
+				Service:  "security",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection_vault": map[string]interface{}{
+						"CommandLine|contains": []string{
+							`\login data`,
+							`\local state`,
+							`cookies.sqlite`,
+							`logins.json`,
+							`key4.db`,
+							`.aws\credentials`,
+							`filezilla\recentservers.xml`,
+						},
+					},
+					"filter_browsers": map[string]interface{}{
+						"Image|endswith": []string{
+							`\chrome.exe`,
+							`\msedge.exe`,
+							`\firefox.exe`,
+							`\brave.exe`,
+							`\opera.exe`,
+						},
+					},
+				},
+				Condition: "selection_vault and not filter_browsers",
+			},
+			Tags: []string{"attack.credential_access", "attack.t1555.003", "attack.t1552.001"},
+		},
+		{
+			ID:          "edr-025",
+			Title:       "Double-Extortion Cloud Exfiltration Tooling",
+			Description: "Detects staging/exfiltration utilities (rclone, megacmd, curl upload, winscp) pushing data to remote endpoints",
+			Level:       "high",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/12/25",
+			Modified:    "2026/12/25",
+			Log: SigmaLog{
+				Category: "process_creation",
+				Product:  "windows",
+				Service:  "security",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection_rclone": map[string]interface{}{
+						"CommandLine|contains": []string{"rclone"},
+					},
+					"selection_rclone_op": map[string]interface{}{
+						"CommandLine|contains": []string{" copy ", " sync ", " move "},
+					},
+					"selection_mega": map[string]interface{}{
+						"CommandLine|contains": []string{"mega-put", "megacmd"},
+					},
+					"selection_curl_upload": map[string]interface{}{
+						"CommandLine|contains|all": []string{"curl", "--upload-file"},
+					},
+					"selection_curl_form": map[string]interface{}{
+						"CommandLine|contains|all": []string{"curl", " -F ", "@"},
+					},
+				},
+				Condition: "(selection_rclone and selection_rclone_op) or selection_mega or selection_curl_upload or selection_curl_form",
+			},
+			Tags: []string{"attack.exfiltration", "attack.t1567.002", "attack.t1041"},
+		},
+		{
+			ID:          "edr-026",
+			Title:       "Vulnerable Service / Web Server Post-Exploitation (CVE RCE)",
+			Description: "Detects web servers, PHP-CGI, Java/Tomcat, Print Spooler, or SQL services spawning shells or downloaders",
+			Level:       "critical",
+			Status:      "stable",
+			Author:      "Sentinel EDR Team",
+			Date:        "2026/12/25",
+			Modified:    "2026/12/25",
+			Log: SigmaLog{
+				Category: "process_creation",
+				Product:  "windows",
+				Service:  "security",
+			},
+			Detection: SigmaDetection{
+				Selectors: map[string]interface{}{
+					"selection_parent": map[string]interface{}{
+						"ParentImage|endswith": []string{
+							`\w3wp.exe`,
+							`\httpd.exe`,
+							`\nginx.exe`,
+							`\php-cgi.exe`,
+							`\tomcat.exe`,
+							`\spoolsv.exe`,
+							`\sqlservr.exe`,
+						},
+					},
+					"selection_child": map[string]interface{}{
+						"Image|endswith": []string{
+							`\cmd.exe`,
+							`\powershell.exe`,
+							`\pwsh.exe`,
+							`\certutil.exe`,
+							`\curl.exe`,
+							`\wget.exe`,
+							`\nc.exe`,
+							`\ncat.exe`,
+						},
+					},
+					"filter_compilers": map[string]interface{}{
+						"Image|endswith": []string{
+							`\csc.exe`,
+							`\vbc.exe`,
+						},
+					},
+				},
+				Condition: "selection_parent and selection_child and not filter_compilers",
+			},
+			Tags: []string{"attack.initial_access", "attack.t1190", "attack.execution", "attack.t1505.003"},
+		},
 	}
 }

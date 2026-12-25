@@ -63,3 +63,26 @@ func TestUEBAEngine_HourlyBaseline3AMSpikeAndLineage(t *testing.T) {
 		t.Fatalf("unexpected host profile: %+v", prof)
 	}
 }
+
+func TestUEBAEngine_ObserveHostDiskIO(t *testing.T) {
+	cfg := DefaultUEBAConfig()
+	cfg.LearningMinSamples = 5
+	cfg.ConsecutiveAnomalies = 2
+	cfg.MinDiskFloorMBps = 25.0
+
+	eng := NewUEBAEngine(cfg, t.TempDir(), nil)
+	ts := time.Date(2026, 12, 10, 4, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 5; i++ {
+		if f := eng.ObserveHostDiskIO("host-io", ts.Add(time.Duration(i)*time.Minute), 1.0, 1.5); len(f) != 0 {
+			t.Fatalf("did not expect findings during disk IO learning: %+v", f)
+		}
+	}
+	if f := eng.ObserveHostDiskIO("host-io", ts.Add(6*time.Minute), 90.0, 1.5); len(f) != 0 {
+		t.Fatalf("expected streak of 2 before alerting, got %+v", f)
+	}
+	findings := eng.ObserveHostDiskIO("host-io", ts.Add(7*time.Minute), 95.0, 1.5)
+	if len(findings) != 1 || findings[0].MetricName != "disk_read_mbps" {
+		t.Fatalf("expected disk_read_mbps anomaly, got %+v", findings)
+	}
+}

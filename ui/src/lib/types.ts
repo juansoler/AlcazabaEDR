@@ -98,6 +98,9 @@ export interface Agent {
   diskPercent?: number;
   diskUsedGb?: number;
   diskTotalGb?: number;
+  diskIoPercent?: number;
+  diskReadMbps?: number;
+  diskWriteMbps?: number;
   osUptimeSec?: number;
   procCount?: number;
   osVersion?: string;
@@ -270,6 +273,9 @@ export interface SystemResources {
   swap_total_mb: number;
   swap_used_mb: number;
   disks: DiskUsage[];
+  disk_io_percent?: number;
+  disk_read_mbps?: number;
+  disk_write_mbps?: number;
   net_io?: NetIOStat[];
   top_processes: ProcessResource[];
   process_count: number;
@@ -286,6 +292,9 @@ export interface ResourceSample {
   disk_percent: number;
   disk_used_gb: number;
   disk_total_gb: number;
+  disk_io_percent?: number;
+  disk_read_mbps?: number;
+  disk_write_mbps?: number;
   os_uptime_sec: number;
   proc_count: number;
 }
@@ -923,4 +932,141 @@ export interface SystemUpdateStatus {
   manual_command: string;
   repo: string;
   enabled: boolean;
+}
+
+export interface HTTPPatternRule {
+  id: string;
+  name: string;
+  target: 'uri' | 'query' | 'header' | 'body' | 'any' | string;
+  match_type: 'contains' | 'regex' | 'path_prefix' | string;
+  pattern: string;
+  header_name?: string;
+  case_insensitive?: boolean;
+}
+
+export interface HTTPShieldConfig {
+  listen_addr: string;
+  upstream_addr: string;
+  block_status_code?: number;
+  rate_limit_per_min?: number;
+  burst_size?: number;
+  max_body_bytes?: number;
+  protected_paths?: string[];
+  allowed_cidrs?: string[];
+  patterns?: HTTPPatternRule[];
+}
+
+export interface NetworkShieldConfig {
+  port: number;
+  protocol: 'tcp' | 'udp' | string;
+  direction: 'in' | 'out' | string;
+  action: 'restrict_to_cidrs' | 'block_all' | 'block_egress_ports' | string;
+  allowed_cidrs?: string[];
+  egress_ports?: number[];
+  process_path?: string;
+}
+
+export interface RuntimeGuardConfig {
+  parent_processes?: string[];
+  forbidden_children?: string[];
+  forbidden_egress_ports?: number[];
+  forbidden_cmd_patterns?: string[];
+  auto_contain?: boolean;
+}
+
+export interface VirtualPatchRule {
+  id: string;
+  name: string;
+  cve_id?: string;
+  severity: 'critical' | 'high' | 'medium' | 'low' | string;
+  category: 'http_waf' | 'network_port' | 'runtime_guard' | 'ddos_shield' | string;
+  description?: string;
+  enabled: boolean;
+  mode: 'detect' | 'enforce' | string;
+  target_hosts?: string[];
+  target_products?: string[];
+  mitre_tags?: string[];
+  built_in?: boolean;
+  auto_block_attacker?: boolean;
+  http_shield?: HTTPShieldConfig;
+  network_shield?: NetworkShieldConfig;
+  runtime_guard?: RuntimeGuardConfig;
+  created_at?: number;
+  updated_at?: number;
+}
+
+export interface VPatchEvent {
+  id: string;
+  host_id: string;
+  rule_id: string;
+  cve_id?: string;
+  rule_name?: string;
+  layer: string;
+  action_taken: string;
+  severity: string;
+  client_ip?: string;
+  method?: string;
+  path?: string;
+  pattern_id?: string;
+  matched_snippet?: string;
+  process_name?: string;
+  pid?: number;
+  timestamp: number;
+}
+
+export interface VPatchStatus {
+  total_rules: number;
+  active_rules: number;
+  enforce_rules: number;
+  detect_rules: number;
+  total_events: number;
+  blocked_events: number;
+  kev_count: number;
+  kev_last_refresh: number;
+  connected_agents: number;
+}
+
+export interface VPatchExposureItem {
+  host_id: string;
+  hostname?: string;
+  os?: string;
+  package_name: string;
+  package_version: string;
+  cve_id?: string;
+  source: string;
+  ransomware_linked?: boolean;
+  severity: string;
+  status: 'shielded' | 'detect_only' | 'exposed' | string;
+  recommended_rule_id?: string;
+  shield_rule_name?: string;
+  description?: string;
+}
+
+export interface VPatchExposureReport {
+  total_findings: number;
+  total_exposed: number;
+  total_detect_only: number;
+  total_shielded: number;
+  kev_matches: number;
+  coverage_percent: number;
+  kev_count: number;
+  kev_last_refresh: number;
+  items: VPatchExposureItem[];
+}
+
+export interface VPatchTestMatch {
+  rule_id: string;
+  rule_name: string;
+  cve_id?: string;
+  mode: string;
+  severity: string;
+  pattern_id: string;
+  pattern_name: string;
+  snippet: string;
+  reason: string;
+}
+
+export interface VPatchTestResult {
+  matched: boolean;
+  matches?: VPatchTestMatch[];
 }
