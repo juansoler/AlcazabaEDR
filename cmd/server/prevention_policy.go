@@ -216,12 +216,33 @@ var protectedBrowserBinaries = map[string]bool{
 	"google-chrome": true, "safari": true,
 }
 
+var criticalSystemDaemons = map[string]bool{
+	"system": true, "registry": true, "smss.exe": true, "csrss.exe": true,
+	"wininit.exe": true, "winlogon.exe": true, "services.exe": true,
+	"lsass.exe": true, "lsaiso.exe": true, "svchost.exe": true, "dwm.exe": true,
+	"explorer.exe": true, "sentinel-agent.exe": true, "sentinel-agent": true,
+	"systemd": true, "init": true, "sshd": true,
+}
+
 func isProtectedAutoTerminateProcess(nameOrPath string) bool {
 	base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(nameOrPath), `\`, "/")))
 	if base == "" || base == "." {
 		return true
 	}
 	return protectedAutoKillBinaries[base]
+}
+
+// isProtectedRuntimeGuardChild returns true only for core OS daemons and the
+// agent itself. Unlike isProtectedAutoTerminateProcess, it intentionally
+// allows Layer-3 Runtime Guard virtual patches to terminate forbidden RCE
+// child shells (sh, bash, cmd.exe, powershell.exe, pwsh.exe) spawned by a
+// protected service.
+func isProtectedRuntimeGuardChild(nameOrPath string) bool {
+	base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(nameOrPath), `\`, "/")))
+	if base == "" || base == "." {
+		return true
+	}
+	return criticalSystemDaemons[base]
 }
 
 // canAutoContainBehaviorPID prevents automatic process termination or suspension
@@ -468,6 +489,7 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		actionTaken := ""
 		clientIP := ""
 		autoBlockAttacker := false
+		autoContain := false
 		if alert.EventData != nil {
 			if v, ok := alert.EventData["layer"].(string); ok {
 				layer = strings.ToLower(strings.TrimSpace(v))
@@ -481,9 +503,14 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 			if v, ok := alert.EventData["auto_block_attacker"].(bool); ok {
 				autoBlockAttacker = v
 			}
+			if v, ok := alert.EventData["auto_contain"].(bool); ok {
+				autoContain = v
+			}
 		}
 		acted := false
-		if layer == "runtime_guard" && pidStr != "" && !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
+		if layer == "runtime_guard" && autoContain && pidStr != "" &&
+			!isProtectedRuntimeGuardChild(procName) &&
+			(filePath == "" || !isProtectedRuntimeGuardChild(filePath)) {
 			if rs.prevention.reserveAutoTarget(alert.HostID, "vpatch_term:"+pidStr) {
 				if rs.dispatchAutoAction(alert, "terminate", pidStr, "process", filePath, false) {
 					rs.prevention.autoTerminated.Add(1)

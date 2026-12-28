@@ -548,7 +548,7 @@ func (fs *FleetServer) RemediateCompliance(c *gin.Context) {
 // --- Deployment Jobs --------------------------------------------------------
 
 type jobCreateRequest struct {
-	Operation       string   `json:"operation" binding:"required"`
+	Operation       string   `json:"operation"`
 	PackageID       string   `json:"package_id"`
 	PackageName     string   `json:"package_name"`
 	Provider        string   `json:"provider"`
@@ -584,6 +584,10 @@ func (fs *FleetServer) CreateJob(c *gin.Context) {
 	var req jobCreateRequest
 	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if strings.TrimSpace(req.Operation) == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "operation is required"})
 		return
 	}
 	fs.executeJobCreation(c, req)

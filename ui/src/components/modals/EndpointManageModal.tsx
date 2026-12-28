@@ -10,9 +10,9 @@ import {
 import type {
   Agent, AutoShieldResult, InstalledApp, LiveQueryResult, OSUpdatesReport,
   PackageVulnerability, PendingActionRequest, PostureReport, ResourceSample,
-  ServiceInfo, SystemResources
+  ServiceInfo, SystemResources, VirtualPatchRule
 } from '@/lib/types';
-import { apiFetch, autoShieldHostCVEs } from '@/lib/api';
+import { apiFetch, autoShieldHostCVEs, fetchVPatchRules } from '@/lib/api';
 
 type TabID = 'resources' | 'apps' | 'services' | 'updates' | 'posture' | 'power';
 
@@ -52,6 +52,7 @@ export function EndpointManageModal({
   const [onlyVulnerable, setOnlyVulnerable] = useState(false);
   const [shieldingCVEs, setShieldingCVEs] = useState(false);
   const [shieldSummary, setShieldSummary] = useState<AutoShieldResult | null>(null);
+  const [vpatchRules, setVPatchRules] = useState<VirtualPatchRule[]>([]);
   const [activeSwOp, setActiveSwOp] = useState<{ pkg: string; op: string } | null>(null);
   const [swOpLog, setSwOpLog] = useState<{
     status: 'running' | 'completed' | 'failed';
@@ -100,10 +101,24 @@ export function EndpointManageModal({
     }
   }, [agent.hostId]);
 
+  const loadVPatchRules = useCallback(async () => {
+    try {
+      const data = await fetchVPatchRules();
+      if (Array.isArray(data.rules)) {
+        setVPatchRules(data.rules);
+      }
+    } catch {
+      // Non-fatal: keep apps tab usable even if vpatch rules fail to load.
+    }
+  }, []);
+
   const fetchInventory = useCallback(async (withCVEs = checkCVEs) => {
     setLoading(true);
     try {
-      const r = await apiFetch(`/agents/${agent.hostId}/inventory${withCVEs ? '?check_cves=true' : ''}`);
+      const [r] = await Promise.all([
+        apiFetch(`/agents/${agent.hostId}/inventory${withCVEs ? '?check_cves=true' : ''}`),
+        loadVPatchRules(),
+      ]);
       const d = await r.json().catch(() => ({}));
       if (r.ok && Array.isArray(d.packages)) {
         setApps(d.packages);
@@ -114,7 +129,7 @@ export function EndpointManageModal({
     } finally {
       setLoading(false);
     }
-  }, [agent.hostId, checkCVEs, onNotify]);
+  }, [agent.hostId, checkCVEs, onNotify, loadVPatchRules]);
 
   const fetchServices = useCallback(async () => {
     setLoading(true);
@@ -175,6 +190,7 @@ export function EndpointManageModal({
         vulnerabilities: vulns,
       });
       setShieldSummary(res);
+      await loadVPatchRules();
       onNotify(
         `Blindados ${res.shielded_packages} paquete(s) (${res.created_rules} escudo(s) creados, ${res.activated_builtins} integrado(s) activados) para ${label}`,
         'success'
@@ -201,7 +217,7 @@ export function EndpointManageModal({
       const r = await apiFetch(`/agents/${agent.hostId}/software/${op}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ...payload, confirmed: true }),
+        body: JSON.stringify({ ...payload, operation: op, confirmed: true }),
       });
       const d = await r.json().catch(() => ({}));
       if (!r.ok || !d.job?.id) {
@@ -442,6 +458,53 @@ export function EndpointManageModal({
     vulnByPkg.set(v.package.toLowerCase(), v);
     totalCVECount += v.vuln_ids?.length || 0;
   }
+
+  const ruleAppliesToThisHost = (r: VirtualPatchRule): boolean => {
+    if (!r.enabled) return false;
+    if (!r.target_hosts || r.target_hosts.length === 0) return true;
+    return r.target_hosts.some(h => h === '*' || h.toLowerCase() === agent.hostId.toLowerCase());
+  };
+
+  const getShieldRuleForPkg = (pkgName: string): VirtualPatchRule | undefined => {
+    const pkgLower = pkgName.toLowerCase();
+    // 1. Exact target_products match on active rule for this host
+    for (const r of vpatchRules) {
+      if (!ruleAppliesToThisHost(r)) continue;
+      if (r.target_products?.some(p => p.toLowerCase() === pkgLower)) {
+        return r;
+      }
+    }
+    // 2. Built-in CVE match against this package's CVEs
+    const pv = vulnByPkg.get(pkgLower);
+    if (pv) {
+      const cveSet = new Set(pv.vuln_ids.map(c => c.toUpperCase()));
+      for (const r of vpatchRules) {
+        if (!ruleAppliesToThisHost(r)) continue;
+        if (r.cve_id && cveSet.has(r.cve_id.toUpperCase())) {
+          return r;
+        }
+      }
+    }
+    // 3. Substring target_products match on active built-in rule for non-library services
+    if (!pkgLower.startsWith('lib') && !pkgLower.startsWith('linux-image')) {
+      for (const r of vpatchRules) {
+        if (!r.built_in || !ruleAppliesToThisHost(r)) continue;
+        if (r.target_products?.some(p => {
+          const pl = p.toLowerCase();
+          return pl.length > 0 && pkgLower.includes(pl);
+        })) {
+          return r;
+        }
+      }
+    }
+    return undefined;
+  };
+
+  let shieldedVulnCount = 0;
+  for (const v of vulns) {
+    if (getShieldRuleForPkg(v.package)) shieldedVulnCount++;
+  }
+  const unshieldedVulnCount = Math.max(0, vulns.length - shieldedVulnCount);
 
   const filteredApps = apps.filter(a => {
     if (onlyVulnerable && !vulnByPkg.has(a.name.toLowerCase())) return false;
@@ -697,11 +760,27 @@ export function EndpointManageModal({
               </div>
 
               {vulns.length > 0 && (
-                <div className="bg-red-950/40 border border-red-700/60 rounded-xl p-3.5 text-xs text-red-200 flex flex-wrap items-center justify-between gap-3">
+                <div className={`border rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-3 ${
+                  unshieldedVulnCount === 0
+                    ? 'bg-emerald-950/35 border-emerald-700/60 text-emerald-200'
+                    : 'bg-red-950/40 border-red-700/60 text-red-200'
+                }`}>
                   <div className="flex items-center gap-2">
-                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                    {unshieldedVulnCount === 0 ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                    )}
                     <span>
-                      Se detectaron <strong>{vulns.length}</strong> paquete(s) con <strong>{totalCVECount}</strong> vulnerabilidad(es) CVE conocidas en este equipo.
+                      {unshieldedVulnCount === 0 ? (
+                        <>
+                          <strong>{shieldedVulnCount}/{vulns.length}</strong> paquete(s) con <strong>{totalCVECount}</strong> CVE(s) <strong>protegidos con Escudo Virtual</strong> en este equipo.
+                        </>
+                      ) : (
+                        <>
+                          Se detectaron <strong>{vulns.length}</strong> paquete(s) con <strong>{totalCVECount}</strong> vulnerabilidad(es) CVE conocidas ({shieldedVulnCount} blindados, <strong>{unshieldedVulnCount} expuestos</strong>).
+                        </>
+                      )}
                     </span>
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
@@ -709,20 +788,36 @@ export function EndpointManageModal({
                       onClick={() => setOnlyVulnerable(v => !v)}
                       className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium ${
                         onlyVulnerable
-                          ? 'bg-red-600 text-white border-red-500'
+                          ? unshieldedVulnCount === 0
+                            ? 'bg-emerald-600 text-white border-emerald-500'
+                            : 'bg-red-600 text-white border-red-500'
+                          : unshieldedVulnCount === 0
+                          ? 'bg-slate-900/70 text-emerald-200 border-emerald-700/60 hover:bg-emerald-900/40'
                           : 'bg-slate-900/70 text-red-200 border-red-700/60 hover:bg-red-900/40'
                       }`}
                     >
                       {onlyVulnerable ? 'Mostrando vulnerables' : `Solo vulnerables (${vulns.length})`}
                     </button>
-                    <button
-                      onClick={() => handleAutoShield()}
-                      disabled={shieldingCVEs}
-                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
-                    >
-                      <ShieldCheck className="w-3.5 h-3.5" />
-                      {shieldingCVEs ? 'Blindando...' : 'Blindar todos con Escudo Virtual'}
-                    </button>
+                    {unshieldedVulnCount === 0 ? (
+                      <button
+                        onClick={() => handleAutoShield()}
+                        disabled={shieldingCVEs}
+                        title="Re-sincronizar y actualizar los escudos virtuales de este equipo"
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-700/40 hover:bg-emerald-700/60 border border-emerald-500/40 text-emerald-200 text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        {shieldingCVEs ? 'Actualizando...' : `Blindados (${shieldedVulnCount}/${vulns.length})`}
+                      </button>
+                    ) : (
+                      <button
+                        onClick={() => handleAutoShield()}
+                        disabled={shieldingCVEs}
+                        className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                      >
+                        <ShieldCheck className="w-3.5 h-3.5" />
+                        {shieldingCVEs ? 'Blindando...' : `Blindar expuestos (${unshieldedVulnCount})`}
+                      </button>
+                    )}
                     <button
                       onClick={() => setTab('updates')}
                       className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
@@ -833,10 +928,11 @@ export function EndpointManageModal({
                   <tbody className="divide-y divide-slate-800/70">
                     {filteredApps.slice(0, 200).map((app, idx) => {
                       const pkgVuln = vulnByPkg.get(app.name.toLowerCase());
+                      const shieldRule = pkgVuln ? getShieldRuleForPkg(app.name) : undefined;
                       const isUpdating = activeSwOp?.pkg === app.name && activeSwOp?.op === 'update';
                       const provider = mapSourceToProvider(app.source);
                       return (
-                      <tr key={`${app.name}-${app.version}-${idx}`} className={`hover:bg-slate-900/60 ${pkgVuln ? 'bg-red-950/10' : ''}`}>
+                      <tr key={`${app.name}-${app.version}-${idx}`} className={`hover:bg-slate-900/60 ${pkgVuln ? (shieldRule ? 'bg-emerald-950/10' : 'bg-red-950/10') : ''}`}>
                         <td className="p-2.5">
                           <div className="font-medium text-white">{app.name}</div>
                           {pkgVuln && (
@@ -858,7 +954,19 @@ export function EndpointManageModal({
                         <td className="p-2.5 text-slate-400 truncate max-w-[180px]">{app.publisher || '-'}</td>
                         <td className="p-2.5 text-slate-400">{app.source || app.ecosystem}</td>
                         <td className="p-2.5 text-right space-x-1.5 whitespace-nowrap">
-                          {pkgVuln && (
+                          {pkgVuln && shieldRule ? (
+                            <span
+                              title={`Protegida por: ${shieldRule.name} (modo: ${shieldRule.mode})`}
+                              className={`px-2 py-1 rounded border inline-flex items-center gap-1 text-[11px] font-medium ${
+                                shieldRule.mode === 'enforce'
+                                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                              }`}
+                            >
+                              <CheckCircle2 className="w-3 h-3" />
+                              {shieldRule.mode === 'enforce' ? 'Blindada' : 'Detectando'}
+                            </span>
+                          ) : pkgVuln ? (
                             <button
                               onClick={() => handleAutoShield([app.name])}
                               disabled={shieldingCVEs}
@@ -866,7 +974,7 @@ export function EndpointManageModal({
                             >
                               <ShieldCheck className="w-3 h-3" /> Blindar
                             </button>
-                          )}
+                          ) : null}
                           <button
                             onClick={() => runSoftwareOp('update', {
                               package_name: app.name,

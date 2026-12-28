@@ -300,3 +300,35 @@ func TestFleetAPI_OSUpdatesApplyStatusAndCacheInvalidation(t *testing.T) {
 		t.Fatalf("expected osUpdatesCache invalidated after async HandleActionResult")
 	}
 }
+
+func TestFleetAPI_SingleHostSoftwareUpdateWithoutOperationField(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	mgr := fleet.NewManager(t.TempDir())
+	srv := &Server{streamManager: NewAgentStreamManager()}
+	fs := NewFleetServer(mgr, srv, nil, nil, "test-key")
+
+	router := gin.New()
+	api := router.Group("/api/v1")
+	fs.SetupRoutes(api)
+
+	body := `{"package_name":"fail2ban","pkg_identifier":"fail2ban","provider":"apt","confirmed":true}`
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/agents/debian13-127215c440dc/software/update", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /software/update without operation field, got %d: %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"operation":"update"`) {
+		t.Fatalf("expected job operation=update, got %s", w.Body.String())
+	}
+
+	// POST /fleet/jobs must still require operation.
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest(http.MethodPost, "/api/v1/fleet/jobs", strings.NewReader(`{"host_ids":["h1"],"package_name":"fail2ban","confirmed":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for /fleet/jobs without operation, got %d: %s", w.Code, w.Body.String())
+	}
+}

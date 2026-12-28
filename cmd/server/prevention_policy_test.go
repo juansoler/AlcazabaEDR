@@ -248,3 +248,66 @@ func TestEvaluateAutoPrevention_BlocksMaliciousURLAndEmail(t *testing.T) {
 		t.Fatalf("expected auto_blocked_emails=1, got %v", stats["auto_blocked_emails"])
 	}
 }
+
+func TestEvaluateAutoPrevention_VPatchRuntimeGuardTerminatesShells(t *testing.T) {
+	sm := NewAgentStreamManager()
+	stream := &fakeAgentStream{}
+	sm.RegisterStream("debian13-1", stream)
+
+	rs := NewResponseServer(nil, t.TempDir(), sm, actions.NewActionManager())
+
+	// 1. Forbidden shell /bin/sh spawned by python3 under runtime_guard with auto_contain=true -> MUST terminate.
+	shAlert := detection.Alert{
+		ID:              "vpatch-rt-1",
+		HostID:          "debian13-1",
+		RuleID:          "vpatch/vp-auto-debian13-shared-libs",
+		Severity:        "high",
+		Score:           90,
+		DetectionMethod: "virtual_patch",
+		Timestamp:       time.Now(),
+		EventData: map[string]interface{}{
+			"layer":        "runtime_guard",
+			"action_taken": "contained",
+			"auto_contain": true,
+			"pid":          uint32(12345),
+			"process_name": "sh",
+			"parent_name":  "python3",
+		},
+	}
+	if !rs.EvaluateAutoPrevention(shAlert) {
+		t.Fatal("expected runtime_guard with auto_contain=true to terminate forbidden child shell sh")
+	}
+	if len(stream.sent) != 1 || stream.sent[0].ActionType != "terminate" {
+		t.Fatalf("expected terminate action, got %+v", stream.sent)
+	}
+
+	// 2. Core daemon (sshd) must STILL never be terminated automatically.
+	sshdAlert := shAlert
+	sshdAlert.ID = "vpatch-rt-2"
+	sshdAlert.EventData = map[string]interface{}{
+		"layer":        "runtime_guard",
+		"action_taken": "contained",
+		"auto_contain": true,
+		"pid":          uint32(999),
+		"process_name": "sshd",
+		"parent_name":  "python3",
+	}
+	if rs.EvaluateAutoPrevention(sshdAlert) {
+		t.Fatal("must NEVER auto-terminate core daemon sshd even under runtime_guard")
+	}
+
+	// 3. detect-only runtime_guard (auto_contain=false) must NOT terminate.
+	detectAlert := shAlert
+	detectAlert.ID = "vpatch-rt-3"
+	detectAlert.EventData = map[string]interface{}{
+		"layer":        "runtime_guard",
+		"action_taken": "detected",
+		"auto_contain": false,
+		"pid":          uint32(23456),
+		"process_name": "sh",
+		"parent_name":  "python3",
+	}
+	if rs.EvaluateAutoPrevention(detectAlert) {
+		t.Fatal("expected auto_contain=false runtime_guard not to terminate process")
+	}
+}
