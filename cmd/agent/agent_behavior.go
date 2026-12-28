@@ -66,6 +66,9 @@ func startBehaviorContainmentLoop(ctx context.Context) {
 		case <-resourceTicker.C:
 			emitHostResourceSample()
 		case now := <-ticker.C:
+			if globalState.IsProtectionPaused() {
+				continue
+			}
 			procs, err := snapshotProcessesLight()
 			if err != nil {
 				continue

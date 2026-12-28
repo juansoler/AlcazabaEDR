@@ -1101,3 +1101,17 @@ export interface AutoShieldResult {
   pushed_agents: number;
   items: AutoShieldItemResult[];
 }
+
+export interface EndpointPasswordStatus {
+  configured: boolean;
+  max_pause_minutes: number;
+  updated_at: number;
+  updated_by: string;
+  storage_mode: 'postgres' | 'file' | string;
+  pushed_agents?: number;
+}
+
+export interface EndpointPasswordUpdate {
+  password: string;
+  max_pause_minutes: number;
+}

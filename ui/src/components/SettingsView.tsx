@@ -2,6 +2,7 @@ import {
   Info, RefreshCw, Download, ShieldAlert, ShieldCheck, Database, FileCheck2, KeyRound, CheckCircle2, XCircle, Eye
 } from 'lucide-react';
 import { ThreatIntelSettingsPanel } from '@/components/ThreatIntelSettingsPanel';
+import { EndpointPasswordPanel } from '@/components/EndpointPasswordPanel';
 import type { Alert, DashboardStats, PreventionMode, SystemStatus } from '@/lib/types';
 
 export function SettingsView({
@@ -167,6 +168,9 @@ export function SettingsView({
           })}
         </div>
       </div>
+
+      {/* Admin-configured desktop override password (pause protection / restore quarantine) */}
+      <EndpointPasswordPanel onSaved={onRefresh} />
 
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         {/* System Info */}

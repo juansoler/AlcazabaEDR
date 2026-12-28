@@ -80,13 +80,15 @@
     .btn.primary:hover { background: #047857; }
     .btn.danger { background: #dc2626; border-color: #ef4444; }
     .btn.danger:hover { background: #b91c1c; }
-    .btn.warn { background: #d97706; border-color: #f59e0b; }
+    .btn.warn { background: #d97706; border-color: #f59e0b; color: #fff; }
+    .btn.warn:hover { background: #b45309; }
     .btn:disabled { opacity: .5; cursor: not-allowed; }
     .row-actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
-    input[type=text] {
+    input[type=text], input[type=password], select {
       background: var(--bg); color: var(--text); border: 1px solid var(--border);
-      padding: 7px 10px; border-radius: 8px; font-size: 13px; flex: 1; min-width: 180px;
+      padding: 8px 10px; border-radius: 8px; font-size: 13px; width: 100%;
     }
+    .inline-input { flex: 1; min-width: 180px; width: auto !important; }
     .list { display: flex; flex-direction: column; gap: 10px; }
     .item {
       background: rgba(2,6,23,.55); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px;
@@ -100,13 +102,35 @@
       background: rgba(16,185,129,.1); border: 1px solid rgba(16,185,129,.35); border-radius: 12px;
       padding: 16px 20px; margin-bottom: 18px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
     }
-    .banner.warn { background: rgba(245,158,11,.12); border-color: rgba(245,158,11,.4); }
+    .banner.warn { background: rgba(245,158,11,.14); border-color: rgba(245,158,11,.45); }
     .banner.danger { background: rgba(239,68,68,.12); border-color: rgba(239,68,68,.4); }
     .toast {
       position: fixed; bottom: 20px; right: 20px; background: var(--surface-2); border: 1px solid var(--border);
-      padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 10px 25px rgba(0,0,0,.45); z-index: 50;
+      padding: 10px 14px; border-radius: 10px; font-size: 13px; box-shadow: 0 10px 25px rgba(0,0,0,.45); z-index: 60;
+      max-width: 420px;
     }
-    .hidden { display: none; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2,6,23,.78); backdrop-filter: blur(3px);
+      display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50;
+    }
+    .modal {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 14px;
+      padding: 22px; width: 100%; max-width: 440px; box-shadow: 0 20px 50px rgba(0,0,0,.6);
+    }
+    .modal h3 { font-size: 16px; font-weight: 700; margin-bottom: 6px; }
+    .modal p.desc { font-size: 12px; color: var(--muted); margin-bottom: 14px; }
+    .field { margin-bottom: 12px; }
+    .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .checkbox-row { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text); margin-bottom: 12px; }
+    .alert-err {
+      background: rgba(239,68,68,.14); border: 1px solid rgba(239,68,68,.4); color: #fca5a5;
+      border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-bottom: 12px;
+    }
+    .alert-warn {
+      background: rgba(245,158,11,.14); border: 1px solid rgba(245,158,11,.4); color: #fcd34d;
+      border-radius: 8px; padding: 8px 10px; font-size: 12px; margin-bottom: 12px;
+    }
+    .hidden { display: none !important; }
   </style>
 </head>
 <body>
@@ -133,6 +157,8 @@
         <div id="hero-sub" style="font-size:12px;color:var(--muted)">Comprobando firmas YARA, comunicación gRPC y versión</div>
       </div>
       <div class="row-actions" style="margin-top:0">
+        <button id="btn-pause" class="btn warn" onclick="openPauseModal()">⏸ Pausar Protección</button>
+        <button id="btn-resume" class="btn primary hidden" onclick="resumeProtection()">▶ Reanudar Protección Ahora</button>
         <button class="btn primary" onclick="syncSignatures()">Sincronizar Firmas</button>
         <button class="btn" onclick="quickScan()">Escaneo Rápido</button>
       </div>
@@ -141,7 +167,7 @@
     <div class="tabs">
       <button class="tab-btn active" data-tab="status" onclick="switchTab('status')">Estado y Firmas</button>
       <button class="tab-btn" data-tab="apis" onclick="switchTab('apis')">APIs y Servicios (<span id="cnt-apis">0</span>)</button>
-      <button class="tab-btn" data-tab="detections" onclick="switchTab('detections')">Historial de Detecciones (<span id="cnt-det">0</span>)</button>
+      <button class="tab-btn" data-tab="detections" onclick="switchTab('detections')">Historial de Amenazas (<span id="cnt-det">0</span>)</button>
       <button class="tab-btn" data-tab="quarantine" onclick="switchTab('quarantine')">Cuarentena (<span id="cnt-quar">0</span>) y Lista Blanca</button>
     </div>
 
@@ -155,17 +181,22 @@
           <div class="kv"><span class="k">Servidor HTTP</span><span class="v" id="st-http">—</span></div>
           <div class="kv"><span class="k">Estado Stream</span><span class="v" id="st-conn">—</span></div>
           <div class="kv"><span class="k">Latencia Heartbeat</span><span class="v" id="st-rtt">—</span></div>
+          <div class="kv"><span class="k">Base datos ClickHouse</span><span class="v" id="st-db-ch">—</span></div>
+          <div class="kv"><span class="k">Base datos PostgreSQL</span><span class="v" id="st-db-pg">—</span></div>
           <div class="kv"><span class="k">Eventos enviados</span><span class="v" id="st-events">0</span></div>
-          <div class="kv"><span class="k">Tiempo activo</span><span class="v" id="st-uptime">—</span></div>
+          <div class="kv"><span class="k">Tiempo activo agente</span><span class="v" id="st-uptime">—</span></div>
+          <div class="kv"><span class="k">Tiempo activo servidor</span><span class="v" id="st-srv-uptime">—</span></div>
         </div>
 
         <div class="card">
-          <h2>Versión del Agente y Auto-Actualización <span id="card-upd-badge" class="pill">—</span></h2>
+          <h2>Versión y Auto-Actualización <span id="card-upd-badge" class="pill">—</span></h2>
           <div class="kv"><span class="k">Versión instalada</span><span class="v" id="st-ver">—</span></div>
           <div class="kv"><span class="k">Versión servidor</span><span class="v" id="st-srv-ver">—</span></div>
           <div class="kv"><span class="k">SHA-256 binario</span><span class="v" id="st-bin-sha">—</span></div>
           <div class="kv"><span class="k">Auto-actualización</span><span class="v" id="st-autoupd">—</span></div>
+          <div class="kv"><span class="k">Última comprobación</span><span class="v" id="st-upd-check">—</span></div>
           <div class="kv"><span class="k">Último estado</span><span class="v" id="st-upd-status">—</span></div>
+          <div class="kv"><span class="k">Contraseña admin</span><span class="v" id="st-admin-pw">—</span></div>
           <div class="row-actions">
             <button class="btn" onclick="checkUpdate(false)">Buscar actualización</button>
             <button class="btn primary" onclick="checkUpdate(true)">Actualizar ahora</button>
@@ -181,7 +212,7 @@
           <div class="kv"><span class="k">ThreatFox IOCs</span><span class="v" id="st-tf-cnt">—</span></div>
           <div class="kv"><span class="k">Directorio de firmas</span><span class="v" id="st-rules-dir">—</span></div>
           <div class="row-actions">
-            <input type="text" id="scan-path" placeholder="Ruta opcional a escanear (vacío = Descargas y Temp)" />
+            <input type="text" class="inline-input" id="scan-path" placeholder="Ruta opcional a escanear (vacío = Descargas y Temp)" />
             <button class="btn primary" onclick="customScan()">Escanear</button>
           </div>
         </div>
@@ -202,7 +233,7 @@
     <!-- TAB: DETECTIONS -->
     <section id="tab-detections" class="hidden">
       <div class="card">
-        <h2>Historial de Detecciones en este Equipo</h2>
+        <h2>Historial de Amenazas y Eventos Locales</h2>
         <div id="detections-list" class="list"></div>
       </div>
     </section>
@@ -217,7 +248,7 @@
         <div class="card">
           <h2>Lista Blanca Local</h2>
           <div class="row-actions" style="margin-top:0;margin-bottom:12px">
-            <input type="text" id="allow-val" placeholder="Ruta, nombre o SHA-256..." />
+            <input type="text" class="inline-input" id="allow-val" placeholder="Ruta, nombre o SHA-256..." />
             <button class="btn primary" onclick="addAllow()">Añadir</button>
           </div>
           <div id="allowlist-list" class="list"></div>
@@ -226,11 +257,34 @@
     </section>
   </div>
 
+  <!-- REUSABLE ADMIN PASSWORD MODAL -->
+  <div id="auth-modal" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
+    <div class="modal">
+      <h3 id="modal-title">Autorización de Administrador</h3>
+      <p class="desc" id="modal-desc">Introduce la contraseña establecida desde el panel de administrador.</p>
+      <div id="modal-unconfigured" class="alert-warn hidden">
+        No hay contraseña de administrador configurada en el servidor. Establécela en el Panel de Administrador → Ajustes → "Contraseña de Protección de Escritorio".
+      </div>
+      <div id="modal-error" class="alert-err hidden"></div>
+      <div id="modal-extra"></div>
+      <div id="modal-pw-field" class="field">
+        <label for="modal-pw">Contraseña de administrador</label>
+        <input type="password" id="modal-pw" placeholder="••••••••" autocomplete="current-password" />
+      </div>
+      <div class="row-actions" style="justify-content:flex-end;margin-top:16px">
+        <button class="btn" onclick="closeModal()">Cancelar</button>
+        <button class="btn primary" id="modal-confirm-btn" onclick="confirmModal()">Confirmar</button>
+      </div>
+    </div>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <script>
     const TOKEN = "__SENTINEL_LOCAL_TOKEN__";
     let currentTab = "status";
+    let lastSnapshot = null;
+    let modalAction = null;
 
     function esc(s) {
       return String(s ?? "").replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
@@ -240,14 +294,35 @@
       const d = new Date(ts > 1e12 ? ts : ts * 1000);
       return d.toLocaleString();
     }
+    function fmtDuration(sec) {
+      if (!sec || sec <= 0) return "—";
+      const h = Math.floor(sec / 3600);
+      const m = Math.floor((sec % 3600) / 60);
+      const s = Math.floor(sec % 60);
+      if (h > 0) return `${h}h ${m}m`;
+      if (m > 0) return `${m}m ${s}s`;
+      return `${s}s`;
+    }
+    function fmtRemaining(untilUnix) {
+      const rem = Math.max(0, Math.floor(untilUnix - Date.now() / 1000));
+      return fmtDuration(rem);
+    }
     function toast(msg) {
       const el = document.getElementById("toast");
       el.textContent = msg;
       el.classList.remove("hidden");
-      setTimeout(() => el.classList.add("hidden"), 4000);
+      setTimeout(() => el.classList.add("hidden"), 4500);
     }
-    async function api(path, opts = {}) {
-      const headers = Object.assign({ "Content-Type": "application/json", "X-Sentinel-Local-Token": TOKEN }, opts.headers || {});
+    async function api(path, opts = {}, adminPassword = "") {
+      const headers = Object.assign(
+        {
+          "Content-Type": "application/json",
+          "X-Sentinel-Local-UI": "1",
+        },
+        opts.headers || {}
+      );
+      if (TOKEN) headers["X-Sentinel-Local-Token"] = TOKEN;
+      if (adminPassword) headers["X-Sentinel-Admin-Password"] = adminPassword;
       const res = await fetch(path, Object.assign({}, opts, { headers }));
       const data = await res.json().catch(() => ({}));
       if (!res.ok) throw new Error(data.error || data.message || ("HTTP " + res.status));
@@ -262,17 +337,141 @@
       });
     }
 
+    function handleHash() {
+      const h = (location.hash || "").replace(/^#/, "").toLowerCase();
+      if (["status", "apis", "detections", "quarantine"].includes(h)) {
+        switchTab(h);
+      } else if (h === "pause") {
+        switchTab("status");
+        openPauseModal();
+        history.replaceState(null, "", "#status");
+      }
+    }
+    window.addEventListener("hashchange", handleHash);
+
+    function openAuthModal({ title, desc, extraHTML = "", confirmLabel = "Confirmar", confirmClass = "primary", onConfirm }) {
+      modalAction = onConfirm;
+      document.getElementById("modal-title").textContent = title;
+      document.getElementById("modal-desc").textContent = desc;
+      document.getElementById("modal-extra").innerHTML = extraHTML;
+      const btn = document.getElementById("modal-confirm-btn");
+      btn.textContent = confirmLabel;
+      btn.className = "btn " + confirmClass;
+      const errEl = document.getElementById("modal-error");
+      errEl.classList.add("hidden");
+      errEl.textContent = "";
+
+      const configured = Boolean(lastSnapshot && lastSnapshot.admin_password_configured);
+      const needsPw = !TOKEN;
+      document.getElementById("modal-unconfigured").classList.toggle("hidden", !needsPw || configured);
+      document.getElementById("modal-pw-field").classList.toggle("hidden", !needsPw);
+      btn.disabled = needsPw && !configured;
+      const pwInput = document.getElementById("modal-pw");
+      pwInput.value = "";
+      document.getElementById("auth-modal").classList.remove("hidden");
+      if (needsPw && configured) setTimeout(() => pwInput.focus(), 50);
+    }
+
+    function closeModal() {
+      document.getElementById("auth-modal").classList.add("hidden");
+      modalAction = null;
+    }
+
+    async function confirmModal() {
+      if (!modalAction) return;
+      const pw = document.getElementById("modal-pw").value;
+      const errEl = document.getElementById("modal-error");
+      if (!TOKEN && !pw) {
+        errEl.textContent = "Introduce la contraseña de administrador.";
+        errEl.classList.remove("hidden");
+        return;
+      }
+      errEl.classList.add("hidden");
+      try {
+        await modalAction(pw);
+        closeModal();
+        await refreshAll();
+      } catch (e) {
+        errEl.textContent = e.message || "Error de autorización";
+        errEl.classList.remove("hidden");
+      }
+    }
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape" && !document.getElementById("auth-modal").classList.contains("hidden")) {
+        closeModal();
+      } else if (e.key === "Enter" && !document.getElementById("auth-modal").classList.contains("hidden")) {
+        confirmModal();
+      }
+    });
+
+    function openPauseModal() {
+      const maxMin = (lastSnapshot && lastSnapshot.max_pause_minutes) || 60;
+      const options = [15, 30, 60, 120, 240, 480].filter(m => m <= maxMin);
+      if (options.length === 0) options.push(maxMin);
+      if (!options.includes(maxMin)) options.push(maxMin);
+      const optsHTML = options.map(m => {
+        const lbl = m >= 60 ? `${m / 60} ${m === 60 ? "hora" : "horas"}` : `${m} minutos`;
+        return `<option value="${m}">${lbl}</option>`;
+      }).join("");
+      openAuthModal({
+        title: "Pausar Protección Local",
+        desc: `La protección se reanudará automáticamente al finalizar el tiempo seleccionado (máximo permitido: ${maxMin} min).`,
+        confirmLabel: "Pausar Protección",
+        confirmClass: "warn",
+        extraHTML: `
+          <div class="field">
+            <label for="pause-duration">Duración de la pausa</label>
+            <select id="pause-duration">${optsHTML}</select>
+          </div>
+          <div class="field">
+            <label for="pause-reason">Motivo (opcional)</label>
+            <input type="text" id="pause-reason" placeholder="Ej. Instalación de software corporativo" />
+          </div>
+        `,
+        onConfirm: async (pw) => {
+          const duration_minutes = Number(document.getElementById("pause-duration").value);
+          const reason = document.getElementById("pause-reason").value.trim();
+          const r = await api("/local/api/protection/pause", {
+            method: "POST",
+            body: JSON.stringify({ duration_minutes, reason }),
+          }, pw);
+          toast(r.message || "Protección pausada");
+        }
+      });
+    }
+
+    async function resumeProtection() {
+      try {
+        const r = await api("/local/api/protection/resume", { method: "POST" });
+        toast(r.message || "Protección reanudada");
+        await refreshAll();
+      } catch (e) {
+        toast("Error: " + e.message);
+      }
+    }
+
     async function loadStatus() {
       const s = await api("/local/api/status");
+      lastSnapshot = s;
       document.getElementById("hdr-host").textContent = `${s.hostname || s.host_id} (${s.os}/${s.arch}) • IP ${s.local_ip || "N/A"}`;
       const connEl = document.getElementById("hdr-conn");
       connEl.textContent = s.connected ? (s.isolated ? "AISLADO (mTLS)" : "Conectado") : "Desconectado";
       connEl.className = "pill " + (s.isolated ? "danger" : (s.connected ? "ok" : "err"));
       document.getElementById("hdr-ver").textContent = "v" + (s.version || "dev");
+
       const polEl = document.getElementById("hdr-policy");
       const pm = s.prevention_mode || (s.server_status && s.server_status.prevention_mode) || "smart_quarantine";
-      polEl.textContent = pm === "strict_containment" ? "Contención Estricta" : pm === "detect_only" ? "Solo Detectar" : "Auto-Cuarentena Activa";
-      polEl.className = "pill " + (pm === "detect_only" ? "warn" : "ok");
+      if (s.protection_paused) {
+        polEl.textContent = "PROTECCIÓN PAUSADA";
+        polEl.className = "pill warn";
+      } else {
+        polEl.textContent = pm === "strict_containment" ? "Contención Estricta" : pm === "detect_only" ? "Solo Detectar" : "Auto-Cuarentena Activa";
+        polEl.className = "pill " + (pm === "detect_only" ? "warn" : "ok");
+      }
+
+      document.getElementById("btn-pause").classList.toggle("hidden", Boolean(s.protection_paused));
+      document.getElementById("btn-resume").classList.toggle("hidden", !s.protection_paused);
 
       const hero = document.getElementById("hero-banner");
       const heroTitle = document.getElementById("hero-title");
@@ -281,6 +480,10 @@
         hero.className = "banner danger";
         heroTitle.textContent = "Equipo AISLADO de la red por el administrador";
         heroSub.textContent = "Solo se permite la comunicación con el servidor Sentinel EDR.";
+      } else if (s.protection_paused) {
+        hero.className = "banner warn";
+        heroTitle.textContent = `Protección PAUSADA (se reanuda en ${fmtRemaining(s.paused_until)})`;
+        heroSub.textContent = `Hasta las ${fmtTime(s.paused_until)}${s.paused_reason ? " • Motivo: " + s.paused_reason : ""}`;
       } else if (!s.connected) {
         hero.className = "banner warn";
         heroTitle.textContent = "Sin conexión con el servidor Sentinel";
@@ -295,6 +498,10 @@
         heroSub.textContent = `${s.yara_rule_count} firmas YARA activas • Comunicación gRPC ${s.tls_enabled ? "cifrada (mTLS)" : "dev"}`;
       }
 
+      const srv = s.server_status || {};
+      const sigs = srv.signatures || {};
+      const dbs = srv.databases || {};
+
       document.getElementById("card-tls").textContent = s.tls_enabled ? "mTLS Activo" : "Sin TLS (dev)";
       document.getElementById("card-tls").className = "pill " + (s.tls_enabled ? "ok" : "warn");
       document.getElementById("st-hostid").textContent = s.host_id || "—";
@@ -302,16 +509,19 @@
       document.getElementById("st-http").textContent = s.server_http || "—";
       document.getElementById("st-conn").textContent = s.connected ? "Activo" : "Reconectando";
       document.getElementById("st-rtt").textContent = s.last_heartbeat_rtt_ms ? (s.last_heartbeat_rtt_ms + " ms") : "—";
+      document.getElementById("st-db-ch").textContent = dbs.clickhouse || "—";
+      document.getElementById("st-db-pg").textContent = dbs.postgres || "—";
       document.getElementById("st-events").textContent = s.events_sent ?? 0;
       document.getElementById("st-uptime").textContent = s.uptime || "—";
+      document.getElementById("st-srv-uptime").textContent = fmtDuration(srv.uptime_seconds);
 
-      const srv = s.server_status || {};
-      const sigs = srv.signatures || {};
       document.getElementById("st-ver").textContent = s.version || "—";
       document.getElementById("st-srv-ver").textContent = srv.server_version || s.latest_version || "—";
       document.getElementById("st-bin-sha").textContent = s.binary_sha256 ? s.binary_sha256.slice(0, 16) + "…" : "—";
       document.getElementById("st-autoupd").textContent = s.auto_update_enabled ? "Activada" : "Desactivada / Sin API Key";
+      document.getElementById("st-upd-check").textContent = fmtTime(s.last_update_check);
       document.getElementById("st-upd-status").textContent = s.last_update_error ? ("Error: " + s.last_update_error) : (s.update_status || "idle");
+      document.getElementById("st-admin-pw").textContent = s.admin_password_configured ? `Configurada (máx. ${s.max_pause_minutes} min)` : "No configurada";
       const updBadge = document.getElementById("card-upd-badge");
       updBadge.textContent = s.update_available ? "Nueva versión" : "Al día";
       updBadge.className = "pill " + (s.update_available ? "warn" : "ok");
@@ -326,7 +536,6 @@
       sigBadge.textContent = s.yara_rule_count > 0 ? "Cargadas" : (s.yara_status || "Sin firmas");
       sigBadge.className = "pill " + (s.yara_rule_count > 0 ? "ok" : "warn");
 
-      // Render APIs & DBs
       const integrations = srv.integrations || [];
       const activeCount = integrations.filter(i => i.enabled).length;
       document.getElementById("cnt-apis").textContent = `${activeCount}/${integrations.length}`;
@@ -369,14 +578,14 @@
       document.getElementById("cnt-det").textContent = merged.length;
       const el = document.getElementById("detections-list");
       if (merged.length === 0) {
-        el.innerHTML = `<div style="color:var(--muted);font-size:13px;padding:12px 0">No se han registrado detecciones en este equipo.</div>`;
+        el.innerHTML = `<div style="color:var(--muted);font-size:13px;padding:12px 0">No se han registrado amenazas en este equipo.</div>`;
         return;
       }
       el.innerHTML = merged.slice(0, 80).map(d => `
         <div class="item">
           <div class="item-main">
             <div class="item-title">
-              <span class="pill ${d.sev === "critical" || d.sev === "high" ? "err" : "warn"}">${esc(d.sev || "info")}</span>
+              <span class="pill ${d.sev === "critical" || d.sev === "high" ? "err" : d.sev === "info" ? "info" : "warn"}">${esc(d.sev || "info")}</span>
               <span>${esc(d.title)}</span>
               <span class="pill">${esc(d.src)}</span>
               ${d.status ? `<span class="pill ok">${esc(d.status)}</span>` : ""}
@@ -386,7 +595,7 @@
           </div>
           <div class="row-actions" style="margin-top:0">
             ${d.pid ? `<button class="btn danger" data-pid="${esc(d.pid)}" onclick="killPid(this.dataset.pid)">Terminar PID</button>` : ""}
-            ${d.file ? `<button class="btn warn" data-path="${esc(d.file)}" onclick="quarantinePath(this.dataset.path)">Cuarentena</button>` : ""}
+            ${d.file && d.src !== "local_admin" ? `<button class="btn warn" data-path="${esc(d.file)}" onclick="quarantinePath(this.dataset.path)">Cuarentena</button>` : ""}
           </div>
         </div>
       `).join("");
@@ -407,8 +616,8 @@
               <div class="item-sub mono">SHA256: ${esc((i.sha256 || "").slice(0, 20))}… • ${fmtTime(i.quarantined_at)}</div>
             </div>
             <div class="row-actions" style="margin-top:0">
-              <button class="btn primary" data-id="${esc(i.id)}" data-path="${esc(i.original_path)}" onclick="restoreQ(this.dataset.id, this.dataset.path)">Restaurar</button>
-              <button class="btn danger" data-id="${esc(i.id)}" onclick="deleteQ(this.dataset.id)">Eliminar</button>
+              <button class="btn primary" data-id="${esc(i.id)}" data-name="${esc(i.file_name)}" data-path="${esc(i.original_path)}" onclick="restoreQ(this.dataset.id, this.dataset.name, this.dataset.path)">Restaurar</button>
+              <button class="btn danger" data-id="${esc(i.id)}" data-name="${esc(i.file_name)}" onclick="deleteQ(this.dataset.id, this.dataset.name)">Eliminar</button>
             </div>
           </div>
         `).join("");
@@ -448,64 +657,114 @@
       } catch (e) { toast("Error: " + e.message); }
     }
     async function checkUpdate(apply) {
-      try {
-        toast(apply ? "Descargando actualización..." : "Comprobando versión...");
-        const r = await api("/local/api/update/check", { method: "POST", body: JSON.stringify({ apply }) });
-        toast(r.message || (r.update_available ? `Disponible: ${r.latest_version}` : `Actualizado (${r.current_version})`));
-        await loadStatus();
-      } catch (e) { toast("Error: " + e.message); }
+      if (!apply) {
+        try {
+          toast("Comprobando versión...");
+          const r = await api("/local/api/update/check", { method: "POST", body: JSON.stringify({ apply: false }) });
+          toast(r.message || (r.update_available ? `Disponible: ${r.latest_version}` : `Actualizado (${r.current_version})`));
+          await loadStatus();
+        } catch (e) { toast("Error: " + e.message); }
+        return;
+      }
+      openAuthModal({
+        title: "Actualizar Agente Sentinel",
+        desc: "Introduce la contraseña de administrador para descargar y aplicar la última versión del agente.",
+        confirmLabel: "Actualizar ahora",
+        onConfirm: async (pw) => {
+          toast("Descargando actualización...");
+          const r = await api("/local/api/update/check", { method: "POST", body: JSON.stringify({ apply: true }) }, pw);
+          toast(r.message || "Actualización iniciada");
+        }
+      });
     }
-    async function killPid(pid) {
-      if (!confirm(`¿Terminar proceso PID ${pid}?`)) return;
-      try {
-        const r = await api("/local/api/actions/terminate", { method: "POST", body: JSON.stringify({ pid }) });
-        toast(r.message);
-        await refreshAll();
-      } catch (e) { toast("Error: " + e.message); }
+    function killPid(pid) {
+      openAuthModal({
+        title: `Terminar Proceso PID ${pid}`,
+        desc: "Introduce la contraseña de administrador para finalizar este proceso.",
+        confirmLabel: "Terminar PID",
+        confirmClass: "danger",
+        onConfirm: async (pw) => {
+          const r = await api("/local/api/actions/terminate", { method: "POST", body: JSON.stringify({ pid }) }, pw);
+          toast(r.message);
+        }
+      });
     }
-    async function quarantinePath(file_path) {
-      try {
-        const r = await api("/local/api/actions/quarantine", { method: "POST", body: JSON.stringify({ file_path }) });
-        toast("Archivo puesto en cuarentena");
-        await refreshAll();
-      } catch (e) { toast("Error: " + e.message); }
+    function quarantinePath(file_path) {
+      openAuthModal({
+        title: "Poner Archivo en Cuarentena",
+        desc: `Se moverá a cuarentena: ${file_path}`,
+        confirmLabel: "Poner en cuarentena",
+        confirmClass: "warn",
+        onConfirm: async (pw) => {
+          await api("/local/api/actions/quarantine", { method: "POST", body: JSON.stringify({ file_path }) }, pw);
+          toast("Archivo puesto en cuarentena");
+        }
+      });
     }
-    async function restoreQ(id, target_path) {
-      if (!confirm(`¿Restaurar archivo a ${target_path}?`)) return;
-      try {
-        const r = await api(`/local/api/quarantine/${encodeURIComponent(id)}/restore`, { method: "POST", body: JSON.stringify({ target_path }) });
-        toast(r.message);
-        await refreshAll();
-      } catch (e) { toast("Error: " + e.message); }
+    function restoreQ(id, file_name, target_path) {
+      openAuthModal({
+        title: "Restaurar desde Cuarentena",
+        desc: `Restaurar "${file_name}" a su ruta original: ${target_path}`,
+        confirmLabel: "Restaurar Archivo",
+        extraHTML: `
+          <label class="checkbox-row">
+            <input type="checkbox" id="restore-allow" checked />
+            <span>Añadir ruta y SHA-256 a la lista blanca local (evitar nueva cuarentena)</span>
+          </label>
+        `,
+        onConfirm: async (pw) => {
+          const add_to_allowlist = Boolean(document.getElementById("restore-allow")?.checked);
+          const r = await api(`/local/api/quarantine/${encodeURIComponent(id)}/restore`, {
+            method: "POST",
+            body: JSON.stringify({ target_path, add_to_allowlist }),
+          }, pw);
+          toast(r.message);
+        }
+      });
     }
-    async function deleteQ(id) {
-      if (!confirm("¿Eliminar archivo de cuarentena permanentemente?")) return;
-      try {
-        const r = await api(`/local/api/quarantine/${encodeURIComponent(id)}`, { method: "DELETE" });
-        toast(r.message);
-        await refreshAll();
-      } catch (e) { toast("Error: " + e.message); }
+    function deleteQ(id, file_name) {
+      openAuthModal({
+        title: "Eliminar de Cuarentena",
+        desc: `Se eliminará permanentemente "${file_name}". Esta acción no se puede deshacer.`,
+        confirmLabel: "Eliminar permanentemente",
+        confirmClass: "danger",
+        onConfirm: async (pw) => {
+          const r = await api(`/local/api/quarantine/${encodeURIComponent(id)}`, { method: "DELETE" }, pw);
+          toast(r.message);
+        }
+      });
     }
-    async function addAllow() {
+    function addAllow() {
       const value = document.getElementById("allow-val").value.trim();
       if (!value) return;
-      try {
-        await api("/local/api/allowlist", { method: "POST", body: JSON.stringify({ value }) });
-        document.getElementById("allow-val").value = "";
-        await loadQuarantineAndAllowlist();
-      } catch (e) { toast("Error: " + e.message); }
+      openAuthModal({
+        title: "Añadir a Lista Blanca Local",
+        desc: `Se excluirá de la detección local: ${value}`,
+        confirmLabel: "Añadir",
+        onConfirm: async (pw) => {
+          await api("/local/api/allowlist", { method: "POST", body: JSON.stringify({ value }) }, pw);
+          document.getElementById("allow-val").value = "";
+          toast("Añadido a la lista blanca");
+        }
+      });
     }
-    async function delAllow(value) {
-      try {
-        await api("/local/api/allowlist", { method: "DELETE", body: JSON.stringify({ value }) });
-        await loadQuarantineAndAllowlist();
-      } catch (e) { toast("Error: " + e.message); }
+    function delAllow(value) {
+      openAuthModal({
+        title: "Quitar de Lista Blanca Local",
+        desc: `Se eliminará de la lista blanca: ${value}`,
+        confirmLabel: "Quitar",
+        confirmClass: "danger",
+        onConfirm: async (pw) => {
+          await api("/local/api/allowlist", { method: "DELETE", body: JSON.stringify({ value }) }, pw);
+          toast("Eliminado de la lista blanca");
+        }
+      });
     }
 
     async function refreshAll() {
       await Promise.all([loadStatus(), loadDetections(), loadQuarantineAndAllowlist()]).catch(console.error);
     }
-    refreshAll();
+    refreshAll().then(handleHash);
     setInterval(refreshAll, 5000);
   </script>
 </body>

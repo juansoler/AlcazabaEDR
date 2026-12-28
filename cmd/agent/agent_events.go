@@ -129,7 +129,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 		if proc == "" {
 			proc = d.ProcessName
 		}
-		if matched, blocked := isLocallyBlockedURLOrDomain("", d.QueryName); blocked {
+		if matched, blocked := isLocallyBlockedURLOrDomain("", d.QueryName); blocked && !globalState.IsProtectionPaused() {
 			snap := globalState.Snapshot()
 			if snap.PreventionMode != "detect_only" {
 				_ = blockDomainOrURL(d.QueryName)
@@ -163,7 +163,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 	case *collectors.URLAccessData:
 		blocked := false
 		actionTaken := ""
-		if matched, ok := isLocallyBlockedURLOrDomain(d.URL, d.Domain); ok {
+		if matched, ok := isLocallyBlockedURLOrDomain(d.URL, d.Domain); ok && !globalState.IsProtectionPaused() {
 			blocked = true
 			if globalState.Snapshot().PreventionMode != "detect_only" {
 				target := d.Domain
@@ -225,7 +225,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			}
 		}
 		snap := globalState.Snapshot()
-		if d.Result.RiskScore >= 70 && snap.PreventionMode != "detect_only" && d.FilePath != "" &&
+		if !snap.ProtectionPaused && d.Result.RiskScore >= 70 && snap.PreventionMode != "detect_only" && d.FilePath != "" &&
 			!isProtectedOfflineAutoPath(d.FilePath) && !isAllowlistedLocally(d.FilePath, firstSHA) {
 			res := quarantineFileWithMeta(d.FilePath, "Auto-cuarentena local por correo/adjunto malicioso", "")
 			if res.Success {
@@ -345,7 +345,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			Reasons:       reasons,
 			Timestamp:     d.Timestamp,
 		}
-		if d.PID > 0 && canAutoSuspendBehaviorTarget(d.PIDAttributed, d.ProcessPath, meta) {
+		if d.PID > 0 && !globalState.IsProtectionPaused() && canAutoSuspendBehaviorTarget(d.PIDAttributed, d.ProcessPath, meta) {
 			payload.AutoSuspended = maybeLocalSuspend(payload, collectors.ProcessEntry{ProcessID: d.PID, Name: d.ProcessName, ExePath: d.ProcessPath})
 		}
 		globalState.AddDetection(LocalDetection{
@@ -409,7 +409,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			Reasons:         reasons,
 			Timestamp:       d.Timestamp,
 		}
-		if d.PID > 0 && canAutoSuspendBehaviorTarget(d.PIDAttributed, d.ProcessPath, meta) {
+		if d.PID > 0 && !globalState.IsProtectionPaused() && canAutoSuspendBehaviorTarget(d.PIDAttributed, d.ProcessPath, meta) {
 			payload.AutoSuspended = maybeLocalSuspend(payload, collectors.ProcessEntry{ProcessID: d.PID, Name: d.ProcessName, ExePath: d.ProcessPath})
 		}
 		globalState.AddDetection(LocalDetection{
@@ -504,6 +504,9 @@ func runCollectors(ctx context.Context, hostID string, buffer chan *pb.Event) {
 }
 
 func scanAndEmitYARA(ctx context.Context, hostID, filePath, sha string, size int64, pid int32, buffer chan *pb.Event) {
+	if globalState.IsProtectionPaused() {
+		return
+	}
 	select {
 	case yaraScanSem <- struct{}{}:
 		defer func() { <-yaraScanSem }()
@@ -639,7 +642,7 @@ func pumpEvents(ctx context.Context, items <-chan interface{}, hostID string, bu
 				if d.Path != "" && !d.Baseline {
 					go scanAndEmitYARA(ctx, hostID, d.Path, d.Hash, 0, int32(d.ID), buffer)
 				}
-				if d.CommandLine != "" && globalState.Snapshot().PreventionMode != "detect_only" {
+				if d.CommandLine != "" && !globalState.IsProtectionPaused() && globalState.Snapshot().PreventionMode != "detect_only" {
 					for _, u := range common.ExtractURLsFromText(d.CommandLine) {
 						if _, blocked := isLocallyBlockedURLOrDomain(u, ""); blocked {
 							_, host, _ := common.NormalizeURL(u)

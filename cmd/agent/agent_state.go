@@ -15,6 +15,8 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/crypto/bcrypt"
+
 	"sentinel/pkg/agent/sysmgmt"
 )
 
@@ -49,48 +51,54 @@ type LocalQuarantineItem struct {
 
 // AgentSnapshot is the JSON view returned by the local agent UI (/local/api/status).
 type AgentSnapshot struct {
-	HostID             string          `json:"host_id"`
-	Hostname           string          `json:"hostname"`
-	OS                 string          `json:"os"`
-	Arch               string          `json:"arch"`
-	LocalIP            string          `json:"local_ip"`
-	ServerGRPC         string          `json:"server_grpc"`
-	ServerHTTP         string          `json:"server_http"`
-	TLSEnabled         bool            `json:"tls_enabled"`
-	Connected          bool            `json:"connected"`
-	Status             string          `json:"status"`
-	StartedAt          int64           `json:"started_at"`
-	Uptime             string          `json:"uptime"`
-	LastHeartbeat      int64           `json:"last_heartbeat"`
-	LastHeartbeatRTTMs int64           `json:"last_heartbeat_rtt_ms"`
-	EventsSent         int64           `json:"events_sent"`
-	Isolated           bool            `json:"isolated"`
-	Version            string          `json:"version"`
-	BinarySHA256       string          `json:"binary_sha256"`
-	LatestVersion      string          `json:"latest_version"`
-	LatestSHA256       string          `json:"latest_sha256"`
-	UpdateAvailable    bool            `json:"update_available"`
-	AutoUpdateEnabled  bool            `json:"auto_update_enabled"`
-	UpdateStatus       string          `json:"update_status"`
-	LastUpdateCheck    int64           `json:"last_update_check"`
-	LastUpdateError    string          `json:"last_update_error,omitempty"`
-	YARARuleCount      int             `json:"yara_rule_count"`
-	YARABundleSHA256   string          `json:"yara_bundle_sha256"`
-	YARAVerified       bool            `json:"yara_verified"`
-	YARALastSync       int64           `json:"yara_last_sync"`
-	YARAStatus         string          `json:"yara_status"`
-	YARAEngine         string          `json:"yara_engine,omitempty"`
-	YARAError          string          `json:"yara_error,omitempty"`
-	RulesDir           string          `json:"rules_dir"`
-	DetectionsCount    int             `json:"detections_count"`
-	QuarantineCount    int             `json:"quarantine_count"`
-	AllowlistCount     int             `json:"allowlist_count"`
-	VPatchActiveRules  int             `json:"vpatch_active_rules"`
-	VPatchBlockedCount int64           `json:"vpatch_blocked_count"`
-	PreventionMode     string          `json:"prevention_mode"`
-	LocalUIURL         string          `json:"local_ui_url"`
-	ServerStatus       json.RawMessage `json:"server_status,omitempty"`
-	ServerStatusAt     int64           `json:"server_status_at,omitempty"`
+	HostID                  string          `json:"host_id"`
+	Hostname                string          `json:"hostname"`
+	OS                      string          `json:"os"`
+	Arch                    string          `json:"arch"`
+	LocalIP                 string          `json:"local_ip"`
+	ServerGRPC              string          `json:"server_grpc"`
+	ServerHTTP              string          `json:"server_http"`
+	TLSEnabled              bool            `json:"tls_enabled"`
+	Connected               bool            `json:"connected"`
+	Status                  string          `json:"status"`
+	StartedAt               int64           `json:"started_at"`
+	Uptime                  string          `json:"uptime"`
+	LastHeartbeat           int64           `json:"last_heartbeat"`
+	LastHeartbeatRTTMs      int64           `json:"last_heartbeat_rtt_ms"`
+	EventsSent              int64           `json:"events_sent"`
+	Isolated                bool            `json:"isolated"`
+	Version                 string          `json:"version"`
+	BinarySHA256            string          `json:"binary_sha256"`
+	LatestVersion           string          `json:"latest_version"`
+	LatestSHA256            string          `json:"latest_sha256"`
+	UpdateAvailable         bool            `json:"update_available"`
+	AutoUpdateEnabled       bool            `json:"auto_update_enabled"`
+	UpdateStatus            string          `json:"update_status"`
+	LastUpdateCheck         int64           `json:"last_update_check"`
+	LastUpdateError         string          `json:"last_update_error,omitempty"`
+	YARARuleCount           int             `json:"yara_rule_count"`
+	YARABundleSHA256        string          `json:"yara_bundle_sha256"`
+	YARAVerified            bool            `json:"yara_verified"`
+	YARALastSync            int64           `json:"yara_last_sync"`
+	YARAStatus              string          `json:"yara_status"`
+	YARAEngine              string          `json:"yara_engine,omitempty"`
+	YARAError               string          `json:"yara_error,omitempty"`
+	RulesDir                string          `json:"rules_dir"`
+	DetectionsCount         int             `json:"detections_count"`
+	QuarantineCount         int             `json:"quarantine_count"`
+	AllowlistCount          int             `json:"allowlist_count"`
+	VPatchActiveRules       int             `json:"vpatch_active_rules"`
+	VPatchBlockedCount      int64           `json:"vpatch_blocked_count"`
+	PreventionMode          string          `json:"prevention_mode"`
+	ProtectionPaused        bool            `json:"protection_paused"`
+	PausedUntil             int64           `json:"paused_until,omitempty"`
+	PausedAt                int64           `json:"paused_at,omitempty"`
+	PausedReason            string          `json:"paused_reason,omitempty"`
+	AdminPasswordConfigured bool            `json:"admin_password_configured"`
+	MaxPauseMinutes         int             `json:"max_pause_minutes"`
+	LocalUIURL              string          `json:"local_ui_url"`
+	ServerStatus            json.RawMessage `json:"server_status,omitempty"`
+	ServerStatusAt          int64           `json:"server_status_at,omitempty"`
 }
 
 type agentRuntimeState struct {
@@ -123,6 +131,13 @@ type agentRuntimeState struct {
 	yaraError          string
 	rulesDir           string
 	preventionMode     string
+	adminPasswordHash  string
+	maxPauseMinutes    int
+	protectionPaused   bool
+	pausedUntil        int64
+	pausedAt           int64
+	pausedReason       string
+	authFailTimes      []time.Time
 	localUIURL         string
 	serverStatus       json.RawMessage
 	serverStatusAt     int64
@@ -134,11 +149,12 @@ type agentRuntimeState struct {
 }
 
 var globalState = &agentRuntimeState{
-	status:         "Starting",
-	updateStatus:   "idle",
-	yaraStatus:     "pending",
-	preventionMode: "smart_quarantine",
-	suspendedPIDs:  make(map[uint32]bool),
+	status:          "Starting",
+	updateStatus:    "idle",
+	yaraStatus:      "pending",
+	preventionMode:  "smart_quarantine",
+	maxPauseMinutes: 60,
+	suspendedPIDs:   make(map[uint32]bool),
 }
 
 func initAgentState(hostID string) {
@@ -162,6 +178,7 @@ func initAgentState(hostID string) {
 
 	globalState.loadDetections()
 	globalState.loadQuarantine()
+	globalState.loadOverridePolicy()
 }
 
 func resolvedHTTPURL() string {
@@ -368,6 +385,8 @@ func (s *agentRuntimeState) HeartbeatStatus() map[string]string {
 		"vpatch_active_rules":   strconv.Itoa(s.vpatchActiveRules),
 		"vpatch_blocked_count":  strconv.FormatInt(s.vpatchBlockedCount, 10),
 		"prevention_mode":       s.preventionMode,
+		"protection_paused":     strconv.FormatBool(s.isProtectionPausedLocked()),
+		"paused_until":          strconv.FormatInt(s.pausedUntil, 10),
 		"local_ip":              s.localIP,
 		"cpu_percent":           strconv.FormatFloat(qm.CPUPercent, 'f', 1, 64),
 		"mem_percent":           strconv.FormatFloat(qm.MemPercent, 'f', 1, 64),
@@ -390,50 +409,233 @@ func (s *agentRuntimeState) HeartbeatStatus() map[string]string {
 func (s *agentRuntimeState) Snapshot() AgentSnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return AgentSnapshot{
-		HostID:             s.hostID,
-		Hostname:           s.hostname,
-		OS:                 runtime.GOOS,
-		Arch:               runtime.GOARCH,
-		LocalIP:            s.localIP,
-		ServerGRPC:         s.serverGRPC,
-		ServerHTTP:         s.serverHTTP,
-		TLSEnabled:         s.tlsEnabled,
-		Connected:          s.connected,
-		Status:             s.status,
-		StartedAt:          agentStartedAt.Unix(),
-		Uptime:             time.Since(agentStartedAt).Round(time.Second).String(),
-		LastHeartbeat:      s.lastHeartbeat,
-		LastHeartbeatRTTMs: s.lastHeartbeatRTTMs,
-		EventsSent:         eventCount.Load(),
-		Isolated:           s.isolated,
-		Version:            version,
-		BinarySHA256:       s.binarySHA256,
-		LatestVersion:      s.latestVersion,
-		LatestSHA256:       s.latestSHA256,
-		UpdateAvailable:    s.updateAvailable,
-		AutoUpdateEnabled:  s.autoUpdateEnabled,
-		UpdateStatus:       s.updateStatus,
-		LastUpdateCheck:    s.lastUpdateCheck,
-		LastUpdateError:    s.lastUpdateError,
-		YARARuleCount:      s.yaraRuleCount,
-		YARABundleSHA256:   s.yaraBundleSHA256,
-		YARAVerified:       s.yaraVerified,
-		YARALastSync:       s.yaraLastSync,
-		YARAStatus:         s.yaraStatus,
-		YARAEngine:         s.yaraEngine,
-		YARAError:          s.yaraError,
-		RulesDir:           s.rulesDir,
-		DetectionsCount:    len(s.detections),
-		QuarantineCount:    len(s.quarantine),
-		AllowlistCount:     len(loadAllowlistEntries()),
-		VPatchActiveRules:  s.vpatchActiveRules,
-		VPatchBlockedCount: s.vpatchBlockedCount,
-		PreventionMode:     s.preventionMode,
-		LocalUIURL:         s.localUIURL,
-		ServerStatus:       s.serverStatus,
-		ServerStatusAt:     s.serverStatusAt,
+	paused := s.protectionPaused
+	pausedUntil := s.pausedUntil
+	pausedAt := s.pausedAt
+	pausedReason := s.pausedReason
+	if paused && pausedUntil > 0 && time.Now().Unix() >= pausedUntil {
+		paused = false
+		pausedUntil = 0
+		pausedAt = 0
+		pausedReason = ""
 	}
+	maxPause := s.maxPauseMinutes
+	if maxPause <= 0 {
+		maxPause = 60
+	}
+	return AgentSnapshot{
+		HostID:                  s.hostID,
+		Hostname:                s.hostname,
+		OS:                      runtime.GOOS,
+		Arch:                    runtime.GOARCH,
+		LocalIP:                 s.localIP,
+		ServerGRPC:              s.serverGRPC,
+		ServerHTTP:              s.serverHTTP,
+		TLSEnabled:              s.tlsEnabled,
+		Connected:               s.connected,
+		Status:                  s.status,
+		StartedAt:               agentStartedAt.Unix(),
+		Uptime:                  time.Since(agentStartedAt).Round(time.Second).String(),
+		LastHeartbeat:           s.lastHeartbeat,
+		LastHeartbeatRTTMs:      s.lastHeartbeatRTTMs,
+		EventsSent:              eventCount.Load(),
+		Isolated:                s.isolated,
+		Version:                 version,
+		BinarySHA256:            s.binarySHA256,
+		LatestVersion:           s.latestVersion,
+		LatestSHA256:            s.latestSHA256,
+		UpdateAvailable:         s.updateAvailable,
+		AutoUpdateEnabled:       s.autoUpdateEnabled,
+		UpdateStatus:            s.updateStatus,
+		LastUpdateCheck:         s.lastUpdateCheck,
+		LastUpdateError:         s.lastUpdateError,
+		YARARuleCount:           s.yaraRuleCount,
+		YARABundleSHA256:        s.yaraBundleSHA256,
+		YARAVerified:            s.yaraVerified,
+		YARALastSync:            s.yaraLastSync,
+		YARAStatus:              s.yaraStatus,
+		YARAEngine:              s.yaraEngine,
+		YARAError:               s.yaraError,
+		RulesDir:                s.rulesDir,
+		DetectionsCount:         len(s.detections),
+		QuarantineCount:         len(s.quarantine),
+		AllowlistCount:          len(loadAllowlistEntries()),
+		VPatchActiveRules:       s.vpatchActiveRules,
+		VPatchBlockedCount:      s.vpatchBlockedCount,
+		PreventionMode:          s.preventionMode,
+		ProtectionPaused:        paused,
+		PausedUntil:             pausedUntil,
+		PausedAt:                pausedAt,
+		PausedReason:            pausedReason,
+		AdminPasswordConfigured: s.adminPasswordHash != "",
+		MaxPauseMinutes:         maxPause,
+		LocalUIURL:              s.localUIURL,
+		ServerStatus:            s.serverStatus,
+		ServerStatusAt:          s.serverStatusAt,
+	}
+}
+
+// --- Admin override password & protection pause policy ----------------------
+
+type persistedOverridePolicy struct {
+	PasswordHash    string `json:"password_hash"`
+	MaxPauseMinutes int    `json:"max_pause_minutes"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
+func (s *agentRuntimeState) overridePolicyPath() string {
+	return filepath.Join(stateDirectory(), "override_policy.json")
+}
+
+func (s *agentRuntimeState) loadOverridePolicy() {
+	data, err := os.ReadFile(s.overridePolicyPath())
+	if err != nil {
+		return
+	}
+	var p persistedOverridePolicy
+	if json.Unmarshal(data, &p) == nil {
+		s.mu.Lock()
+		s.adminPasswordHash = p.PasswordHash
+		if p.MaxPauseMinutes > 0 {
+			s.maxPauseMinutes = p.MaxPauseMinutes
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *agentRuntimeState) SetAdminAuthPolicy(hash string, maxPauseMinutes int) {
+	if maxPauseMinutes <= 0 {
+		maxPauseMinutes = 60
+	}
+	s.mu.Lock()
+	s.adminPasswordHash = strings.TrimSpace(hash)
+	s.maxPauseMinutes = maxPauseMinutes
+	s.authFailTimes = nil
+	s.mu.Unlock()
+
+	p := persistedOverridePolicy{
+		PasswordHash:    strings.TrimSpace(hash),
+		MaxPauseMinutes: maxPauseMinutes,
+		UpdatedAt:       time.Now().Unix(),
+	}
+	if err := os.MkdirAll(filepath.Dir(s.overridePolicyPath()), 0o700); err == nil {
+		if raw, err := json.MarshalIndent(p, "", "  "); err == nil {
+			_ = os.WriteFile(s.overridePolicyPath(), raw, 0o600)
+		}
+	}
+}
+
+func (s *agentRuntimeState) AdminPasswordConfigured() bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.adminPasswordHash != ""
+}
+
+func (s *agentRuntimeState) MaxPauseMinutes() int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.maxPauseMinutes <= 0 {
+		return 60
+	}
+	return s.maxPauseMinutes
+}
+
+// VerifyAdminPassword compares the provided plaintext password against the
+// synced bcrypt hash with a sliding-window throttle (5 failed attempts / 60s).
+func (s *agentRuntimeState) VerifyAdminPassword(password string) (ok bool, rateLimited bool) {
+	now := time.Now()
+	cutoff := now.Add(-60 * time.Second)
+
+	s.mu.Lock()
+	kept := s.authFailTimes[:0]
+	for _, ts := range s.authFailTimes {
+		if ts.After(cutoff) {
+			kept = append(kept, ts)
+		}
+	}
+	s.authFailTimes = kept
+	if len(s.authFailTimes) >= 5 {
+		s.mu.Unlock()
+		return false, true
+	}
+	hash := s.adminPasswordHash
+	s.mu.Unlock()
+
+	if hash == "" || password == "" {
+		return false, false
+	}
+
+	if err := bcrypt.CompareHashAndPassword([]byte(hash), []byte(password)); err != nil {
+		s.mu.Lock()
+		s.authFailTimes = append(s.authFailTimes, now)
+		s.mu.Unlock()
+		return false, false
+	}
+
+	s.mu.Lock()
+	s.authFailTimes = nil
+	s.mu.Unlock()
+	return true, false
+}
+
+func (s *agentRuntimeState) isProtectionPausedLocked() bool {
+	if !s.protectionPaused {
+		return false
+	}
+	if s.pausedUntil > 0 && time.Now().Unix() >= s.pausedUntil {
+		return false
+	}
+	return true
+}
+
+// IsProtectionPaused reports whether local protection is currently paused,
+// automatically resuming if the pause deadline has passed.
+func (s *agentRuntimeState) IsProtectionPaused() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.protectionPaused {
+		return false
+	}
+	if s.pausedUntil > 0 && time.Now().Unix() >= s.pausedUntil {
+		s.protectionPaused = false
+		s.pausedUntil = 0
+		s.pausedAt = 0
+		s.pausedReason = ""
+		return false
+	}
+	return true
+}
+
+// PauseProtection pauses local protection for duration and returns the Unix
+// timestamp until which protection remains paused.
+func (s *agentRuntimeState) PauseProtection(duration time.Duration, reason string) int64 {
+	now := time.Now()
+	maxMin := s.MaxPauseMinutes()
+	maxDur := time.Duration(maxMin) * time.Minute
+	if duration <= 0 {
+		duration = 15 * time.Minute
+	}
+	if duration > maxDur {
+		duration = maxDur
+	}
+	until := now.Add(duration).Unix()
+	s.mu.Lock()
+	s.protectionPaused = true
+	s.pausedAt = now.Unix()
+	s.pausedUntil = until
+	s.pausedReason = strings.TrimSpace(reason)
+	s.mu.Unlock()
+	return until
+}
+
+// ResumeProtection immediately re-enables local protection.
+func (s *agentRuntimeState) ResumeProtection() {
+	s.mu.Lock()
+	s.protectionPaused = false
+	s.pausedAt = 0
+	s.pausedUntil = 0
+	s.pausedReason = ""
+	s.mu.Unlock()
 }
 
 // --- Persistent local detections & quarantine -------------------------------

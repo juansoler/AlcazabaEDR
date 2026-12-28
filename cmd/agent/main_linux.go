@@ -13,7 +13,25 @@ import (
 	"syscall"
 )
 
+func hasDesktopSession() bool {
+	if strings.EqualFold(strings.TrimSpace(os.Getenv("SENTINEL_HEADLESS")), "true") {
+		return false
+	}
+	return os.Getenv("DISPLAY") != "" || os.Getenv("WAYLAND_DISPLAY") != "" || os.Getenv("DBUS_SESSION_BUS_ADDRESS") != ""
+}
+
+func openLocalURL(u string) {
+	_ = exec.Command("xdg-open", u).Start()
+}
+
 func main() {
+	if hasDesktopSession() {
+		log.Printf("Sentinel EDR Agent v%s (Linux, desktop)", version)
+		startAgentTray()
+		runAgent(desktopTrayHooks())
+		stopAgentTray()
+		return
+	}
 	log.Printf("Sentinel EDR Agent v%s (Linux, headless)", version)
 	runAgent(agentHooks{})
 }
@@ -165,4 +183,14 @@ func unblockNetworkTarget(target string) actionResult {
 
 func platformNotifyThreat(title, description, severity, processName, pid string) {
 	log.Printf("THREAT ALERT [%s]: %s (%s PID=%s) - %s", severity, title, processName, pid, description)
+	if hasDesktopSession() {
+		if _, err := exec.LookPath("notify-send"); err == nil {
+			summary := fmt.Sprintf("Sentinel EDR — Alerta %s", strings.ToUpper(severity))
+			body := title
+			if description != "" {
+				body += "\n" + description
+			}
+			_ = exec.Command("notify-send", "-u", "critical", summary, body).Start()
+		}
+	}
 }

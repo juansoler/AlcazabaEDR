@@ -3,206 +3,29 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strconv"
 	"strings"
-	"sync"
-	"sync/atomic"
 	"time"
 	"unsafe"
 
-	"github.com/getlantern/systray"
 	"golang.org/x/sys/windows"
 )
-
-var (
-	trayMu    sync.Mutex
-	agentTray *AgentTrayUI
-	// lastTrayCountUpdate throttles the "events sent" tray counter.
-	lastTrayCountUpdate atomic.Int64
-)
-
-type AgentTrayUI struct {
-	OpenPanelItem  *systray.MenuItem
-	ConnectedItem  *systray.MenuItem
-	StatusItem     *systray.MenuItem
-	SignaturesItem *systray.MenuItem
-	DetectionsItem *systray.MenuItem
-	AgentIDItem    *systray.MenuItem
-	EventsItem     *systray.MenuItem
-	VersionItem    *systray.MenuItem
-	SyncRulesItem  *systray.MenuItem
-	CheckUpdItem   *systray.MenuItem
-}
 
 func main() {
 	fmt.Printf("Sentinel EDR Agent %s (Windows)\n", version)
 
-	go systray.Run(onSystrayReady, onSystrayExit)
-	// Give the tray a moment to initialize before status updates arrive.
-	time.Sleep(500 * time.Millisecond)
-
-	runAgent(agentHooks{
-		onConnected: updateTrayConnected,
-		onStatus:    updateTrayStatus,
-		onAgentID:   updateTrayAgentID,
-		onEventSent: updateTrayEventCount,
-		onRefresh:   refreshTraySummary,
-	})
-	systray.Quit()
+	startAgentTray()
+	runAgent(desktopTrayHooks())
+	stopAgentTray()
 }
 
-func onSystrayReady() {
-	systray.SetTitle("Sentinel EDR")
-	systray.SetTooltip("Sentinel EDR Agent - Initializing")
-
-	// The icon is optional: it is looked up next to the executable.
-	for _, ext := range []string{".ico", ".png", ".jpg"} {
-		if exe, err := os.Executable(); err == nil {
-			if data, err := os.ReadFile(filepath.Join(filepath.Dir(exe), "cybersec"+ext)); err == nil {
-				systray.SetIcon(data)
-				break
-			}
-		}
-	}
-
-	tray := &AgentTrayUI{
-		OpenPanelItem:  systray.AddMenuItem("Abrir Panel Sentinel EDR", "Abrir consola local de estado, firmas y cuarentena"),
-		ConnectedItem:  systray.AddMenuItem("Desconectado", "Estado de conexión"),
-		StatusItem:     systray.AddMenuItem("Estado: Iniciando...", "Estado del agente"),
-		SignaturesItem: systray.AddMenuItem("Firmas YARA: 0 reglas", "Estado del fichero de firmas"),
-		DetectionsItem: systray.AddMenuItem("Detecciones: 0 | Cuarentena: 0", "Resumen local"),
-		AgentIDItem:    systray.AddMenuItem("Agent ID: ...", "Identificador del agente"),
-		EventsItem:     systray.AddMenuItem("Eventos enviados: 0", "Contador de eventos"),
-		VersionItem:    systray.AddMenuItem("Versión: "+version, "Versión del agente"),
-	}
-	tray.ConnectedItem.Disable()
-	tray.StatusItem.Disable()
-	tray.SignaturesItem.Disable()
-	tray.DetectionsItem.Disable()
-	tray.AgentIDItem.Disable()
-	tray.EventsItem.Disable()
-	tray.VersionItem.Disable()
-
-	systray.AddSeparator()
-	tray.SyncRulesItem = systray.AddMenuItem("Sincronizar Firmas YARA", "Descargar últimas firmas del servidor")
-	tray.CheckUpdItem = systray.AddMenuItem("Buscar Actualización", "Comprobar nueva versión del agente")
-	systray.AddSeparator()
-	quitItem := systray.AddMenuItem("Salir", "Cerrar agente")
-
-	trayMu.Lock()
-	agentTray = tray
-	trayMu.Unlock()
-
-	go func() {
-		for {
-			select {
-			case <-tray.OpenPanelItem.ClickedCh:
-				uiURL := globalState.Snapshot().LocalUIURL
-				if uiURL == "" {
-					uiURL = "http://" + defaultLocalUIAddr
-				}
-				_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", uiURL).Start()
-			case <-tray.SyncRulesItem.ClickedCh:
-				go func() {
-					_, _, _ = syncSignaturesNow(context.Background(), resolvedHTTPURL(), os.Getenv("SENTINEL_API_KEY"))
-					refreshTraySummary()
-				}()
-			case <-tray.CheckUpdItem.ClickedCh:
-				go func() {
-					_, _, _ = checkAndApplyUpdate(context.Background(), &http.Client{Timeout: 60 * time.Second}, resolvedHTTPURL(), os.Getenv("SENTINEL_API_KEY"), version, false, true)
-					refreshTraySummary()
-				}()
-			case <-quitItem.ClickedCh:
-				systray.Quit()
-				os.Exit(0)
-			}
-		}
-	}()
-	log.Println("Systray initialized")
-}
-
-func onSystrayExit() {
-	log.Println("Systray exiting")
-}
-
-// withTray runs f with the current tray, if it has been initialized.
-func withTray(f func(tray *AgentTrayUI)) {
-	trayMu.Lock()
-	tray := agentTray
-	trayMu.Unlock()
-	if tray != nil {
-		f(tray)
-	}
-}
-
-func updateTrayConnected(connected bool) {
-	withTray(func(tray *AgentTrayUI) {
-		if connected {
-			tray.ConnectedItem.SetTitle("Conectado (gRPC)")
-			systray.SetTooltip("Sentinel EDR Agent - Protegido y Conectado")
-		} else {
-			tray.ConnectedItem.SetTitle("Desconectado")
-			systray.SetTooltip("Sentinel EDR Agent - Desconectado")
-		}
-	})
-	refreshTraySummary()
-}
-
-func refreshTraySummary() {
-	snap := globalState.Snapshot()
-	withTray(func(tray *AgentTrayUI) {
-		tray.SignaturesItem.SetTitle(fmt.Sprintf("Firmas YARA: %d reglas", snap.YARARuleCount))
-		tray.DetectionsItem.SetTitle(fmt.Sprintf("Detecciones: %d | Cuarentena: %d", snap.DetectionsCount, snap.QuarantineCount))
-		if snap.UpdateAvailable && snap.LatestVersion != "" {
-			tray.VersionItem.SetTitle(fmt.Sprintf("Versión: %s (Nueva: %s)", version, snap.LatestVersion))
-		} else {
-			tray.VersionItem.SetTitle("Versión: " + version)
-		}
-	})
-}
-
-func updateTrayStatus(status string) {
-	withTray(func(tray *AgentTrayUI) {
-		tray.StatusItem.SetTitle("Status: " + status)
-	})
-}
-
-func updateTrayAgentID(id string) {
-	withTray(func(tray *AgentTrayUI) {
-		tray.AgentIDItem.SetTitle("Agent ID: " + id)
-	})
-}
-
-// updateTrayEventCount refreshes the counter at most once per second: the
-// startup snapshot alone can produce hundreds of events in a burst.
-func updateTrayEventCount() {
-	now := time.Now().Unix()
-	if last := lastTrayCountUpdate.Load(); now == last {
-		return
-	}
-	lastTrayCountUpdate.Store(now)
-	withTray(func(tray *AgentTrayUI) {
-		tray.EventsItem.SetTitle("Events sent: " + formatNumber(eventCount.Load()))
-	})
-}
-
-func formatNumber(n int64) string {
-	switch {
-	case n >= 1_000_000:
-		return fmt.Sprintf("%.1fM", float64(n)/1_000_000)
-	case n >= 1_000:
-		return fmt.Sprintf("%.1fK", float64(n)/1_000)
-	default:
-		return strconv.FormatInt(n, 10)
-	}
+func openLocalURL(u string) {
+	_ = exec.Command("rundll32", "url.dll,FileProtocolHandler", u).Start()
 }
 
 // --- platform specifics (Windows) --------------------------------------------

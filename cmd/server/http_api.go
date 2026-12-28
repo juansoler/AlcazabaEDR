@@ -741,6 +741,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		// Admin panel threat intel API keys & enrichment settings (masked GET, hot-reload PUT)
 		registerThreatIntelSettingsRoutes(api, server)
 
+		// Admin panel endpoint override password (pause protection / restore quarantine)
+		registerEndpointPasswordRoutes(api, server)
+
 		// Server version & signature update checker + hot reload
 		if server != nil && server.updateManager != nil {
 			server.updateManager.SetupRoutes(api)

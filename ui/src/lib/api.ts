@@ -596,3 +596,31 @@ export async function autoShieldHostCVEs(
   }
   return res.json();
 }
+
+export async function fetchEndpointPasswordStatus() {
+  const res = await apiFetch('/settings/endpoint-password');
+  if (!res.ok) throw new Error(`Error cargando contraseña de escritorio (${res.status})`);
+  return res.json();
+}
+
+export async function updateEndpointPassword(payload: { password: string; max_pause_minutes: number }) {
+  const res = await apiFetch('/settings/endpoint-password', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error guardando contraseña (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function clearEndpointPassword() {
+  const res = await apiFetch('/settings/endpoint-password', { method: 'DELETE' });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error eliminando contraseña (${res.status})`);
+  }
+  return res.json();
+}

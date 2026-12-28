@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -95,20 +96,117 @@ func startLocalUIServer(ctx context.Context) {
 		})
 	})
 
+	mux.HandleFunc("/local/api/protection/pause", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			DurationMinutes int    `json:"duration_minutes"`
+			Reason          string `json:"reason"`
+		}
+		_ = json.NewDecoder(io.LimitReader(r.Body, 16<<10)).Decode(&req)
+		maxMin := globalState.MaxPauseMinutes()
+		durMin := req.DurationMinutes
+		if durMin <= 0 {
+			durMin = 15
+		}
+		if durMin > maxMin {
+			durMin = maxMin
+		}
+		reason := strings.TrimSpace(req.Reason)
+		if reason == "" {
+			reason = "Pausado por usuario autorizado desde la consola local"
+		}
+		until := globalState.PauseProtection(time.Duration(durMin)*time.Minute, reason)
+		globalState.AddDetection(LocalDetection{
+			Severity:    "info",
+			Source:      "local_admin",
+			RuleID:      "local/protection_paused",
+			Title:       fmt.Sprintf("Protección pausada (%d min)", durMin),
+			Description: reason,
+			Status:      "mitigated",
+		})
+		notifyTrayRefresh()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success":           true,
+			"protection_paused": true,
+			"paused_until":      until,
+			"duration_minutes":  durMin,
+			"message":           fmt.Sprintf("Protección pausada durante %d minutos", durMin),
+		})
+	})
+
+	mux.HandleFunc("/local/api/protection/resume", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		globalState.ResumeProtection()
+		globalState.AddDetection(LocalDetection{
+			Severity:    "info",
+			Source:      "local_admin",
+			RuleID:      "local/protection_resumed",
+			Title:       "Protección reanudada",
+			Description: "Protección local reactivada desde la consola del equipo",
+			Status:      "mitigated",
+		})
+		notifyTrayRefresh()
+		writeJSON(w, http.StatusOK, map[string]interface{}{
+			"success":           true,
+			"protection_paused": false,
+			"message":           "Protección local reanudada",
+		})
+	})
+
 	mux.HandleFunc("/local/api/quarantine/", func(w http.ResponseWriter, r *http.Request) {
 		rest := strings.TrimPrefix(r.URL.Path, "/local/api/quarantine/")
 		if r.Method == http.MethodPost && strings.HasSuffix(rest, "/restore") {
 			id := strings.TrimSuffix(rest, "/restore")
 			var req struct {
-				TargetPath string `json:"target_path"`
+				TargetPath     string `json:"target_path"`
+				AddToAllowlist bool   `json:"add_to_allowlist"`
 			}
 			_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&req)
+			var restoredItem LocalQuarantineItem
+			for _, item := range globalState.GetQuarantine() {
+				if item.ID == id {
+					restoredItem = item
+					break
+				}
+			}
 			res := restoreQuarantineLocal(id, "", req.TargetPath)
+			if res.Success {
+				if req.AddToAllowlist {
+					if req.TargetPath != "" {
+						_ = addToAllowlist(req.TargetPath)
+					} else if restoredItem.OriginalPath != "" {
+						_ = addToAllowlist(restoredItem.OriginalPath)
+					}
+					if restoredItem.SHA256 != "" {
+						_ = addToAllowlist(restoredItem.SHA256)
+					}
+				}
+				globalState.AddDetection(LocalDetection{
+					Severity:    "info",
+					Source:      "local_admin",
+					RuleID:      "local/quarantine_restored",
+					Title:       "Archivo restaurado desde cuarentena",
+					Description: res.Message,
+					FilePath:    restoredItem.OriginalPath,
+					SHA256:      restoredItem.SHA256,
+					Status:      "mitigated",
+				})
+				notifyTrayRefresh()
+			}
 			writeActionHTTP(w, res)
 			return
 		}
 		if r.Method == http.MethodDelete && rest != "" && !strings.Contains(rest, "/") {
 			res := deleteQuarantineLocal(rest, "")
+			if res.Success {
+				notifyTrayRefresh()
+			}
 			writeActionHTTP(w, res)
 			return
 		}
@@ -289,6 +387,36 @@ func startLocalUIServer(ctx context.Context) {
 	}
 }
 
+func isSafeLocalUIRoute(r *http.Request) bool {
+	if r.Method != http.MethodPost || r.Header.Get("X-Sentinel-Local-UI") != "1" {
+		return false
+	}
+	switch r.URL.Path {
+	case "/local/api/protection/resume", "/local/api/signatures/sync", "/local/api/scan":
+		return true
+	case "/local/api/update/check":
+		if r.Body == nil {
+			return true
+		}
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 8<<10))
+		if err != nil {
+			return false
+		}
+		r.Body = io.NopCloser(bytes.NewReader(raw))
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return true
+		}
+		var req struct {
+			Apply bool `json:"apply"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return false
+		}
+		return !req.Apply
+	}
+	return false
+}
+
 func localSecurityMiddleware(token string, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		host := strings.ToLower(r.Host)
@@ -300,12 +428,47 @@ func localSecurityMiddleware(token string, next http.Handler) http.Handler {
 			return
 		}
 		if r.Method == http.MethodPost || r.Method == http.MethodDelete || r.Method == http.MethodPut || r.Method == http.MethodPatch {
-			gotSum := sha256.Sum256([]byte(r.Header.Get("X-Sentinel-Local-Token")))
-			wantSum := sha256.Sum256([]byte(token))
-			if token == "" || subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) != 1 {
-				http.Error(w, "missing or invalid local token", http.StatusForbidden)
+			gotToken := r.Header.Get("X-Sentinel-Local-Token")
+			if gotToken != "" {
+				gotSum := sha256.Sum256([]byte(gotToken))
+				wantSum := sha256.Sum256([]byte(token))
+				if token != "" && subtle.ConstantTimeCompare(gotSum[:], wantSum[:]) == 1 {
+					next.ServeHTTP(w, r)
+					return
+				}
+			}
+
+			if isSafeLocalUIRoute(r) {
+				next.ServeHTTP(w, r)
 				return
 			}
+
+			if pw := r.Header.Get("X-Sentinel-Admin-Password"); pw != "" {
+				if !globalState.AdminPasswordConfigured() {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{
+						"error": "no hay contraseña de administrador configurada en el servidor",
+					})
+					return
+				}
+				ok, limited := globalState.VerifyAdminPassword(pw)
+				if limited {
+					writeJSON(w, http.StatusTooManyRequests, map[string]string{
+						"error": "demasiados intentos fallidos; espera 60 segundos",
+					})
+					return
+				}
+				if !ok {
+					writeJSON(w, http.StatusUnauthorized, map[string]string{
+						"error": "contraseña de administrador incorrecta",
+					})
+					return
+				}
+				next.ServeHTTP(w, r)
+				return
+			}
+
+			http.Error(w, "missing or invalid local token", http.StatusForbidden)
+			return
 		}
 		next.ServeHTTP(w, r)
 	})

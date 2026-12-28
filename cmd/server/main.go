@@ -726,11 +726,15 @@ func main() {
 	server.vpatchServer = vpatchServer
 	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
 
+	endpointAuthMgr := NewEndpointAuthManager(startupCtx, pgClient, "data", streamManager)
+	server.endpointAuth = endpointAuthMgr
+
 	server.onStreamConnected = func(hostID string) {
 		fleetServer.DispatchQueuedJobsForHost(hostID)
 		maintenanceServer.SyncHost(hostID)
 		protectionServer.SyncHost(hostID)
 		_ = vpatchServer.SyncHost(hostID)
+		endpointAuthMgr.SyncHost(hostID)
 	}
 
 	server.sysStatus = &SystemStatusProvider{
@@ -744,6 +748,7 @@ func main() {
 		emailQuarantineCount:  protectionServer.EmailQuarantineCount,
 		vpatchMgr:             vpatchMgr,
 		kevClient:             kevClient,
+		endpointAuth:          endpointAuthMgr,
 		threatIntelCfg:        threatIntelCfg,
 		smtpEnabled:           notifier != nil,
 		smtpHost:              strings.TrimSpace(os.Getenv("SMTP_HOST")),

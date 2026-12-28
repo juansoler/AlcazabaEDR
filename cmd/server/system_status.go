@@ -28,6 +28,7 @@ type SystemStatusProvider struct {
 	emailQuarantineCount  func() int
 	vpatchMgr             *vpatch.Manager
 	kevClient             *vpatch.KEVClient
+	endpointAuth          *EndpointAuthManager
 	threatIntelCfg        *enrichment.ThreatIntelConfig
 	smtpEnabled           bool
 	smtpHost              string
@@ -403,11 +404,12 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"server_version":   version,
-		"uptime_seconds":   uptimeSec,
-		"tls_enabled":      tlsOn,
-		"prevention_mode":  preventionMode,
-		"prevention_stats": preventionStats,
+		"server_version":               version,
+		"uptime_seconds":               uptimeSec,
+		"tls_enabled":                  tlsOn,
+		"prevention_mode":              preventionMode,
+		"prevention_stats":             preventionStats,
+		"endpoint_password_configured": p != nil && p.endpointAuth != nil && p.endpointAuth.IsConfigured(),
 		"databases": gin.H{
 			"clickhouse": chStatus,
 			"postgres":   pgStatus,
