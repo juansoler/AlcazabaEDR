@@ -56,6 +56,7 @@ type RuntimeGuardConfig struct {
 	ForbiddenChildren    []string `json:"forbidden_children,omitempty"`
 	ForbiddenEgressPorts []int    `json:"forbidden_egress_ports,omitempty"`
 	ForbiddenCmdPatterns []string `json:"forbidden_cmd_patterns,omitempty"`
+	AllowedCmdPatterns   []string `json:"allowed_cmd_patterns,omitempty"`
 	AutoContain          bool     `json:"auto_contain,omitempty"`
 }
 
@@ -65,8 +66,9 @@ type VirtualPatchRule struct {
 	ID                string               `json:"id"`
 	Name              string               `json:"name"`
 	CVEID             string               `json:"cve_id,omitempty"`
-	Severity          string               `json:"severity"` // "critical" | "high" | "medium" | "low"
-	Category          string               `json:"category"` // "http_waf" | "network_port" | "runtime_guard" | "ddos_shield"
+	ShieldKind        string               `json:"shield_kind,omitempty"` // "cve_specific" | "compensating_guard"
+	Severity          string               `json:"severity"`              // "critical" | "high" | "medium" | "low"
+	Category          string               `json:"category"`              // "http_waf" | "network_port" | "runtime_guard" | "ddos_shield"
 	Description       string               `json:"description,omitempty"`
 	Enabled           bool                 `json:"enabled"`
 	Mode              string               `json:"mode"` // "detect" | "enforce"
@@ -164,6 +166,11 @@ func ValidateVirtualPatchRule(rule VirtualPatchRule) error {
 	case "detect", "enforce":
 	default:
 		return fmt.Errorf("invalid mode %q (expected detect|enforce)", rule.Mode)
+	}
+	if kind := strings.ToLower(strings.TrimSpace(rule.ShieldKind)); kind != "" {
+		if kind != "cve_specific" && kind != "compensating_guard" {
+			return fmt.Errorf("invalid shield_kind %q (expected cve_specific|compensating_guard)", rule.ShieldKind)
+		}
 	}
 	cat := strings.ToLower(strings.TrimSpace(rule.Category))
 	switch cat {

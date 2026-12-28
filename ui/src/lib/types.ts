@@ -623,12 +623,25 @@ export interface QuarantineRecord {
 
 export interface AllowlistEntry {
   id: string;
-  entryType: 'file_hash' | 'path' | 'process' | 'domain' | 'ip';
+  entryType: 'file_hash' | 'path' | 'process' | 'process_name' | 'domain' | 'url' | 'ip' | 'rule';
   value: string;
   reason: string;
   addedAt: number;
   addedBy: string;
   enabled: boolean;
+  hostId?: string;
+  ruleId?: string;
+  processName?: string;
+  processPath?: string;
+  parentName?: string;
+  parentPath?: string;
+  remotePort?: number;
+  sha256?: string;
+  commandPrefix?: string;
+  user?: string;
+  urlPrefix?: string;
+  accessKey?: string;
+  expiresAt?: number;
 }
 
 export type ActionBackendStatus =
@@ -971,6 +984,7 @@ export interface RuntimeGuardConfig {
   forbidden_children?: string[];
   forbidden_egress_ports?: number[];
   forbidden_cmd_patterns?: string[];
+  allowed_cmd_patterns?: string[];
   auto_contain?: boolean;
 }
 
@@ -978,6 +992,7 @@ export interface VirtualPatchRule {
   id: string;
   name: string;
   cve_id?: string;
+  shield_kind?: 'cve_specific' | 'compensating_guard' | string;
   severity: 'critical' | 'high' | 'medium' | 'low' | string;
   category: 'http_waf' | 'network_port' | 'runtime_guard' | 'ddos_shield' | string;
   description?: string;
@@ -1084,8 +1099,8 @@ export interface AutoShieldItemResult {
   cve_ids: string[];
   rule_id: string;
   rule_name: string;
-  action: 'activated_builtin' | 'created_custom' | 'updated_custom' | 'already_shielded' | string;
-  protection_type: 'waf_and_runtime' | 'network_and_runtime' | 'runtime_guard' | 'library_compensating_guard' | string;
+  action: 'activated_builtin' | 'created_custom' | 'updated_custom' | 'already_shielded' | 'patch_required' | string;
+  protection_type: 'waf_and_runtime' | 'network_and_runtime' | 'runtime_guard' | 'library_compensating_guard' | 'advisory_patch_required' | string;
   note?: string;
 }
 
@@ -1094,6 +1109,7 @@ export interface AutoShieldResult {
   total_packages: number;
   total_cves: number;
   shielded_packages: number;
+  patch_required_packages?: number;
   created_rules: number;
   activated_builtins: number;
   updated_rules: number;

@@ -7,14 +7,30 @@ import { formatTimestamp } from '@/lib/utils';
 
 export function extractAlertTargets(alert: Alert) {
   const ed = (alert.eventData || {}) as Record<string, unknown>;
+  const enr = alert.enrichment;
   const pid = ed['pid'] ? String(ed['pid']) : '';
   const processName = ed['name'] ? String(ed['name']) : ed['process_name'] ? String(ed['process_name']) : '';
   const filePath = ed['path'] ? String(ed['path']) : ed['file_path'] ? String(ed['file_path']) : '';
   const remoteIp = ed['remote_address'] ? String(ed['remote_address']) : ed['ip'] ? String(ed['ip']) : '';
+  const rawPort = ed['remote_port'] ?? ed['dst_port'] ?? enr?.remote_port;
+  const parsedPort = typeof rawPort === 'number' ? rawPort : rawPort ? Number(rawPort) : 0;
+  const remotePort = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 0;
+  const parentName =
+    enr?.process_inspect?.parent_chain?.[0]?.name ||
+    enr?.process_context?.parent_name ||
+    (ed['parent_name'] ? String(ed['parent_name']) : '');
+  const parentPath =
+    enr?.process_inspect?.parent_chain?.[0]?.exe ||
+    enr?.process_context?.parent_path ||
+    (ed['parent_path'] ? String(ed['parent_path']) : '');
+  const user =
+    enr?.process_inspect?.user ||
+    enr?.process_context?.user ||
+    (ed['user'] ? String(ed['user']) : '');
   const domain = ed['domain'] ? String(ed['domain']) : '';
   const url = ed['url'] ? String(ed['url']) : '';
   const commandLine = ed['command_line'] ? String(ed['command_line']) : '';
-  return { pid, processName, filePath, remoteIp, domain, url, commandLine };
+  return { pid, processName, filePath, remoteIp, remotePort, parentName, parentPath, user, domain, url, commandLine };
 }
 
 export function AlertRow({

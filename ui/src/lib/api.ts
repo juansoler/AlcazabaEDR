@@ -275,6 +275,16 @@ export function normalizeAllowlist(raw: Record<string, unknown>): AllowlistEntry
     : tsRaw
     ? Math.floor(new Date(String(tsRaw)).getTime() / 1000)
     : 0;
+  const expRaw = raw.expires_at ?? raw.expiresAt;
+  const expiresAt = typeof expRaw === 'number'
+    ? expRaw
+    : expRaw
+    ? Math.floor(new Date(String(expRaw)).getTime() / 1000)
+    : undefined;
+  const remotePortRaw = raw.remote_port ?? raw.remotePort;
+  const remotePort = typeof remotePortRaw === 'number' && remotePortRaw > 0
+    ? remotePortRaw
+    : undefined;
   return {
     id: String(raw.entry_id ?? raw.id ?? ''),
     entryType: (raw.entry_type ?? raw.entryType ?? 'file_hash') as AllowlistEntry['entryType'],
@@ -283,6 +293,19 @@ export function normalizeAllowlist(raw: Record<string, unknown>): AllowlistEntry
     addedAt,
     addedBy: String(raw.added_by ?? raw.addedBy ?? ''),
     enabled: Boolean(raw.enabled ?? true),
+    hostId: raw.host_id ? String(raw.host_id) : raw.hostId ? String(raw.hostId) : undefined,
+    ruleId: raw.rule_id ? String(raw.rule_id) : raw.ruleId ? String(raw.ruleId) : undefined,
+    processName: raw.process_name ? String(raw.process_name) : raw.processName ? String(raw.processName) : undefined,
+    processPath: raw.process_path ? String(raw.process_path) : raw.processPath ? String(raw.processPath) : undefined,
+    parentName: raw.parent_name ? String(raw.parent_name) : raw.parentName ? String(raw.parentName) : undefined,
+    parentPath: raw.parent_path ? String(raw.parent_path) : raw.parentPath ? String(raw.parentPath) : undefined,
+    remotePort,
+    sha256: raw.sha256 ? String(raw.sha256) : undefined,
+    commandPrefix: raw.command_prefix ? String(raw.command_prefix) : raw.commandPrefix ? String(raw.commandPrefix) : undefined,
+    user: raw.user ? String(raw.user) : undefined,
+    urlPrefix: raw.url_prefix ? String(raw.url_prefix) : raw.urlPrefix ? String(raw.urlPrefix) : undefined,
+    accessKey: raw.access_key ? String(raw.access_key) : raw.accessKey ? String(raw.accessKey) : undefined,
+    expiresAt: expiresAt && Number.isFinite(expiresAt) ? expiresAt : undefined,
   };
 }
 
@@ -423,6 +446,34 @@ export async function addURLAllowlistEntry(payload: {
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.error || `Error añadiendo a lista blanca (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function addScopedAllowlistEntry(payload: {
+  entry_type: 'ip' | 'rule' | 'file_hash' | 'path' | 'process_name' | 'domain' | 'url';
+  value: string;
+  description?: string;
+  host_id?: string;
+  rule_id?: string;
+  process_name?: string;
+  process_path?: string;
+  parent_name?: string;
+  parent_path?: string;
+  remote_port?: number;
+  sha256?: string;
+  command_prefix?: string;
+  user?: string;
+  expires_at?: number;
+}) {
+  const res = await apiFetch('/allowlist', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error añadiendo excepción (${res.status})`);
   }
   return res.json();
 }

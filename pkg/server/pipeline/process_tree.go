@@ -25,6 +25,8 @@ type ProcessNode struct {
 	CommandLine string
 	User        string
 	Hash        string
+	ParentName  string
+	ParentPath  string
 	TreeID      string
 	FirstSeen   time.Time
 	LastSeen    time.Time
@@ -96,6 +98,8 @@ func (t *ProcessTreeTracker) Observe(event *NormalizedEvent) string {
 			CommandLine: p.CommandLine,
 			User:        p.User,
 			Hash:        p.Hash,
+			ParentName:  p.ParentName,
+			ParentPath:  p.ParentPath,
 			TreeID:      treeID,
 			FirstSeen:   ts,
 			LastSeen:    ts,
@@ -122,6 +126,42 @@ func (t *ProcessTreeTracker) Observe(event *NormalizedEvent) string {
 				event.EnrichedData = make(map[string]interface{})
 			}
 			event.EnrichedData["tree_id"] = node.TreeID
+			if node.Path != "" {
+				event.EnrichedData["process_path"] = node.Path
+			}
+			if node.CommandLine != "" {
+				event.EnrichedData["command_line"] = node.CommandLine
+			}
+			if node.User != "" {
+				event.EnrichedData["user"] = node.User
+			}
+			if node.Hash != "" {
+				event.EnrichedData["sha256"] = node.Hash
+			}
+			if node.PPID > 0 {
+				event.EnrichedData["parent_pid"] = node.PPID
+			}
+			var parentNode *ProcessNode
+			if node.PPID > 0 {
+				parentNode = ht.nodes[node.PPID]
+			}
+			parentName := node.ParentName
+			if parentNode != nil && parentNode.Name != "" {
+				parentName = parentNode.Name
+			}
+			if parentName != "" {
+				event.EnrichedData["parent_name"] = parentName
+			}
+			parentPath := node.ParentPath
+			if parentNode != nil && parentNode.Path != "" {
+				parentPath = parentNode.Path
+			}
+			if parentPath != "" {
+				event.EnrichedData["parent_path"] = parentPath
+			}
+			if chain := t.buildLineageChainLocked(ht, node.PID); len(chain) > 1 {
+				event.EnrichedData["lineage_chain"] = strings.Join(chain, " -> ")
+			}
 			return node.TreeID
 		}
 
@@ -213,8 +253,13 @@ func (t *ProcessTreeTracker) buildLineageChainLocked(ht *hostProcessTree, pid in
 }
 
 func eventParentLabel(n *ProcessNode) string {
-	_ = n
-	return ""
+	if n == nil {
+		return ""
+	}
+	if label := baseName(strings.TrimSpace(n.ParentName)); label != "" {
+		return label
+	}
+	return baseName(strings.TrimSpace(n.ParentPath))
 }
 
 // isRootDispatcher reports OS top-level session/service dispatchers whose

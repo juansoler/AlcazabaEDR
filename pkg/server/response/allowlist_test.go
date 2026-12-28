@@ -241,3 +241,85 @@ func TestGenerateScoreBreakdown_SumsToExactScore(t *testing.T) {
 		t.Fatalf("expected breakdown values=85 and weights=100, got sum=%d weights=%d (%+v)", sum, weightSum, parts)
 	}
 }
+
+func TestShouldSuppressAlert_MeshAgentNetworkRuleScope(t *testing.T) {
+	const ruleID = "83dcd9f6-9ca8-4af7-a16e-a1c7a6b51871"
+	rm := newTestAllowlistManager(t, AllowlistEntry{
+		EntryType:   "ip",
+		Value:       "57.129.98.79",
+		RemotePort:  443,
+		HostID:      "debian13",
+		RuleID:      ruleID,
+		ProcessName: "bash",
+		ParentName:  "meshagent",
+		Description: "MeshAgent legitimate shell session to MeshCentral",
+	})
+
+	matching := AllowContext{
+		HostID:      "debian13",
+		RuleID:      ruleID,
+		ProcessName: "/usr/bin/bash",
+		ParentName:  "/usr/local/mesh_services/meshagent/meshagent",
+		RemoteIP:    "57.129.98.79",
+		RemotePort:  443,
+	}
+	if ok, _ := rm.ShouldSuppressAlert(ruleID, "critical", matching); !ok {
+		t.Fatal("expected exact meshagent -> bash -> 57.129.98.79:443 match to suppress")
+	}
+
+	// Different parent (e.g. sshd or empty): must NOT suppress.
+	diffParent := matching
+	diffParent.ParentName = "sshd"
+	if ok, _ := rm.ShouldSuppressAlert(ruleID, "critical", diffParent); ok {
+		t.Fatal("expected different parent (sshd) to NOT suppress")
+	}
+	emptyParent := matching
+	emptyParent.ParentName = ""
+	if ok, _ := rm.ShouldSuppressAlert(ruleID, "critical", emptyParent); ok {
+		t.Fatal("expected empty parent to NOT suppress")
+	}
+
+	// Different port: must NOT suppress.
+	diffPort := matching
+	diffPort.RemotePort = 4444
+	if ok, _ := rm.ShouldSuppressAlert(ruleID, "critical", diffPort); ok {
+		t.Fatal("expected different port (4444) to NOT suppress")
+	}
+
+	// Different host: must NOT suppress.
+	diffHost := matching
+	diffHost.HostID = "win11"
+	if ok, _ := rm.ShouldSuppressAlert(ruleID, "critical", diffHost); ok {
+		t.Fatal("expected different host to NOT suppress")
+	}
+
+	// Different IP: must NOT suppress.
+	diffIP := matching
+	diffIP.RemoteIP = "1.2.3.4"
+	if ok, _ := rm.ShouldSuppressAlert(ruleID, "critical", diffIP); ok {
+		t.Fatal("expected different IP to NOT suppress")
+	}
+
+	// Different rule: must NOT suppress.
+	if ok, _ := rm.ShouldSuppressAlert("other-rule", "critical", matching); ok {
+		t.Fatal("expected different rule to NOT suppress")
+	}
+
+	// Scoped entry_type="rule" with parent_name + process_name + host_id.
+	rmRule := newTestAllowlistManager(t, AllowlistEntry{
+		EntryType:   "rule",
+		Value:       ruleID,
+		HostID:      "debian13",
+		ProcessName: "bash",
+		ParentName:  "meshagent",
+	})
+	if ok, _ := rmRule.ShouldSuppressAlert(ruleID, "critical", matching); !ok {
+		t.Fatal("expected scoped rule exclusion to suppress matching alert")
+	}
+	if ok, _ := rmRule.ShouldSuppressAlert(ruleID, "critical", diffParent); ok {
+		t.Fatal("expected scoped rule exclusion to NOT suppress different parent")
+	}
+	if ok, _ := rmRule.ShouldSuppressAlert(ruleID, "critical", diffHost); ok {
+		t.Fatal("expected scoped rule exclusion to NOT suppress different host")
+	}
+}

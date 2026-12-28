@@ -841,6 +841,11 @@ export function EndpointManageModal({
                         {shieldSummary.library_advisories} librería(s)/componente(s) base protegidos con guardia compensatoria anti post-explotación. Se recomienda aplicar parches oficiales del SO cuando estén disponibles.
                       </div>
                     )}
+                    {(shieldSummary.patch_required_packages ?? 0) > 0 && (
+                      <div className="text-amber-300/90">
+                        {shieldSummary.patch_required_packages} paquete(s) (shells/CLI o CVEs de solo DoS/divulgación) requieren parche oficial del SO y no se blindaron con bloqueo de procesos hijos para evitar falsos positivos.
+                      </div>
+                    )}
                   </div>
                   <button onClick={() => setShieldSummary(null)} className="text-emerald-400 hover:text-white shrink-0">
                     <X className="w-4 h-4" />

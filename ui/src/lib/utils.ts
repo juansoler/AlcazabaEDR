@@ -268,8 +268,14 @@ export function formatAlertForAI(alert: Alert): string {
     }
     if (enr.process_inspect?.alive) {
       lines.push(`- **Inspección PID (${enr.process_inspect.pid}):** cmdline=\`${enr.process_inspect.command_line || ''}\`, user=${enr.process_inspect.user || 'N/A'}, stdio_socket=${Boolean(enr.process_inspect.stdio_socket)}`);
+      if (enr.process_inspect.parent_chain?.length) {
+        const chain = enr.process_inspect.parent_chain.map((p) => `${p.name}(${p.pid})`).join(' <- ');
+        lines.push(`- **Árbol de procesos (padres):** ${chain}`);
+      }
     } else if (enr.process_context?.command_line) {
       lines.push(`- **Contexto de Proceso (${enr.process_context.pid}):** cmdline=\`${enr.process_context.command_line}\`, parent=${enr.process_context.parent_name || enr.process_context.parent_pid || 'N/A'}`);
+    } else if (alert.eventData && (alert.eventData.lineage_chain || alert.eventData.parent_name)) {
+      lines.push(`- **Linaje de proceso:** ${String(alert.eventData.lineage_chain || alert.eventData.parent_name)}`);
     }
     if (enr.factors?.length) {
       for (const f of enr.factors) {

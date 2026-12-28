@@ -100,9 +100,10 @@ export function QuarantineView({
               >
                 <option value="file_hash">Hash SHA-256</option>
                 <option value="path">Ruta</option>
-                <option value="process">Proceso</option>
+                <option value="process_name">Proceso</option>
                 <option value="domain">Dominio</option>
                 <option value="ip">IP</option>
+                <option value="rule">Regla</option>
               </select>
               <input
                 type="text"
@@ -140,13 +141,26 @@ export function QuarantineView({
                   <div className="flex items-center gap-2">
                     <span className={`text-xs px-2 py-0.5 rounded ${
                       item.entryType === 'file_hash' ? 'bg-blue-900/50 text-blue-400' :
-                      item.entryType === 'domain' ? 'bg-purple-900/50 text-purple-400' :
+                      item.entryType === 'domain' || item.entryType === 'url' ? 'bg-purple-900/50 text-purple-400' :
+                      item.entryType === 'rule' ? 'bg-amber-900/50 text-amber-400' :
                       'bg-green-900/50 text-green-400'
                     }`}>
                       {item.entryType}
                     </span>
                     <span className="font-mono text-sm truncate">{item.value}</span>
                   </div>
+                  {(item.hostId || item.ruleId || item.processName || item.parentName || item.remotePort || item.user || item.urlPrefix || item.expiresAt) && (
+                    <div className="flex flex-wrap gap-1 mt-1.5 text-[10px] font-mono">
+                      {item.hostId && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">host:{item.hostId}</span>}
+                      {item.ruleId && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-300 border border-slate-700">regla:{item.ruleId.slice(0, 8)}</span>}
+                      {item.processName && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-emerald-300 border border-slate-700">proc:{item.processName}</span>}
+                      {item.parentName && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-cyan-300 border border-slate-700">padre:{item.parentName}</span>}
+                      {item.remotePort && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-purple-300 border border-slate-700">puerto:{item.remotePort}</span>}
+                      {item.user && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700">user:{item.user}</span>}
+                      {item.urlPrefix && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 border border-slate-700 truncate max-w-[200px]">ruta:{item.urlPrefix}</span>}
+                      {item.expiresAt && <span className="px-1.5 py-0.5 rounded bg-slate-800 text-amber-200 border border-slate-700">caduca:{new Date(item.expiresAt * 1000).toLocaleDateString()}</span>}
+                    </div>
+                  )}
                   <div className="text-xs text-slate-500 mt-1">{item.reason}</div>
                 </div>
                 <button

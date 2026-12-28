@@ -35,22 +35,24 @@ type AutoShieldItemResult struct {
 
 // AutoShieldResult summarizes all virtual shields activated or generated for a host.
 type AutoShieldResult struct {
-	HostID            string                 `json:"host_id"`
-	TotalPackages     int                    `json:"total_packages"`
-	TotalCVEs         int                    `json:"total_cves"`
-	ShieldedPackages  int                    `json:"shielded_packages"`
-	CreatedRules      int                    `json:"created_rules"`
-	ActivatedBuiltins int                    `json:"activated_builtins"`
-	UpdatedRules      int                    `json:"updated_rules"`
-	LibraryAdvisories int                    `json:"library_advisories"`
-	Items             []AutoShieldItemResult `json:"items"`
-	PushedAgents      int                    `json:"pushed_agents"`
-	FleetWideChange   bool                   `json:"-"`
+	HostID                string                 `json:"host_id"`
+	TotalPackages         int                    `json:"total_packages"`
+	TotalCVEs             int                    `json:"total_cves"`
+	ShieldedPackages      int                    `json:"shielded_packages"`
+	PatchRequiredPackages int                    `json:"patch_required_packages"`
+	CreatedRules          int                    `json:"created_rules"`
+	ActivatedBuiltins     int                    `json:"activated_builtins"`
+	UpdatedRules          int                    `json:"updated_rules"`
+	LibraryAdvisories     int                    `json:"library_advisories"`
+	Items                 []AutoShieldItemResult `json:"items"`
+	PushedAgents          int                    `json:"pushed_agents"`
+	FleetWideChange       bool                   `json:"-"`
 }
 
 type packageProcessProfile struct {
 	ParentProcesses []string
 	IsLibraryOrCore bool
+	PatchOnly       bool
 	Note            string
 }
 
@@ -63,58 +65,68 @@ var defaultForbiddenCmdPatterns = []string{
 	"/dev/shm/", "mkfifo", "base64 -d", "chmod +x /tmp/", "ld.so.preload",
 }
 
+// compensatingHostDaemons lists only strict network-facing service daemons that
+// should not legitimately spawn arbitrary shells or download utilities.
+// General-purpose runtimes and sshd are intentionally excluded to avoid false positives.
 var compensatingHostDaemons = []string{
 	"nginx", "apache2", "httpd", "php-fpm", "php-cgi", "php-cgi.exe",
-	"java", "java.exe", "tomcat", "python3", "node", "perl", "ruby",
-	"sshd", "postfix", "exim4", "dovecot", "squid", "postgres", "mysqld",
-	"mariadbd", "redis-server", "smbd", "w3wp.exe", "spoolsv.exe", "sqlservr.exe",
+	"tomcat", "postgres", "mysqld", "mariadbd", "redis-server", "smbd",
+	"exim4", "dovecot", "squid", "named", "cupsd",
+	"w3wp.exe", "spoolsv.exe", "sqlservr.exe",
+}
+
+func isShellOrCLITool(lowerPkg string) bool {
+	switch lowerPkg {
+	case "dash", "bash", "sh", "zsh", "fish", "ash", "ksh", "csh", "tcsh", "mksh", "busybox",
+		"systemd", "cron", "anacron", "at", "sudo", "su",
+		"docker", "docker-ce", "docker.io", "containerd", "runc", "podman", "supervisord", "runit",
+		"openssh-client",
+		"git", "curl", "wget", "tar", "gzip", "xz-utils", "bzip2", "unzip", "7zip", "p7zip", "p7zip-full",
+		"vim", "nano", "less", "grep", "sed", "awk", "gawk", "findutils", "dpkg", "apt",
+		"python", "python3", "perl", "ruby", "nodejs", "node",
+		"ffmpeg", "imagemagick", "ghostscript":
+		return true
+	}
+	for _, prefix := range []string{"python3", "vim", "p7zip", "docker", "containerd", "nodejs", "ffmpeg", "imagemagick", "ghostscript"} {
+		if strings.HasPrefix(lowerPkg, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isNonRuntimeShieldableCVE returns true when enriched vulnerability metadata is
+// present and every advisory is a DoS or info-disclosure flaw that cannot be
+// mitigated by blocking child processes.
+func isNonRuntimeShieldableCVE(details []enrichment.VulnDetail) (bool, string) {
+	if len(details) == 0 {
+		return false, ""
+	}
+	for _, d := range details {
+		cls := strings.ToLower(strings.TrimSpace(d.AttackClass))
+		if cls != "dos" && cls != "info_disclosure" {
+			return false, ""
+		}
+	}
+	return true, "Vulnerabilidad clasificada como DoS/divulgación sin vector de ejecución de comandos; un bloqueo de procesos hijos no mitiga este CVE. Aplica el parche oficial del SO."
 }
 
 func resolvePackageProfile(pkgName string) packageProcessProfile {
 	p := strings.ToLower(strings.TrimSpace(pkgName))
 	switch {
-	case strings.HasPrefix(p, "openssh") || p == "ssh":
-		return packageProcessProfile{ParentProcesses: []string{"sshd"}}
+	case isShellOrCLITool(p):
+		return packageProcessProfile{
+			PatchOnly: true,
+			Note:      "Shell, runtime o herramienta CLI de propósito general: bloquear sus procesos hijos generaría falsos positivos (p. ej. healthchecks, cron o scripts). Requiere parche oficial del SO.",
+		}
 	case strings.HasPrefix(p, "nginx"):
 		return packageProcessProfile{ParentProcesses: []string{"nginx", "nginx.exe"}}
 	case strings.HasPrefix(p, "apache2") || strings.HasPrefix(p, "httpd"):
 		return packageProcessProfile{ParentProcesses: []string{"apache2", "httpd", "httpd.exe"}}
 	case strings.HasPrefix(p, "php"):
 		return packageProcessProfile{ParentProcesses: []string{"php-fpm", "php-cgi", "php-cgi.exe", "php"}}
-	case p == "7zip" || strings.HasPrefix(p, "p7zip"):
-		return packageProcessProfile{ParentProcesses: []string{"7z", "7zz", "7za", "7zr", "7z.exe"}}
-	case p == "tar":
-		return packageProcessProfile{ParentProcesses: []string{"tar"}}
-	case p == "gzip" || strings.HasPrefix(p, "xz-utils") || p == "bzip2" || p == "unzip":
-		return packageProcessProfile{ParentProcesses: []string{"gzip", "xz", "bzip2", "unzip"}}
-	case p == "curl":
-		return packageProcessProfile{ParentProcesses: []string{"curl", "curl.exe"}}
-	case p == "wget":
-		return packageProcessProfile{ParentProcesses: []string{"wget", "wget.exe"}}
-	case p == "git":
-		return packageProcessProfile{ParentProcesses: []string{"git", "git.exe"}}
-	case strings.HasPrefix(p, "vim"):
-		return packageProcessProfile{ParentProcesses: []string{"vim", "vim.basic", "vim.tiny"}}
-	case p == "sudo":
-		return packageProcessProfile{ParentProcesses: []string{"sudo"}}
-	case strings.HasPrefix(p, "ffmpeg"):
-		return packageProcessProfile{ParentProcesses: []string{"ffmpeg", "ffprobe"}}
-	case strings.HasPrefix(p, "imagemagick"):
-		return packageProcessProfile{ParentProcesses: []string{"convert", "magick", "identify"}}
-	case strings.HasPrefix(p, "ghostscript"):
-		return packageProcessProfile{ParentProcesses: []string{"gs"}}
-	case strings.HasPrefix(p, "python"):
-		return packageProcessProfile{ParentProcesses: []string{"python", "python3", "python.exe"}}
-	case strings.HasPrefix(p, "perl"):
-		return packageProcessProfile{ParentProcesses: []string{"perl", "perl.exe"}}
-	case strings.HasPrefix(p, "ruby"):
-		return packageProcessProfile{ParentProcesses: []string{"ruby", "ruby.exe"}}
-	case strings.HasPrefix(p, "nodejs") || p == "node":
-		return packageProcessProfile{ParentProcesses: []string{"node", "nodejs", "node.exe"}}
-	case strings.HasPrefix(p, "openjdk") || strings.HasPrefix(p, "java"):
-		return packageProcessProfile{ParentProcesses: []string{"java", "javaw.exe", "java.exe"}}
 	case strings.HasPrefix(p, "tomcat"):
-		return packageProcessProfile{ParentProcesses: []string{"java", "tomcat", "tomcat.exe"}}
+		return packageProcessProfile{ParentProcesses: []string{"tomcat", "tomcat.exe"}}
 	case strings.HasPrefix(p, "postgresql") || strings.HasPrefix(p, "postgres"):
 		return packageProcessProfile{ParentProcesses: []string{"postgres", "postgres.exe"}}
 	case strings.HasPrefix(p, "mariadb") || strings.HasPrefix(p, "mysql"):
@@ -135,12 +147,8 @@ func resolvePackageProfile(pkgName string) packageProcessProfile {
 		return packageProcessProfile{ParentProcesses: []string{"cupsd"}}
 	case p == "squid":
 		return packageProcessProfile{ParentProcesses: []string{"squid"}}
-	case strings.HasPrefix(p, "docker") || strings.HasPrefix(p, "containerd"):
-		return packageProcessProfile{ParentProcesses: []string{"dockerd", "containerd"}}
 	case p == "accountsservice":
 		return packageProcessProfile{ParentProcesses: []string{"accounts-daemon"}}
-	case p == "systemd":
-		return packageProcessProfile{ParentProcesses: []string{"systemd", "systemd-journald", "systemd-logind"}}
 	case isLibraryOrCorePackage(p):
 		return packageProcessProfile{
 			ParentProcesses: compensatingHostDaemons,
@@ -148,13 +156,9 @@ func resolvePackageProfile(pkgName string) packageProcessProfile {
 			Note:            "Librería o componente base del SO: protegida con guardia compensatoria anti post-explotación sobre servicios expuestos. Se recomienda parcheo oficial (apt/SO).",
 		}
 	default:
-		base := sanitizeIDSegment(p)
-		if base == "" {
-			base = p
-		}
 		return packageProcessProfile{
-			ParentProcesses: []string{p, base},
-			Note:            "Escudo runtime de contención post-explotación generado automáticamente para este paquete.",
+			PatchOnly: true,
+			Note:      "Paquete sin perfil de servicio de red específico: no se crea bloqueo automático de procesos hijos para evitar falsos positivos. Aplica el parche oficial del SO o define una regla personalizada.",
 		}
 	}
 }
@@ -297,8 +301,15 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 		result.TotalPackages++
 		result.TotalCVEs += len(cves)
 
-		// 1. Prefer an existing built-in rule matching any CVE or target product.
-		if builtinID, found := m.findBuiltinMatchLocked(cves, pkgLower); found {
+		// 1. Prefer an existing built-in rule matching any exact CVE (or normalized alias).
+		matchCVEs := append([]string(nil), cves...)
+		for _, d := range v.Details {
+			if d.ID != "" {
+				matchCVEs = append(matchCVEs, d.ID)
+			}
+			matchCVEs = append(matchCVEs, d.Aliases...)
+		}
+		if builtinID, found := m.findBuiltinMatchLocked(matchCVEs, pkgLower); found {
 			r := m.rules[builtinID]
 			action := "already_shielded"
 			if !r.Enabled || !strings.EqualFold(r.Mode, mode) || !ruleAppliesToHost(&r, hostID) {
@@ -336,8 +347,34 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 			continue
 		}
 
+		// 1b. Skip creating runtime child-process guards for DoS/info-disclosure-only CVEs.
+		if nonShieldable, reason := isNonRuntimeShieldableCVE(v.Details); nonShieldable {
+			result.PatchRequiredPackages++
+			result.Items = append(result.Items, AutoShieldItemResult{
+				Package:        pkgName,
+				Version:        v.Version,
+				CVEIDs:         cves,
+				Action:         "patch_required",
+				ProtectionType: "advisory_patch_required",
+				Note:           reason,
+			})
+			continue
+		}
+
 		// 2. Determine process profile for this package.
 		profile := resolvePackageProfile(pkgName)
+		if profile.PatchOnly {
+			result.PatchRequiredPackages++
+			result.Items = append(result.Items, AutoShieldItemResult{
+				Package:        pkgName,
+				Version:        v.Version,
+				CVEIDs:         cves,
+				Action:         "patch_required",
+				ProtectionType: "advisory_patch_required",
+				Note:           profile.Note,
+			})
+			continue
+		}
 		if profile.IsLibraryOrCore {
 			libPackages = append(libPackages, pkgName)
 			libCVEs = append(libCVEs, cves...)
@@ -354,13 +391,13 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 			continue
 		}
 
-		// 3. Create or update dedicated per-host per-package runtime guard.
+		// 3. Create or update dedicated per-host per-package compensating runtime guard.
 		ruleID := fmt.Sprintf("vp-auto-%s-%s", hostShort, sanitizeIDSegment(pkgName))
-		ruleName := fmt.Sprintf("Escudo CVE: %s (%s)", pkgName, hostID)
+		ruleName := fmt.Sprintf("Guardia Compensatoria: %s (%s)", pkgName, hostID)
 		if len(ruleName) > 80 {
-			ruleName = fmt.Sprintf("Escudo CVE: %s", pkgName)
+			ruleName = fmt.Sprintf("Guardia Compensatoria: %s", pkgName)
 		}
-		desc := fmt.Sprintf("Guardia virtual post-explotación para %s %s en %s. CVEs: %s.",
+		desc := fmt.Sprintf("Guardia compensatoria post-explotación para %s %s en %s. CVEs asociados (sin firma específica): %s.",
 			pkgName, v.Version, hostID, formatSnippetList(cves, 6))
 		if profile.Note != "" {
 			desc += " " + profile.Note
@@ -371,6 +408,7 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 			ID:                ruleID,
 			Name:              ruleName,
 			CVEID:             formatPrimaryCVE(cves),
+			ShieldKind:        "compensating_guard",
 			Severity:          "high",
 			Category:          "runtime_guard",
 			Description:       desc,
@@ -434,11 +472,12 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 		uniqLibCVEs := dedupSortedStrings(libCVEs)
 
 		libRule := common.VirtualPatchRule{
-			ID:       libRuleID,
-			Name:     libRuleName,
-			CVEID:    formatPrimaryCVE(uniqLibCVEs),
-			Severity: "high",
-			Category: "runtime_guard",
+			ID:         libRuleID,
+			Name:       libRuleName,
+			CVEID:      formatPrimaryCVE(uniqLibCVEs),
+			ShieldKind: "compensating_guard",
+			Severity:   "high",
+			Category:   "runtime_guard",
 			Description: fmt.Sprintf("Control compensatorio post-explotación para %d librería(s)/componente(s) base del SO (%s). Supervisa servicios expuestos ante ejecución de shells o payloads en /dev/shm. Recomendado aplicar parches oficiales del SO.",
 				len(mergedProducts), formatSnippetList(mergedProducts, 8)),
 			Enabled:           true,
@@ -452,7 +491,7 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 				ParentProcesses:      append([]string(nil), compensatingHostDaemons...),
 				ForbiddenChildren:    append([]string(nil), defaultForbiddenChildren...),
 				ForbiddenCmdPatterns: append([]string(nil), defaultForbiddenCmdPatterns...),
-				AutoContain:          mode == "enforce",
+				AutoContain:          false,
 			},
 			CreatedAt: now,
 			UpdatedAt: now,
@@ -483,33 +522,35 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 	return result
 }
 
-func (m *Manager) findBuiltinMatchLocked(cves []string, pkgLower string) (string, bool) {
-	cveSet := make(map[string]bool, len(cves))
-	for _, c := range cves {
-		cveSet[strings.ToUpper(strings.TrimSpace(c))] = true
+func normalizeCVEID(id string) string {
+	upper := strings.ToUpper(strings.TrimSpace(id))
+	for _, prefix := range []string{"DEBIAN-", "UBUNTU-", "ALPINE-", "RHSA-"} {
+		if strings.HasPrefix(upper, prefix) {
+			return strings.TrimPrefix(upper, prefix)
+		}
 	}
-	// Exact CVE match on built-in rules first.
+	return upper
+}
+
+func (m *Manager) findBuiltinMatchLocked(cves []string, _ string) (string, bool) {
+	cveSet := make(map[string]bool, len(cves)*2)
+	for _, c := range cves {
+		upper := strings.ToUpper(strings.TrimSpace(c))
+		if upper == "" {
+			continue
+		}
+		cveSet[upper] = true
+		cveSet[normalizeCVEID(upper)] = true
+	}
+	// Exact CVE / normalized distro-prefixed CVE match on built-in rules only.
+	// Never match unrelated CVEs by loose product substring.
 	for id, r := range m.rules {
 		if !r.BuiltIn {
 			continue
 		}
-		if cveSet[strings.ToUpper(strings.TrimSpace(r.CVEID))] {
+		ruleCVE := strings.ToUpper(strings.TrimSpace(r.CVEID))
+		if ruleCVE != "" && (cveSet[ruleCVE] || cveSet[normalizeCVEID(ruleCVE)]) {
 			return id, true
-		}
-	}
-	// Product match on built-in rules only for non-library services/tools.
-	if isLibraryOrCorePackage(pkgLower) {
-		return "", false
-	}
-	for id, r := range m.rules {
-		if !r.BuiltIn || len(r.TargetProducts) == 0 {
-			continue
-		}
-		for _, prod := range r.TargetProducts {
-			pl := strings.ToLower(strings.TrimSpace(prod))
-			if pl != "" && (pl == pkgLower || strings.Contains(pkgLower, pl)) {
-				return id, true
-			}
 		}
 	}
 	return "", false

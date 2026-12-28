@@ -369,6 +369,20 @@ Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Silent
 Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $trigger -Principal $principalTask -Settings $settings | Out-Null
 Start-ScheduledTask -TaskName $TaskName
 
+# 5b. Register interactive desktop tray task (runs as logged-on user in Session 1+)
+# Because the main agent runs as SYSTEM in Session 0, Windows isolates it from
+# the taskbar notification area; this lightweight --tray helper bridges the UI.
+$TrayTaskName = "$TaskName-Tray"
+$trayAction = New-ScheduledTaskAction -Execute "$InstallDir\sentinel-agent.exe" -Argument "--tray" -WorkingDirectory $InstallDir
+$trayTrigger = New-ScheduledTaskTrigger -AtLogOn
+$trayPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
+$traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+Unregister-ScheduledTask -TaskName $TrayTaskName -Confirm:$false -ErrorAction SilentlyContinue
+Register-ScheduledTask -TaskName $TrayTaskName -Action $trayAction -Trigger $trayTrigger -Principal $trayPrincipal -Settings $traySettings | Out-Null
+try {
+    Start-ScheduledTask -TaskName $TrayTaskName -ErrorAction SilentlyContinue
+} catch {}
+
 # 6. Verify the agent is running
 Start-Sleep -Seconds 3
 $proc = Get-Process -Name "sentinel-agent" -ErrorAction SilentlyContinue
@@ -468,6 +482,20 @@ echo "[5/5] Starting service..."
 systemctl daemon-reload
 systemctl enable sentinel-agent
 systemctl restart sentinel-agent
+
+# 5b. Desktop autostart entry for the interactive tray helper (non-root)
+if [ -d /etc/xdg/autostart ]; then
+    cat > /etc/xdg/autostart/sentinel-tray.desktop <<EOF
+[Desktop Entry]
+Type=Application
+Name=Sentinel EDR
+Comment=Icono de estado de Sentinel EDR
+Exec=$INSTALL_DIR/sentinel-agent --tray
+Terminal=false
+X-GNOME-Autostart-enabled=true
+EOF
+    chmod 644 /etc/xdg/autostart/sentinel-tray.desktop
+fi
 
 sleep 2
 if systemctl is-active --quiet sentinel-agent; then

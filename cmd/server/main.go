@@ -447,24 +447,53 @@ func main() {
 			if len(hits) == 0 {
 				return nil
 			}
+			activityClass := ""
+			if ev != nil && ev.EnrichedData != nil {
+				if cls, ok := ev.EnrichedData["activity_class"].(string); ok {
+					activityClass = strings.TrimSpace(cls)
+				}
+			}
 			out := make([]detection.Alert, 0, len(hits))
 			for _, hit := range hits {
 				actionTaken := "detected"
+				autoContain := false
+				severity := hit.Rule.Severity
 				score := 75.0
-				if strings.EqualFold(hit.Rule.Mode, "enforce") && hit.Rule.RuntimeGuard != nil && hit.Rule.RuntimeGuard.AutoContain {
+				isCompensating := strings.EqualFold(hit.ShieldKind, "compensating_guard")
+				if isCompensating {
+					if strings.EqualFold(activityClass, "legitimate") {
+						actionTaken = "detected"
+						autoContain = false
+						score = 45.0
+						severity = "medium"
+					} else if strings.EqualFold(hit.Rule.Mode, "enforce") && hit.Rule.RuntimeGuard != nil && hit.Rule.RuntimeGuard.AutoContain {
+						actionTaken = "contained"
+						autoContain = true
+						score = 80.0
+					} else {
+						score = 65.0
+					}
+				} else if strings.EqualFold(hit.Rule.Mode, "enforce") && hit.Rule.RuntimeGuard != nil && hit.Rule.RuntimeGuard.AutoContain {
 					actionTaken = "contained"
+					autoContain = true
 					score = 90.0
 				}
+
 				title := fmt.Sprintf("Escudo Virtual [%s]: %s", strings.ToUpper(actionTaken), hit.Rule.Name)
-				if hit.Rule.CVEID != "" {
+				desc := fmt.Sprintf("Guardia Runtime Virtual: %s (PID %d, cmd=%q).", hit.Reason, hit.PID, hit.CommandLine)
+				if isCompensating {
+					title = fmt.Sprintf("Guardia Compensatoria [%s]: %s", strings.ToUpper(actionTaken), hit.Rule.Name)
+					desc = fmt.Sprintf("Violación de política de comportamiento (Guardia Compensatoria): %s (PID %d, cmd=%q). Esto NO confirma explotación de %s.", hit.Reason, hit.PID, hit.CommandLine, hit.Rule.CVEID)
+				} else if hit.Rule.CVEID != "" {
 					title = fmt.Sprintf("Escudo %s [%s]: %s", hit.Rule.CVEID, strings.ToUpper(actionTaken), hit.Rule.Name)
 				}
+
 				out = append(out, detection.Alert{
 					ID:              fmt.Sprintf("vpatch_rt_%s_%s_%d", hit.Rule.ID, hostID, time.Now().UnixNano()),
 					RuleID:          "vpatch/" + hit.Rule.ID,
 					RuleTitle:       title,
-					Severity:        hit.Rule.Severity,
-					Description:     fmt.Sprintf("Guardia Runtime Virtual: %s (PID %d, cmd=%q).", hit.Reason, hit.PID, hit.CommandLine),
+					Severity:        severity,
+					Description:     desc,
 					HostID:          hostID,
 					Timestamp:       time.Now(),
 					Category:        "virtual_patch",
@@ -477,16 +506,19 @@ func main() {
 					EngineVersion:   "1",
 					Source:          "server_vpatch",
 					EventData: map[string]interface{}{
-						"rule_id":      hit.Rule.ID,
-						"cve_id":       hit.Rule.CVEID,
-						"rule_name":    hit.Rule.Name,
-						"layer":        "runtime_guard",
-						"action_taken": actionTaken,
-						"pid":          hit.PID,
-						"process_name": hit.ProcessName,
-						"parent_name":  hit.ParentName,
-						"command_line": hit.CommandLine,
-						"auto_contain": actionTaken == "contained",
+						"rule_id":        hit.Rule.ID,
+						"cve_id":         hit.Rule.CVEID,
+						"associated_cve": hit.Rule.CVEID,
+						"rule_name":      hit.Rule.Name,
+						"layer":          "runtime_guard",
+						"shield_kind":    hit.ShieldKind,
+						"cve_assessment": hit.Assessment,
+						"action_taken":   actionTaken,
+						"pid":            hit.PID,
+						"process_name":   hit.ProcessName,
+						"parent_name":    hit.ParentName,
+						"command_line":   hit.CommandLine,
+						"auto_contain":   autoContain,
 					},
 				})
 			}
@@ -512,27 +544,116 @@ func main() {
 				HostID: alert.HostID,
 				RuleID: alert.RuleID,
 			}
+			var pid int
 			if ev != nil {
 				if ev.Process != nil {
+					pid = ev.Process.PID
 					allowCtx.ProcessName = ev.Process.Name
 					allowCtx.ProcessPath = ev.Process.Path
 					allowCtx.SHA256 = ev.Process.Hash
 					allowCtx.CommandLine = ev.Process.CommandLine
 					allowCtx.User = ev.Process.User
+					allowCtx.ParentName = ev.Process.ParentName
+					allowCtx.ParentPath = ev.Process.ParentPath
 				}
 				if ev.Network != nil {
+					if pid == 0 {
+						pid = ev.Network.PID
+					}
 					if allowCtx.ProcessName == "" {
 						allowCtx.ProcessName = ev.Network.ProcessName
 					}
+					if allowCtx.ProcessPath == "" && strings.ContainsAny(ev.Network.ProcessName, `/\`) {
+						allowCtx.ProcessPath = ev.Network.ProcessName
+					}
 					allowCtx.RemoteIP = ev.Network.DstIP
+					allowCtx.RemotePort = ev.Network.DstPort
 				}
 				if ev.Hash != nil {
+					if pid == 0 {
+						pid = ev.Hash.PID
+					}
 					allowCtx.FilePath = ev.Hash.FilePath
 					if allowCtx.SHA256 == "" {
 						allowCtx.SHA256 = ev.Hash.SHA256
 					}
 					if allowCtx.ProcessName == "" {
 						allowCtx.ProcessName = ev.Hash.ProcessName
+					}
+				}
+				if ev.EnrichedData != nil {
+					fillEmptyStr := func(dst *string, key string) {
+						if *dst == "" {
+							if v, ok := ev.EnrichedData[key].(string); ok && v != "" {
+								*dst = v
+							}
+						}
+					}
+					fillEmptyStr(&allowCtx.ProcessPath, "process_path")
+					fillEmptyStr(&allowCtx.CommandLine, "command_line")
+					fillEmptyStr(&allowCtx.User, "user")
+					fillEmptyStr(&allowCtx.SHA256, "sha256")
+					fillEmptyStr(&allowCtx.ParentName, "parent_name")
+					fillEmptyStr(&allowCtx.ParentPath, "parent_path")
+				}
+			}
+			if pid > 0 && alertEnrichment != nil {
+				if snap, ok := alertEnrichment.LookupProcess(alert.HostID, pid); ok {
+					if allowCtx.ProcessName == "" {
+						allowCtx.ProcessName = snap.Name
+					}
+					if allowCtx.ProcessPath == "" {
+						allowCtx.ProcessPath = snap.Path
+					}
+					if allowCtx.CommandLine == "" {
+						allowCtx.CommandLine = snap.CommandLine
+					}
+					if allowCtx.User == "" {
+						allowCtx.User = snap.User
+					}
+					if allowCtx.SHA256 == "" {
+						allowCtx.SHA256 = snap.Hash
+					}
+					if allowCtx.ParentName == "" {
+						allowCtx.ParentName = snap.ParentName
+					}
+					if allowCtx.ParentPath == "" {
+						allowCtx.ParentPath = snap.ParentPath
+					}
+				}
+			}
+			if alert.EventData != nil {
+				fillED := func(dst *string, key string) {
+					if *dst == "" {
+						if v, ok := alert.EventData[key].(string); ok && v != "" {
+							*dst = v
+						}
+					}
+				}
+				fillED(&allowCtx.RemoteIP, "remote_address")
+				fillED(&allowCtx.ParentName, "parent_name")
+				fillED(&allowCtx.ParentPath, "parent_path")
+				fillED(&allowCtx.CommandLine, "command_line")
+				fillED(&allowCtx.User, "user")
+				fillED(&allowCtx.ProcessPath, "path")
+				fillED(&allowCtx.ProcessPath, "process_path")
+				fillED(&allowCtx.SHA256, "sha256")
+				fillED(&allowCtx.RawURL, "url")
+				if allowCtx.RawURL == "" {
+					if d, ok := alert.EventData["domain"].(string); ok && d != "" {
+						allowCtx.RawURL = d
+					}
+				}
+				if allowCtx.RemotePort == 0 {
+					switch p := alert.EventData["remote_port"].(type) {
+					case int:
+						allowCtx.RemotePort = p
+					case int32:
+						allowCtx.RemotePort = int(p)
+					case int64:
+						allowCtx.RemotePort = int(p)
+					case float64:
+						allowCtx.RemotePort = int(p)
 					}
 				}
 			}

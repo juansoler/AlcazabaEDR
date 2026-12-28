@@ -289,30 +289,123 @@ func (rs *ResponseServer) GetAllowlist(c *gin.Context) {
 	})
 }
 
+// parseFlexibleExpiry accepts either a Unix timestamp (seconds) or an RFC3339 string.
+func parseFlexibleExpiry(raw json.RawMessage) (*time.Time, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" || trimmed == "null" {
+		return nil, nil
+	}
+	var unixSec int64
+	if err := json.Unmarshal(raw, &unixSec); err == nil {
+		if unixSec <= 0 {
+			return nil, nil
+		}
+		t := time.Unix(unixSec, 0).UTC()
+		return &t, nil
+	}
+	var str string
+	if err := json.Unmarshal(raw, &str); err != nil {
+		return nil, fmt.Errorf("invalid expires_at: %w", err)
+	}
+	str = strings.TrimSpace(str)
+	if str == "" {
+		return nil, nil
+	}
+	if t, err := time.Parse(time.RFC3339, str); err == nil {
+		u := t.UTC()
+		return &u, nil
+	}
+	if t, err := time.Parse(time.RFC3339Nano, str); err == nil {
+		u := t.UTC()
+		return &u, nil
+	}
+	return nil, fmt.Errorf("invalid expires_at timestamp: %q", str)
+}
+
 // AddToAllowlist añade un elemento a la lista de permitidos
 func (rs *ResponseServer) AddToAllowlist(c *gin.Context) {
-	var entry response.AllowlistEntry
-	if err := c.ShouldBindJSON(&entry); err != nil {
+	var req struct {
+		EntryID       string          `json:"entry_id"`
+		EntryType     string          `json:"entry_type"`
+		Value         string          `json:"value"`
+		Description   string          `json:"description"`
+		Reason        string          `json:"reason"`
+		ExpiresAt     json.RawMessage `json:"expires_at"`
+		ProcessName   string          `json:"process_name"`
+		ProcessPath   string          `json:"process_path"`
+		ParentName    string          `json:"parent_name"`
+		ParentPath    string          `json:"parent_path"`
+		RemotePort    int             `json:"remote_port"`
+		SHA256        string          `json:"sha256"`
+		URLPrefix     string          `json:"url_prefix"`
+		AccessKey     string          `json:"access_key"`
+		HostID        string          `json:"host_id"`
+		RuleID        string          `json:"rule_id"`
+		CommandPrefix string          `json:"command_prefix"`
+		User          string          `json:"user"`
+	}
+	if err := c.ShouldBindJSON(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
 
-	if entry.EntryType == "" || entry.Value == "" {
+	entryType := strings.ToLower(strings.TrimSpace(req.EntryType))
+	if entryType == "process" {
+		entryType = "process_name"
+	}
+	value := strings.TrimSpace(req.Value)
+	if entryType == "" || value == "" {
 		c.JSON(http.StatusBadRequest, gin.H{
 			"error": "entry_type and value are required",
 		})
 		return
 	}
 
-	entry.AddedBy = c.ClientIP()
-	entry.Enabled = true
+	expiresAt, err := parseFlexibleExpiry(req.ExpiresAt)
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+
+	desc := strings.TrimSpace(req.Description)
+	if desc == "" {
+		desc = strings.TrimSpace(req.Reason)
+	}
+
+	entryID := strings.TrimSpace(req.EntryID)
+	if entryID == "" {
+		entryID = fmt.Sprintf("allow_%d", time.Now().UnixNano())
+	}
+
+	entry := response.AllowlistEntry{
+		EntryID:       entryID,
+		EntryType:     entryType,
+		Value:         value,
+		Description:   desc,
+		AddedBy:       c.ClientIP(),
+		AddedAt:       time.Now(),
+		ExpiresAt:     expiresAt,
+		Enabled:       true,
+		ProcessName:   strings.TrimSpace(req.ProcessName),
+		ProcessPath:   strings.TrimSpace(req.ProcessPath),
+		ParentName:    strings.TrimSpace(req.ParentName),
+		ParentPath:    strings.TrimSpace(req.ParentPath),
+		RemotePort:    req.RemotePort,
+		SHA256:        strings.ToLower(strings.TrimSpace(req.SHA256)),
+		URLPrefix:     strings.TrimSpace(req.URLPrefix),
+		AccessKey:     strings.TrimSpace(req.AccessKey),
+		HostID:        strings.TrimSpace(req.HostID),
+		RuleID:        strings.TrimSpace(req.RuleID),
+		CommandPrefix: strings.TrimSpace(req.CommandPrefix),
+		User:          strings.TrimSpace(req.User),
+	}
 
 	if err := rs.responseMgr.AddToAllowlist(entry); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
 		return
 	}
 
-	if (entry.EntryType == "domain" || entry.EntryType == "url") && rs.streamManager != nil {
+	if !entry.HasScope() && (entry.EntryType == "domain" || entry.EntryType == "url") && rs.streamManager != nil {
 		unblockAction := "unblock_domain"
 		if entry.EntryType == "url" {
 			unblockAction = "unblock_url"
@@ -356,11 +449,12 @@ func (rs *ResponseServer) AddToAllowlist(c *gin.Context) {
 		}
 	}
 
-	log.Printf("ALLOWLIST ADDED: %s = %s", entry.EntryType, entry.Value)
+	log.Printf("ALLOWLIST ADDED: %s = %s (scoped=%v)", entry.EntryType, entry.Value, entry.HasScope())
 
 	c.JSON(http.StatusOK, gin.H{
 		"message":  "Entry added to allowlist",
 		"entry_id": entry.EntryID,
+		"scoped":   entry.HasScope(),
 	})
 }
 

@@ -25,6 +25,14 @@ func openLocalURL(u string) {
 }
 
 func main() {
+	if hasTrayFlag(os.Args[1:]) {
+		if !hasDesktopSession() {
+			log.Println("tray mode requires an interactive desktop session")
+			return
+		}
+		runTrayClient()
+		return
+	}
 	if hasDesktopSession() {
 		log.Printf("Sentinel EDR Agent v%s (Linux, desktop)", version)
 		startAgentTray()

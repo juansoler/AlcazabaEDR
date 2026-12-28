@@ -111,3 +111,68 @@ func TestSequenceCorrelator_TreeIsolationAndNewChains(t *testing.T) {
 		t.Fatalf("expected seq-temp-exec-egress, got %+v", egressMatches)
 	}
 }
+
+func TestProcessTreeTracker_NetworkInheritsReportedParent(t *testing.T) {
+	tr := NewProcessTreeTracker()
+	base := time.Now()
+
+	// Parent (meshagent) was already running before the agent attached, so it is
+	// only reported via ProcessInfo.ParentName / ParentPath on the child bash event.
+	procEv := &NormalizedEvent{
+		ID:        "ev-bash",
+		HostID:    "debian13",
+		Type:      EventTypeProcess,
+		Timestamp: base,
+		Process: &ProcessInfo{
+			PID:         31786,
+			PPID:        1042,
+			Name:        "bash",
+			Path:        "/usr/bin/bash",
+			CommandLine: "/usr/bin/bash",
+			User:        "root",
+			ParentName:  "meshagent",
+			ParentPath:  "/usr/local/mesh_services/meshagent/meshagent",
+		},
+	}
+	procTree := tr.Observe(procEv)
+	if procTree == "" {
+		t.Fatal("expected non-empty tree_id")
+	}
+
+	netEv := &NormalizedEvent{
+		ID:        "ev-net-bash",
+		HostID:    "debian13",
+		Type:      EventTypeNetwork,
+		Timestamp: base.Add(3 * time.Second),
+		Network: &NetworkInfo{
+			PID:         31786,
+			ProcessName: "/usr/bin/bash",
+			DstIP:       "57.129.98.79",
+			DstPort:     443,
+		},
+	}
+	if netTree := tr.Observe(netEv); netTree != procTree {
+		t.Fatalf("expected network event tree_id %q, got %q", procTree, netTree)
+	}
+	if got := netEv.EnrichedData["parent_name"]; got != "meshagent" {
+		t.Fatalf("expected parent_name=meshagent, got %v", got)
+	}
+	if got := netEv.EnrichedData["parent_path"]; got != "/usr/local/mesh_services/meshagent/meshagent" {
+		t.Fatalf("expected parent_path, got %v", got)
+	}
+	if got := netEv.EnrichedData["process_path"]; got != "/usr/bin/bash" {
+		t.Fatalf("expected process_path=/usr/bin/bash, got %v", got)
+	}
+	if got := netEv.EnrichedData["command_line"]; got != "/usr/bin/bash" {
+		t.Fatalf("expected command_line=/usr/bin/bash, got %v", got)
+	}
+	if got := netEv.EnrichedData["user"]; got != "root" {
+		t.Fatalf("expected user=root, got %v", got)
+	}
+	if got := netEv.EnrichedData["parent_pid"]; got != 1042 {
+		t.Fatalf("expected parent_pid=1042, got %v", got)
+	}
+	if got := netEv.EnrichedData["lineage_chain"]; got != "meshagent(1042) -> bash(31786)" {
+		t.Fatalf("expected lineage_chain 'meshagent(1042) -> bash(31786)', got %v", got)
+	}
+}

@@ -16,12 +16,34 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+func currentSessionID() uint32 {
+	var sid uint32
+	if err := windows.ProcessIdToSessionId(windows.GetCurrentProcessId(), &sid); err != nil {
+		return 0
+	}
+	return sid
+}
+
 func main() {
+	if hasTrayFlag(os.Args[1:]) {
+		runTrayClient()
+		return
+	}
 	fmt.Printf("Sentinel EDR Agent %s (Windows)\n", version)
 
-	startAgentTray()
-	runAgent(desktopTrayHooks())
-	stopAgentTray()
+	// In Windows Session 0 (SYSTEM scheduled task / service), Shell_NotifyIcon
+	// cannot appear on the user's taskbar. Only start the embedded tray when
+	// running inside an interactive user session; otherwise the SentinelEDR-Tray
+	// logon task runs `sentinel-agent.exe --tray` in the user session.
+	if currentSessionID() != 0 {
+		startAgentTray()
+		runAgent(desktopTrayHooks())
+		stopAgentTray()
+		return
+	}
+
+	log.Println("Running in Session 0 (non-interactive); embedded tray skipped. Desktop tray uses --tray helper.")
+	runAgent(agentHooks{})
 }
 
 func openLocalURL(u string) {

@@ -74,6 +74,8 @@ type RuntimeGuardHit struct {
 	ParentName  string
 	PID         uint32
 	CommandLine string
+	ShieldKind  string // "cve_specific" | "compensating_guard"
+	Assessment  string // "cve_exploit_attempt" | "compensating_behavior_violation"
 }
 
 // Manager persists virtual patch rules and events on the server.
@@ -115,6 +117,7 @@ func (m *Manager) load() {
 			}
 		}
 	}
+	m.sanitizeLegacyAutoRulesLocked()
 	if m.eventsPath != "" {
 		if raw, err := os.ReadFile(m.eventsPath); err == nil {
 			var evs []StoredEvent
@@ -382,6 +385,110 @@ func (m *Manager) TestPayload(ruleID string, input agentvp.HTTPInspectionInput) 
 	return result
 }
 
+var legacyUnsafeParents = map[string]bool{
+	"dash": true, "bash": true, "sh": true, "zsh": true, "fish": true,
+	"ash": true, "ksh": true, "csh": true, "tcsh": true, "busybox": true,
+	"sshd": true, "python": true, "python3": true, "node": true, "nodejs": true,
+	"perl": true, "ruby": true, "git": true, "curl": true, "wget": true,
+	"tar": true, "7z": true, "7zz": true, "7za": true, "7zr": true, "7z.exe": true,
+	"dockerd": true, "containerd": true, "systemd": true, "sudo": true,
+}
+
+// sanitizeLegacyAutoRulesLocked cleans up persisted vp-auto-* rules created before
+// shell/CLI exclusions and shield_kind separation were introduced.
+func (m *Manager) sanitizeLegacyAutoRulesLocked() {
+	changed := false
+	for id, r := range m.rules {
+		if r.BuiltIn || !strings.HasPrefix(strings.ToLower(id), "vp-auto-") {
+			continue
+		}
+		ruleChanged := false
+		if r.ShieldKind == "" {
+			r.ShieldKind = "compensating_guard"
+			ruleChanged = true
+		}
+		if r.RuntimeGuard != nil && len(r.RuntimeGuard.ParentProcesses) > 0 {
+			filtered := make([]string, 0, len(r.RuntimeGuard.ParentProcesses))
+			for _, p := range r.RuntimeGuard.ParentProcesses {
+				if legacyUnsafeParents[strings.ToLower(strings.TrimSpace(p))] {
+					ruleChanged = true
+					continue
+				}
+				filtered = append(filtered, p)
+			}
+			r.RuntimeGuard.ParentProcesses = filtered
+			if len(filtered) == 0 {
+				if r.Enabled {
+					r.Enabled = false
+					ruleChanged = true
+				}
+				if r.RuntimeGuard.AutoContain {
+					r.RuntimeGuard.AutoContain = false
+					ruleChanged = true
+				}
+				const note = " [Desactivada automáticamente: el bloqueo de procesos hijos sobre shells/herramientas CLI no es un parche virtual válido para este CVE.]"
+				if !strings.Contains(r.Description, "Desactivada automáticamente:") {
+					r.Description += note
+					ruleChanged = true
+				}
+			}
+		}
+		if ruleChanged {
+			r.UpdatedAt = time.Now().Unix()
+			m.rules[id] = r
+			changed = true
+		}
+	}
+	if changed {
+		m.saveRulesLocked()
+	}
+}
+
+func isBenignLoopbackHealthcheck(childBase, cmdLower string) bool {
+	if childBase != "curl" && childBase != "curl.exe" && childBase != "wget" && childBase != "wget.exe" {
+		return false
+	}
+	if cmdLower == "" {
+		return false
+	}
+	// Reject shell chaining, command substitution, output writes, temp paths, or cloud metadata SSRF.
+	for _, bad := range []string{"|", ";", "&&", "$(", "`", "-o ", "--output", "/tmp/", "/dev/shm/", "169.254.169.254"} {
+		if strings.Contains(cmdLower, bad) {
+			return false
+		}
+	}
+	hasLoopbackURL := false
+	for _, field := range strings.Fields(cmdLower) {
+		token := strings.Trim(field, `"'(),`)
+		if !strings.HasPrefix(token, "http://") && !strings.HasPrefix(token, "https://") {
+			continue
+		}
+		hostPort := token
+		if strings.HasPrefix(hostPort, "http://") {
+			hostPort = strings.TrimPrefix(hostPort, "http://")
+		} else {
+			hostPort = strings.TrimPrefix(hostPort, "https://")
+		}
+		if slash := strings.IndexByte(hostPort, '/'); slash >= 0 {
+			hostPort = hostPort[:slash]
+		}
+		if q := strings.IndexByte(hostPort, '?'); q >= 0 {
+			hostPort = hostPort[:q]
+		}
+		host := hostPort
+		if strings.HasPrefix(host, "[::1]") {
+			host = "[::1]"
+		} else if colon := strings.IndexByte(host, ':'); colon >= 0 {
+			host = host[:colon]
+		}
+		if host != "localhost" && host != "127.0.0.1" && host != "[::1]" {
+			return false
+		}
+		hasLoopbackURL = true
+	}
+	return hasLoopbackURL
+}
+
 // EvaluateRuntimeEvent checks a normalized process event against all active
 // Layer-3 RuntimeGuard virtual patches targeting hostID.
 func (m *Manager) EvaluateRuntimeEvent(hostID string, ev *pipeline.NormalizedEvent) []RuntimeGuardHit {
@@ -394,6 +501,7 @@ func (m *Manager) EvaluateRuntimeEvent(hostID string, ev *pipeline.NormalizedEve
 	}
 	childBase := strings.ToLower(baseFileName(ev.Process.Name))
 	cmdLower := strings.ToLower(ev.Process.CommandLine)
+	benignHealthcheck := isBenignLoopbackHealthcheck(childBase, cmdLower)
 
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -404,6 +512,17 @@ func (m *Manager) EvaluateRuntimeEvent(hostID string, ev *pipeline.NormalizedEve
 			continue
 		}
 		rg := r.RuntimeGuard
+		allowed := false
+		for _, ap := range rg.AllowedCmdPatterns {
+			al := strings.ToLower(strings.TrimSpace(ap))
+			if al != "" && strings.Contains(cmdLower, al) {
+				allowed = true
+				break
+			}
+		}
+		if allowed {
+			continue
+		}
 		parentMatch := false
 		for _, p := range rg.ParentProcesses {
 			if strings.EqualFold(strings.TrimSpace(p), parentBase) {
@@ -414,8 +533,23 @@ func (m *Manager) EvaluateRuntimeEvent(hostID string, ev *pipeline.NormalizedEve
 		if !parentMatch {
 			continue
 		}
+		shieldKind := strings.ToLower(strings.TrimSpace(r.ShieldKind))
+		if shieldKind == "" {
+			if r.BuiltIn {
+				shieldKind = "cve_specific"
+			} else {
+				shieldKind = "compensating_guard"
+			}
+		}
+		assessment := "compensating_behavior_violation"
+		if shieldKind == "cve_specific" {
+			assessment = "cve_exploit_attempt"
+		}
 		for _, fc := range rg.ForbiddenChildren {
 			if strings.EqualFold(strings.TrimSpace(fc), childBase) {
+				if benignHealthcheck {
+					break
+				}
 				hits = append(hits, RuntimeGuardHit{
 					Rule:        r,
 					Reason:      fmt.Sprintf("protected service %s spawned forbidden child %s", parentBase, childBase),
@@ -423,6 +557,8 @@ func (m *Manager) EvaluateRuntimeEvent(hostID string, ev *pipeline.NormalizedEve
 					ParentName:  parentBase,
 					PID:         uint32(ev.Process.PID),
 					CommandLine: ev.Process.CommandLine,
+					ShieldKind:  shieldKind,
+					Assessment:  assessment,
 				})
 				goto nextRule
 			}
@@ -437,6 +573,8 @@ func (m *Manager) EvaluateRuntimeEvent(hostID string, ev *pipeline.NormalizedEve
 					ParentName:  parentBase,
 					PID:         uint32(ev.Process.PID),
 					CommandLine: ev.Process.CommandLine,
+					ShieldKind:  shieldKind,
+					Assessment:  assessment,
 				})
 				goto nextRule
 			}

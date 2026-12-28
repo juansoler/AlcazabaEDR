@@ -141,12 +141,12 @@ func TestAutoShieldAPI_EndToEnd(t *testing.T) {
 		Hostname: "debian13",
 		OS:       "linux",
 		Packages: []posture.PackageInfo{
-			{Name: "7zip", Version: "25.01+dfsg-1~deb13u2", Ecosystem: "Debian", Source: "dpkg"},
+			{Name: "dash", Version: "0.5.12-12", Ecosystem: "Debian", Source: "dpkg"},
 			{Name: "accountsservice", Version: "23.13.9-7", Ecosystem: "Debian", Source: "dpkg"},
 			{Name: "libssl3t64", Version: "3.5.0-1", Ecosystem: "Debian", Source: "dpkg"},
 		},
 		Vulnerabilities: []enrichment.PackageVulnerability{
-			{Package: "7zip", Version: "25.01+dfsg-1~deb13u2", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-0411"}},
+			{Package: "dash", Version: "0.5.12-12", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2026-102473"}},
 			{Package: "accountsservice", Version: "23.13.9-7", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-9001"}},
 			{Package: "libssl3t64", Version: "3.5.0-1", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-1111"}},
 		},
@@ -169,17 +169,17 @@ func TestAutoShieldAPI_EndToEnd(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &shieldResp); err != nil {
 		t.Fatalf("decode auto-shield response failed: %v", err)
 	}
-	if shieldResp.ShieldedPackages != 3 || shieldResp.CreatedRules != 3 {
-		t.Fatalf("expected 3 shielded packages and 3 rules, got %+v", shieldResp)
+	if shieldResp.PatchRequiredPackages != 1 || shieldResp.ShieldedPackages != 2 || shieldResp.CreatedRules != 2 {
+		t.Fatalf("expected 1 patch_required, 2 shielded packages and 2 rules, got %+v", shieldResp)
 	}
 
-	// Verify exposure report now shows 0 exposed.
+	// Verify exposure report shows 1 exposed (dash requires OS patch) and >=2 shielded.
 	w = httptest.NewRecorder()
 	req, _ = http.NewRequest(http.MethodGet, "/api/v1/vpatch/exposure", nil)
 	router.ServeHTTP(w, req)
 	var expResp vpatch.ExposureReport
 	_ = json.Unmarshal(w.Body.Bytes(), &expResp)
-	if expResp.TotalExposed != 0 || expResp.TotalShielded < 3 {
-		t.Fatalf("expected 0 exposed and >=3 shielded after auto-shield, got %+v", expResp)
+	if expResp.TotalExposed != 1 || expResp.TotalShielded < 2 {
+		t.Fatalf("expected 1 exposed (dash) and >=2 shielded after auto-shield, got %+v", expResp)
 	}
 }

@@ -228,3 +228,87 @@ func TestExecuteAction_ForwardsNotAfterForANonAlertRequest(t *testing.T) {
 		t.Fatalf("not_after = %d, want %d", params.NotAfter, want)
 	}
 }
+
+func TestAddAndGetAllowlist_ScopedNetworkFields(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	rs, _ := newTestResponseServer(t)
+
+	body := `{
+		"entry_type": "ip",
+		"value": "57.129.98.79",
+		"reason": "MeshAgent legitimate shell",
+		"host_id": "debian13",
+		"rule_id": "83dcd9f6-9ca8-4af7-a16e-a1c7a6b51871",
+		"process_name": "bash",
+		"parent_name": "meshagent",
+		"parent_path": "/usr/local/mesh_services/meshagent/meshagent",
+		"remote_port": 443,
+		"expires_at": 1893456000
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/allowlist", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(rec)
+	c.Request = req
+	rs.AddToAllowlist(c)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /allowlist status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var addResp struct {
+		EntryID string `json:"entry_id"`
+		Scoped  bool   `json:"scoped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &addResp); err != nil {
+		t.Fatalf("decode POST response: %v", err)
+	}
+	if addResp.EntryID == "" {
+		t.Fatal("expected non-empty entry_id in POST response")
+	}
+	if !addResp.Scoped {
+		t.Fatal("expected scoped=true in POST response")
+	}
+
+	getRec := httptest.NewRecorder()
+	getCtx, _ := gin.CreateTestContext(getRec)
+	getCtx.Request = httptest.NewRequest(http.MethodGet, "/api/v1/allowlist", nil)
+	rs.GetAllowlist(getCtx)
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /allowlist status=%d body=%s", getRec.Code, getRec.Body.String())
+	}
+	var getResp struct {
+		Allowlist []map[string]interface{} `json:"allowlist"`
+		Count     int                      `json:"count"`
+	}
+	if err := json.Unmarshal(getRec.Body.Bytes(), &getResp); err != nil {
+		t.Fatalf("decode GET response: %v", err)
+	}
+	if getResp.Count != 1 || len(getResp.Allowlist) != 1 {
+		t.Fatalf("expected 1 entry, got count=%d len=%d", getResp.Count, len(getResp.Allowlist))
+	}
+	entry := getResp.Allowlist[0]
+	if entry["parent_name"] != "meshagent" {
+		t.Fatalf("expected parent_name=meshagent, got %v", entry["parent_name"])
+	}
+	if entry["parent_path"] != "/usr/local/mesh_services/meshagent/meshagent" {
+		t.Fatalf("expected parent_path, got %v", entry["parent_path"])
+	}
+	if entry["remote_port"] != float64(443) {
+		t.Fatalf("expected remote_port=443, got %v", entry["remote_port"])
+	}
+	if entry["rule_id"] != "83dcd9f6-9ca8-4af7-a16e-a1c7a6b51871" {
+		t.Fatalf("expected rule_id, got %v", entry["rule_id"])
+	}
+	if entry["host_id"] != "debian13" {
+		t.Fatalf("expected host_id=debian13, got %v", entry["host_id"])
+	}
+	if entry["process_name"] != "bash" {
+		t.Fatalf("expected process_name=bash, got %v", entry["process_name"])
+	}
+	if entry["description"] != "MeshAgent legitimate shell" {
+		t.Fatalf("expected description from reason, got %v", entry["description"])
+	}
+	if entry["expires_at"] == nil || entry["expires_at"] == "" {
+		t.Fatalf("expected expires_at to be persisted, got %v", entry["expires_at"])
+	}
+}

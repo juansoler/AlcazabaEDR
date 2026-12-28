@@ -1053,6 +1053,7 @@ export default function SentinelDashboard() {
           onClose={() => setSelectedAlert(null)}
           onRequestAction={setPendingAction}
           onUpdateStatus={updateAlertStatus}
+          onAllowlistUpdated={fetchAllowlist}
           actionInProgress={actionInProgress}
         />
       )}

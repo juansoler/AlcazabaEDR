@@ -165,3 +165,20 @@ func TestLocalSecurityMiddleware_AdminPasswordAndSafeRoutes(t *testing.T) {
 		t.Fatalf("unexpected restore response: %s", recRestore.Body.String())
 	}
 }
+
+func TestTrayHelpers(t *testing.T) {
+	if !hasTrayFlag([]string{"--tray"}) || !hasTrayFlag([]string{"foo", "-tray"}) {
+		t.Fatal("expected hasTrayFlag to detect --tray and -tray")
+	}
+	if hasTrayFlag([]string{"--other"}) {
+		t.Fatal("expected hasTrayFlag=false")
+	}
+	t.Setenv("SENTINEL_AGENT_UI_ADDR", "")
+	if got := localUIBaseURL(); got != "http://127.0.0.1:18443" {
+		t.Fatalf("localUIBaseURL = %q, want http://127.0.0.1:18443", got)
+	}
+	t.Setenv("SENTINEL_AGENT_UI_ADDR", "127.0.0.1:19999")
+	if got := localUIBaseURL(); got != "http://127.0.0.1:19999" {
+		t.Fatalf("localUIBaseURL = %q, want http://127.0.0.1:19999", got)
+	}
+}

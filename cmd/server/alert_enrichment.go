@@ -46,29 +46,29 @@ type InspectedParent struct {
 
 // ProcessInspectionResult holds the live forensic snapshot returned by inspect_pid.
 type ProcessInspectionResult struct {
-	PID          int               `json:"pid"`
-	Alive        bool              `json:"alive"`
-	Name         string            `json:"name,omitempty"`
-	Exe          string            `json:"exe,omitempty"`
-	DeletedExe   bool              `json:"deleted_exe,omitempty"`
-	CommandLine  string            `json:"command_line,omitempty"`
-	CWD          string            `json:"cwd,omitempty"`
-	User         string            `json:"user,omitempty"`
-	ParentPID    int               `json:"parent_pid,omitempty"`
-	ParentChain  []InspectedParent `json:"parent_chain,omitempty"`
-	FDTargets    map[string]string `json:"fd_targets,omitempty"`
-	StdinSocket  bool              `json:"stdin_socket,omitempty"`
-	StdoutSocket bool              `json:"stdout_socket,omitempty"`
-	StderrSocket bool              `json:"stderr_socket,omitempty"`
-	StdioSocket    bool   `json:"stdio_socket,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
-	SignedChecked  bool   `json:"signed_checked,omitempty"`
-	SignedValid    bool   `json:"signed_valid,omitempty"`
-	CatalogSigned  bool   `json:"catalog_signed,omitempty"`
-	Signer         string `json:"signer,omitempty"`
-	ProductName    string `json:"product_name,omitempty"`
-	FileVersion    string `json:"file_version,omitempty"`
-	SignatureError string `json:"signature_error,omitempty"`
+	PID            int               `json:"pid"`
+	Alive          bool              `json:"alive"`
+	Name           string            `json:"name,omitempty"`
+	Exe            string            `json:"exe,omitempty"`
+	DeletedExe     bool              `json:"deleted_exe,omitempty"`
+	CommandLine    string            `json:"command_line,omitempty"`
+	CWD            string            `json:"cwd,omitempty"`
+	User           string            `json:"user,omitempty"`
+	ParentPID      int               `json:"parent_pid,omitempty"`
+	ParentChain    []InspectedParent `json:"parent_chain,omitempty"`
+	FDTargets      map[string]string `json:"fd_targets,omitempty"`
+	StdinSocket    bool              `json:"stdin_socket,omitempty"`
+	StdoutSocket   bool              `json:"stdout_socket,omitempty"`
+	StderrSocket   bool              `json:"stderr_socket,omitempty"`
+	StdioSocket    bool              `json:"stdio_socket,omitempty"`
+	SHA256         string            `json:"sha256,omitempty"`
+	SignedChecked  bool              `json:"signed_checked,omitempty"`
+	SignedValid    bool              `json:"signed_valid,omitempty"`
+	CatalogSigned  bool              `json:"catalog_signed,omitempty"`
+	Signer         string            `json:"signer,omitempty"`
+	ProductName    string            `json:"product_name,omitempty"`
+	FileVersion    string            `json:"file_version,omitempty"`
+	SignatureError string            `json:"signature_error,omitempty"`
 }
 
 // ContextScoreFactor explains one deterministic score adjustment.
@@ -432,6 +432,19 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 			Name:   "noisy_rule_https_443",
 			Delta:  -15,
 			Detail: "Regla Sigma en estado test sin redirección stdio a socket hacia puerto 443 (HTTPS)",
+		})
+	}
+
+	// Explicit live inspection confirming stdio descriptors do NOT point to a socket
+	// weakens the classic reverse-shell hypothesis when no other strong indicator fires.
+	if e.RuleID == "83dcd9f6-9ca8-4af7-a16e-a1c7a6b51871" &&
+		e.ProcessInspect != nil && e.ProcessInspect.Alive && !e.ProcessInspect.StdioSocket &&
+		!suspiciousCmd && !ipMalicious && !deletedExe {
+		score -= 10
+		factors = append(factors, ContextScoreFactor{
+			Name:   "stdio_not_socket",
+			Delta:  -10,
+			Detail: "Inspección en vivo confirma que stdin/stdout/stderr no apuntan a un socket (stdio_socket=false)",
 		})
 	}
 

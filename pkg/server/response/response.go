@@ -83,6 +83,9 @@ type AllowlistEntry struct {
 	// abra la puerta a cualquier otro proceso exfiltrando por ese dominio.
 	ProcessName   string `json:"process_name,omitempty"`
 	ProcessPath   string `json:"process_path,omitempty"`
+	ParentName    string `json:"parent_name,omitempty"`
+	ParentPath    string `json:"parent_path,omitempty"`
+	RemotePort    int    `json:"remote_port,omitempty"`
 	SHA256        string `json:"sha256,omitempty"`
 	URLPrefix     string `json:"url_prefix,omitempty"`     // prefijo de URL (p. ej. bucket S3)
 	AccessKey     string `json:"access_key,omitempty"`     // access key ID presente en URL o línea de comandos
@@ -94,7 +97,8 @@ type AllowlistEntry struct {
 
 // HasScope indica si la entrada lleva alguna condición de ámbito.
 func (e AllowlistEntry) HasScope() bool {
-	return e.ProcessName != "" || e.ProcessPath != "" || e.SHA256 != "" ||
+	return e.ProcessName != "" || e.ProcessPath != "" || e.ParentName != "" ||
+		e.ParentPath != "" || e.RemotePort > 0 || e.SHA256 != "" ||
 		e.URLPrefix != "" || e.AccessKey != "" || e.HostID != "" ||
 		e.RuleID != "" || e.CommandPrefix != "" || e.User != ""
 }
@@ -110,6 +114,8 @@ func (e AllowlistEntry) Expired(now time.Time) bool {
 type AllowContext struct {
 	ProcessName string
 	ProcessPath string
+	ParentName  string
+	ParentPath  string
 	SHA256      string
 	HostID      string
 	RawURL      string // URL completa observada (para URLPrefix y AccessKey)
@@ -118,6 +124,7 @@ type AllowContext struct {
 	User        string // usuario del proceso
 	FilePath    string // ruta de fichero afectado
 	RemoteIP    string // dirección IP remota
+	RemotePort  int    // puerto remoto observado
 }
 
 // matchesScope informa si las condiciones de la entrada se cumplen en el
@@ -131,6 +138,19 @@ func (e AllowlistEntry) matchesScope(ctx AllowContext, now time.Time) bool {
 	}
 	if e.ProcessPath != "" && !strings.EqualFold(strings.TrimSpace(ctx.ProcessPath), e.ProcessPath) &&
 		!strings.HasSuffix(strings.ToLower(strings.TrimSpace(ctx.ProcessPath)), strings.ToLower(e.ProcessPath)) {
+		return false
+	}
+	if e.ParentName != "" &&
+		!(ctx.ParentName != "" && processNameMatches(ctx.ParentName, e.ParentName)) &&
+		!(ctx.ParentPath != "" && processNameMatches(ctx.ParentPath, e.ParentName)) {
+		return false
+	}
+	if e.ParentPath != "" && (ctx.ParentPath == "" ||
+		(!strings.EqualFold(strings.TrimSpace(ctx.ParentPath), e.ParentPath) &&
+			!strings.HasSuffix(strings.ToLower(strings.TrimSpace(ctx.ParentPath)), strings.ToLower(e.ParentPath)))) {
+		return false
+	}
+	if e.RemotePort > 0 && ctx.RemotePort != e.RemotePort {
 		return false
 	}
 	if e.SHA256 != "" && !strings.EqualFold(strings.TrimSpace(ctx.SHA256), e.SHA256) {
@@ -160,6 +180,9 @@ func (e AllowlistEntry) matchesScope(ctx AllowContext, now time.Time) bool {
 func sameAllowlistScope(a, b AllowlistEntry) bool {
 	return strings.EqualFold(a.ProcessName, b.ProcessName) &&
 		strings.EqualFold(a.ProcessPath, b.ProcessPath) &&
+		strings.EqualFold(a.ParentName, b.ParentName) &&
+		strings.EqualFold(a.ParentPath, b.ParentPath) &&
+		a.RemotePort == b.RemotePort &&
 		strings.EqualFold(a.SHA256, b.SHA256) &&
 		a.URLPrefix == b.URLPrefix &&
 		a.AccessKey == b.AccessKey &&
@@ -169,15 +192,23 @@ func sameAllowlistScope(a, b AllowlistEntry) bool {
 		strings.EqualFold(a.User, b.User)
 }
 
+func crossPlatformBase(p string) string {
+	if idx := strings.LastIndexAny(p, `/\`); idx >= 0 {
+		return p[idx+1:]
+	}
+	return p
+}
+
 // processNameMatches compara nombres de proceso permitiendo coincidencia por
-// nombre base: la entrada "rclone" casa con el contexto "/usr/bin/rclone".
+// nombre base en rutas Linux y Windows indistintamente: la entrada "rclone"
+// casa con "/usr/bin/rclone" y "meshagent" con "/opt/mesh/meshagent".
 func processNameMatches(ctxName, entryName string) bool {
 	ctxName = strings.TrimSpace(ctxName)
 	entryName = strings.TrimSpace(entryName)
 	if strings.EqualFold(ctxName, entryName) {
 		return true
 	}
-	return strings.EqualFold(filepath.Base(ctxName), entryName)
+	return strings.EqualFold(crossPlatformBase(ctxName), entryName)
 }
 
 // ResponseAction acción de respuesta para una amenaza
@@ -396,7 +427,7 @@ func (rm *ResponseManager) ShouldSuppressAlert(ruleID, severity string, ctx Allo
 			val := strings.TrimSpace(entry.Value)
 			primaryMatch = (ctx.ProcessPath != "" && strings.EqualFold(val, strings.TrimSpace(ctx.ProcessPath))) ||
 				(ctx.FilePath != "" && strings.EqualFold(val, strings.TrimSpace(ctx.FilePath)))
-		case "process_name":
+		case "process_name", "process":
 			// Una exclusión por mero nombre de proceso exige al menos una condición
 			// adicional de ámbito para no abrir un punto ciego global, y jamás
 			// suprime alertas críticas sin hash SHA-256 verificado.
@@ -443,6 +474,23 @@ func (rm *ResponseManager) AddToAllowlist(entry AllowlistEntry) error {
 	if err != nil {
 		return err
 	}
+	entry.EntryType = strings.ToLower(strings.TrimSpace(entry.EntryType))
+	if entry.EntryType == "process" {
+		entry.EntryType = "process_name"
+	}
+	entry.Value = strings.TrimSpace(entry.Value)
+	entry.ProcessName = strings.TrimSpace(entry.ProcessName)
+	entry.ProcessPath = strings.TrimSpace(entry.ProcessPath)
+	entry.ParentName = strings.TrimSpace(entry.ParentName)
+	entry.ParentPath = strings.TrimSpace(entry.ParentPath)
+	entry.SHA256 = strings.ToLower(strings.TrimSpace(entry.SHA256))
+	entry.URLPrefix = strings.TrimSpace(entry.URLPrefix)
+	entry.AccessKey = strings.TrimSpace(entry.AccessKey)
+	entry.HostID = strings.TrimSpace(entry.HostID)
+	entry.RuleID = strings.TrimSpace(entry.RuleID)
+	entry.CommandPrefix = strings.TrimSpace(entry.CommandPrefix)
+	entry.User = strings.TrimSpace(entry.User)
+
 	switch entry.EntryType {
 	case "domain":
 		if nd := common.NormalizeDomain(entry.Value); nd != "" {

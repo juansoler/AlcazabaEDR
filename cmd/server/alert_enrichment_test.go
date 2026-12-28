@@ -93,6 +93,66 @@ func TestAlertEnrichment_RescoresLikelyFPAndLikelyTP(t *testing.T) {
 	if bad.VerdictHint != "likely_tp" || bad.AdjustedScore != 100 {
 		t.Fatalf("expected likely_tp with score 100 (80 + 20), got %s (%d)", bad.VerdictHint, bad.AdjustedScore)
 	}
+
+	// Case 5: Linux Reverse Shell Indicator on 443 with unflagged IP and live stdio_socket=false -> needs_review (60).
+	store.Ensure("a-stdio-false", "e-5", "83dcd9f6-9ca8-4af7-a16e-a1c7a6b51871", "57.129.98.79", 443, 95)
+	store.AttachIPReputation("a-stdio-false", "e-5", &enrichment.IPReputation{
+		IP:      "57.129.98.79",
+		Score:   0,
+		Verdict: "not_flagged",
+		Sources: []string{"abuseipdb", "greynoise"},
+	})
+	store.RegisterInspection("inspect_stdio_false", "a-stdio-false", "e-5")
+	sfPayload, _ := json.Marshal(ProcessInspectionResult{
+		PID:         31786,
+		Alive:       true,
+		Name:        "bash",
+		Exe:         "/usr/bin/bash",
+		CommandLine: "bash",
+		User:        "root",
+		StdioSocket: false,
+	})
+	sf, ok := store.CompleteInspection("inspect_stdio_false", true, string(sfPayload))
+	if !ok || sf == nil {
+		t.Fatal("expected completed stdio_socket=false inspection")
+	}
+	if sf.AdjustedScore != 60 {
+		t.Fatalf("expected adjusted score 60 (95 - 10 - 15 - 10), got %d (factors=%+v)", sf.AdjustedScore, sf.Factors)
+	}
+	if sf.VerdictHint != "needs_review" {
+		t.Fatalf("expected needs_review, got %q", sf.VerdictHint)
+	}
+	foundStdioFalse := false
+	for _, f := range sf.Factors {
+		if f.Name == "stdio_not_socket" && f.Delta == -10 {
+			foundStdioFalse = true
+		}
+	}
+	if !foundStdioFalse {
+		t.Fatalf("expected stdio_not_socket (-10) factor, got %+v", sf.Factors)
+	}
+
+	// Case 6: Same live stdio_socket=false with malicious IP -> stdio_not_socket must NOT apply.
+	store.Ensure("a-stdio-false-mal", "e-6", "83dcd9f6-9ca8-4af7-a16e-a1c7a6b51871", "185.10.10.10", 443, 95)
+	store.AttachIPReputation("a-stdio-false-mal", "e-6", &enrichment.IPReputation{
+		IP:      "185.10.10.10",
+		Score:   90,
+		Verdict: "malicious",
+		Sources: []string{"abuseipdb"},
+	})
+	store.RegisterInspection("inspect_stdio_false_mal", "a-stdio-false-mal", "e-6")
+	sfm, ok := store.CompleteInspection("inspect_stdio_false_mal", true, string(sfPayload))
+	if !ok || sfm == nil {
+		t.Fatal("expected completed malicious-IP inspection")
+	}
+	for _, f := range sfm.Factors {
+		if f.Name == "stdio_not_socket" {
+			t.Fatalf("stdio_not_socket must not apply when IP is malicious, got factors=%+v", sfm.Factors)
+		}
+	}
+	if sfm.VerdictHint != "likely_tp" {
+		t.Fatalf("expected likely_tp, got %q (score=%d)", sfm.VerdictHint, sfm.AdjustedScore)
+	}
 }
 
 func TestThreatIntelSettings_MasksKeysAndHotReloads(t *testing.T) {

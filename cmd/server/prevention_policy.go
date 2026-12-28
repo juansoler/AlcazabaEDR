@@ -488,6 +488,9 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		layer := ""
 		actionTaken := ""
 		clientIP := ""
+		shieldKind := ""
+		activityClass := ""
+		parentName := ""
 		autoBlockAttacker := false
 		autoContain := false
 		if alert.EventData != nil {
@@ -500,6 +503,15 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 			if v, ok := alert.EventData["client_ip"].(string); ok {
 				clientIP = strings.TrimSpace(v)
 			}
+			if v, ok := alert.EventData["shield_kind"].(string); ok {
+				shieldKind = strings.ToLower(strings.TrimSpace(v))
+			}
+			if v, ok := alert.EventData["activity_class"].(string); ok {
+				activityClass = strings.ToLower(strings.TrimSpace(v))
+			}
+			if v, ok := alert.EventData["parent_name"].(string); ok {
+				parentName = strings.ToLower(strings.TrimSpace(v))
+			}
 			if v, ok := alert.EventData["auto_block_attacker"].(bool); ok {
 				autoBlockAttacker = v
 			}
@@ -507,8 +519,16 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 				autoContain = v
 			}
 		}
+		isLegitCompensating := shieldKind == "compensating_guard" && activityClass == "legitimate"
+		isAutoShellParent := false
+		if strings.HasPrefix(strings.ToLower(alert.RuleID), "vpatch/vp-auto-") {
+			switch parentName {
+			case "dash", "sh", "bash", "zsh", "ash", "ksh":
+				isAutoShellParent = true
+			}
+		}
 		acted := false
-		if layer == "runtime_guard" && autoContain && pidStr != "" &&
+		if layer == "runtime_guard" && autoContain && !isLegitCompensating && !isAutoShellParent && pidStr != "" &&
 			!isProtectedRuntimeGuardChild(procName) &&
 			(filePath == "" || !isProtectedRuntimeGuardChild(filePath)) {
 			if rs.prevention.reserveAutoTarget(alert.HostID, "vpatch_term:"+pidStr) {

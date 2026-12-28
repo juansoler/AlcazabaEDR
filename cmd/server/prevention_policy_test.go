@@ -310,4 +310,37 @@ func TestEvaluateAutoPrevention_VPatchRuntimeGuardTerminatesShells(t *testing.T)
 	if rs.EvaluateAutoPrevention(detectAlert) {
 		t.Fatal("expected auto_contain=false runtime_guard not to terminate process")
 	}
+
+	// 4. compensating_guard with activity_class="legitimate" must NOT auto-terminate.
+	legitCompAlert := shAlert
+	legitCompAlert.ID = "vpatch-rt-4"
+	legitCompAlert.EventData = map[string]interface{}{
+		"layer":          "runtime_guard",
+		"shield_kind":    "compensating_guard",
+		"activity_class": "legitimate",
+		"action_taken":   "contained",
+		"auto_contain":   true,
+		"pid":            uint32(53671),
+		"process_name":   "curl",
+		"parent_name":    "nginx",
+	}
+	if rs.EvaluateAutoPrevention(legitCompAlert) {
+		t.Fatal("expected compensating_guard with activity_class=legitimate not to auto-terminate")
+	}
+
+	// 5. Legacy vp-auto-* rule with POSIX shell parent (dash) must NOT auto-terminate.
+	legacyDashAlert := shAlert
+	legacyDashAlert.ID = "vpatch-rt-5"
+	legacyDashAlert.RuleID = "vpatch/vp-auto-debian13-127215c-dash"
+	legacyDashAlert.EventData = map[string]interface{}{
+		"layer":        "runtime_guard",
+		"action_taken": "contained",
+		"auto_contain": true,
+		"pid":          uint32(53672),
+		"process_name": "curl",
+		"parent_name":  "dash",
+	}
+	if rs.EvaluateAutoPrevention(legacyDashAlert) {
+		t.Fatal("expected legacy vp-auto-* rule with dash parent not to auto-terminate")
+	}
 }

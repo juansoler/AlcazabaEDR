@@ -566,6 +566,18 @@ func (s *Service) enrichAndFilterAlerts(ev *pipeline.NormalizedEvent, alerts []d
 			if cls, ok := ev.EnrichedData["activity_class"].(string); ok && cls != "" {
 				a.EventData["activity_class"] = cls
 			}
+			for _, key := range []string{"parent_name", "parent_path", "process_path", "command_line", "user"} {
+				if val, ok := ev.EnrichedData[key].(string); ok && val != "" {
+					if existing, has := a.EventData[key]; !has || existing == "" {
+						a.EventData[key] = val
+					}
+				}
+			}
+			if ppid, ok := ev.EnrichedData["parent_pid"].(int); ok && ppid > 0 {
+				if existing, has := a.EventData["parent_pid"]; !has || existing == 0 {
+					a.EventData["parent_pid"] = ppid
+				}
+			}
 		}
 
 		// Local corpus informational/low building-block rules (e.g. standalone whoami
