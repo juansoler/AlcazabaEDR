@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -876,6 +877,19 @@ func (fs *FleetServer) GetFleetResources(c *gin.Context) {
 		})
 	}
 	fs.server.agentsMu.RUnlock()
+
+	sort.Slice(items, func(i, j int) bool {
+		hi, _ := items[i]["hostname"].(string)
+		hj, _ := items[j]["hostname"].(string)
+		li, lj := strings.ToLower(hi), strings.ToLower(hj)
+		if li != lj {
+			return li < lj
+		}
+		idi, _ := items[i]["host_id"].(string)
+		idj, _ := items[j]["host_id"].(string)
+		return idi < idj
+	})
+
 	c.JSON(http.StatusOK, gin.H{"endpoints": items, "count": len(items)})
 }
 

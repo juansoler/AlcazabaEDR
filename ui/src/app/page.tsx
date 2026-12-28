@@ -297,7 +297,13 @@ export default function SentinelDashboard() {
       const response = await apiFetch('/agents');
       if (response.ok) {
         const data = await response.json();
-        setAgents((data.agents || []).map(normalizeAgent));
+        const normalized: Agent[] = (data.agents || []).map(normalizeAgent);
+        normalized.sort((a, b) => {
+          const nameCmp = a.hostname.localeCompare(b.hostname, undefined, { sensitivity: 'base' });
+          if (nameCmp !== 0) return nameCmp;
+          return a.hostId.localeCompare(b.hostId);
+        });
+        setAgents(normalized);
       }
     } catch (error) {
       console.error('Error fetching agents:', error);

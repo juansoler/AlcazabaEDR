@@ -194,6 +194,13 @@ func (m *Manager) GroupsForHost(hostID string) []HostGroup {
 			}
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		li, lj := strings.ToLower(out[i].Name), strings.ToLower(out[j].Name)
+		if li != lj {
+			return li < lj
+		}
+		return out[i].ID < out[j].ID
+	})
 	return out
 }
 

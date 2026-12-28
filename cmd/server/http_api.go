@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -448,6 +449,18 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				})
 			}
 			server.agentsMu.RUnlock()
+
+			sort.Slice(agents, func(i, j int) bool {
+				hi, _ := agents[i]["hostname"].(string)
+				hj, _ := agents[j]["hostname"].(string)
+				li, lj := strings.ToLower(hi), strings.ToLower(hj)
+				if li != lj {
+					return li < lj
+				}
+				idi, _ := agents[i]["host_id"].(string)
+				idj, _ := agents[j]["host_id"].(string)
+				return idi < idj
+			})
 
 			c.JSON(http.StatusOK, gin.H{
 				"agents": agents,

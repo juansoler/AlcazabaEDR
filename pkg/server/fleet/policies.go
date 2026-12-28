@@ -138,6 +138,9 @@ func (m *Manager) ListInventories() []CachedInventory {
 		cp.Vulnerabilities = append([]enrichment.PackageVulnerability(nil), inv.Vulnerabilities...)
 		out = append(out, cp)
 	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].HostID < out[j].HostID
+	})
 	return out
 }
 
