@@ -1,4 +1,4 @@
-//go:build !linux
+//go:build !linux && !windows
 
 package collectors
 
@@ -32,8 +32,15 @@ type ProcessInspection struct {
 	StdinSocket  bool                 `json:"stdin_socket,omitempty"`
 	StdoutSocket bool                 `json:"stdout_socket,omitempty"`
 	StderrSocket bool                 `json:"stderr_socket,omitempty"`
-	StdioSocket  bool                 `json:"stdio_socket,omitempty"`
-	SHA256       string               `json:"sha256,omitempty"`
+	StdioSocket    bool   `json:"stdio_socket,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	SignedChecked  bool   `json:"signed_checked,omitempty"`
+	SignedValid    bool   `json:"signed_valid,omitempty"`
+	CatalogSigned  bool   `json:"catalog_signed,omitempty"`
+	Signer         string `json:"signer,omitempty"`
+	ProductName    string `json:"product_name,omitempty"`
+	FileVersion    string `json:"file_version,omitempty"`
+	SignatureError string `json:"signature_error,omitempty"`
 }
 
 func readStdioSockets(_ int) (bool, bool, bool) {

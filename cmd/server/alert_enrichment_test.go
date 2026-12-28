@@ -52,6 +52,47 @@ func TestAlertEnrichment_RescoresLikelyFPAndLikelyTP(t *testing.T) {
 	if tp.VerdictHint != "likely_tp" || tp.AdjustedScore != 100 {
 		t.Fatalf("expected likely_tp with score 100, got %s (%d)", tp.VerdictHint, tp.AdjustedScore)
 	}
+
+	// Case 3: live inspect_pid shows valid Microsoft signature in WinSxS -> likely_fp.
+	store.Ensure("a-ms", "e-3", "seq-dropper-exec", "", 0, 80)
+	store.RegisterInspection("inspect_ms", "a-ms", "e-3")
+	msPayload, _ := json.Marshal(ProcessInspectionResult{
+		PID:           18416,
+		Alive:         true,
+		Name:          "TiWorker.exe",
+		Exe:           `C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.10248_none_51ad9cac74a02bdd\TiWorker.exe`,
+		CommandLine:   `TiWorker.exe -Embedding`,
+		SignedChecked: true,
+		SignedValid:   true,
+		CatalogSigned: true,
+		Signer:        "Microsoft Corporation",
+	})
+	ms, ok := store.CompleteInspection("inspect_ms", true, string(msPayload))
+	if !ok || ms == nil {
+		t.Fatal("expected completed Microsoft inspection")
+	}
+	if ms.VerdictHint != "likely_fp" || ms.AdjustedScore != 50 {
+		t.Fatalf("expected likely_fp with score 50 (80 - 30), got %s (%d)", ms.VerdictHint, ms.AdjustedScore)
+	}
+
+	// Case 4: live inspect_pid shows invalid signature in WinSxS -> likely_tp.
+	store.Ensure("a-bad-sig", "e-4", "seq-dropper-exec", "", 0, 80)
+	store.RegisterInspection("inspect_bad", "a-bad-sig", "e-4")
+	badPayload, _ := json.Marshal(ProcessInspectionResult{
+		PID:           18417,
+		Alive:         true,
+		Name:          "TiWorker.exe",
+		Exe:           `C:\Windows\WinSxS\amd64_microsoft-windows-servicingstack_31bf3856ad364e35_10.0.26100.10248_none_51ad9cac74a02bdd\TiWorker.exe`,
+		SignedChecked: true,
+		SignedValid:   false,
+	})
+	bad, ok := store.CompleteInspection("inspect_bad", true, string(badPayload))
+	if !ok || bad == nil {
+		t.Fatal("expected completed invalid-signature inspection")
+	}
+	if bad.VerdictHint != "likely_tp" || bad.AdjustedScore != 100 {
+		t.Fatalf("expected likely_tp with score 100 (80 + 20), got %s (%d)", bad.VerdictHint, bad.AdjustedScore)
+	}
 }
 
 func TestThreatIntelSettings_MasksKeysAndHotReloads(t *testing.T) {

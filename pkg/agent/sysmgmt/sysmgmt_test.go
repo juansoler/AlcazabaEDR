@@ -186,3 +186,30 @@ func TestControlledProcessTracking(t *testing.T) {
 		t.Fatalf("expected controlled command to remain valid during TTL")
 	}
 }
+
+func TestValidateWindowsUpdateID(t *testing.T) {
+	valid := []string{
+		"KB5034441",
+		"kb5001234",
+		"12345678-1234-1234-1234-123456789abc",
+		"ABCDEF01-2345-6789-ABCD-EF0123456789",
+	}
+	for _, id := range valid {
+		if !ValidateWindowsUpdateID(id) {
+			t.Errorf("ValidateWindowsUpdateID(%q) expected true, got false", id)
+		}
+	}
+
+	invalid := []string{
+		"",
+		"KB123",
+		"{12345678-1234-1234-1234-123456789abc}",
+		"docker-ce",
+		"KB5034441; calc",
+	}
+	for _, id := range invalid {
+		if ValidateWindowsUpdateID(id) {
+			t.Errorf("ValidateWindowsUpdateID(%q) expected false, got true", id)
+		}
+	}
+}

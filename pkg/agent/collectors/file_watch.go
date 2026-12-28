@@ -11,10 +11,12 @@ import (
 
 // HashData describes a newly observed executable, script or archive file on disk.
 type HashData struct {
-	FilePath  string `json:"file_path"`
-	SHA256    string `json:"sha256"`
-	FileSize  int64  `json:"file_size"`
-	Timestamp int64  `json:"timestamp"`
+	FilePath     string `json:"file_path"`
+	SHA256       string `json:"sha256"`
+	FileSize     int64  `json:"file_size"`
+	Timestamp    int64  `json:"timestamp"`
+	CreatorImage string `json:"creator_image,omitempty"`
+	CreatorPID   int    `json:"creator_pid,omitempty"`
 }
 
 // FileWatcher periodically scans user-writable drop directories for new

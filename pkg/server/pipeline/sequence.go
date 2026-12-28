@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"sentinel/pkg/common"
 )
 
 const (
@@ -169,33 +171,273 @@ func (s *SequenceCorrelator) checkDropperExecution(ev *NormalizedEvent, hist []*
 	if ev.Type != EventTypeProcess || ev.Process == nil || strings.TrimSpace(ev.Process.Path) == "" {
 		return SequenceMatch{}, false
 	}
-	execPath := strings.ToLower(strings.TrimSpace(ev.Process.Path))
+	execPath := strings.TrimSpace(ev.Process.Path)
+	normExecPath := strings.ToLower(normalizePath(execPath))
 	windowStart := ev.Timestamp.Add(-120 * time.Second)
 	for i := len(hist) - 1; i >= 0; i-- {
 		prev := hist[i]
 		if prev.Timestamp.Before(windowStart) {
 			break
 		}
-		if prev.Type == EventTypeHash && prev.Hash != nil && prev.Hash.FilePath != "" {
-			if strings.EqualFold(strings.TrimSpace(prev.Hash.FilePath), execPath) {
-				return SequenceMatch{
-					RuleID:      "seq-dropper-exec",
-					Title:       "Sequence: Newly Dropped File Executed",
-					Severity:    "high",
-					Score:       85,
-					Description: fmt.Sprintf("File %q was observed on disk and executed as PID %d within 120s.", ev.Process.Path, ev.Process.PID),
-					MitreTags:   []string{"attack.execution", "attack.t1204"},
-					EventData: map[string]interface{}{
-						"pid":          ev.Process.PID,
-						"process_name": ev.Process.Name,
-						"path":         ev.Process.Path,
-						"sha256":       prev.Hash.SHA256,
-					},
-				}, true
+		if prev.Type != EventTypeHash || !isDropEligibleHashEvent(prev.Hash) {
+			continue
+		}
+		if !strings.EqualFold(strings.TrimSpace(prev.Hash.FilePath), execPath) {
+			continue
+		}
+
+		dropMeta, _ := common.DecodeFileDropMetadata(prev.Hash.ProcessName)
+		base := strings.ToLower(baseName(normExecPath))
+		inUserWritable := isUserWritableDropPath(normExecPath)
+		inServicingDir := isWindowsServicingDir(normExecPath)
+		inProgramFiles := isProtectedProgramFilesPath(normExecPath)
+		isServicingBin := isKnownWindowsServicingBinary(base)
+		expectedSysParent := isExpectedWindowsServicingParent(ev.Process.ParentName, ev.Process.ParentPath)
+		suspiciousParent := isSuspiciousDropperParent(ev.Process.ParentName, ev.Process.ParentPath)
+		suspiciousCmd := hasSuspiciousDropperCommandLine(ev.Process.CommandLine)
+		suspiciousLineage := hasSuspiciousLineage(ev.EnrichedData["lineage_chain"])
+		creatorImage := ""
+		if dropMeta != nil {
+			creatorImage = strings.TrimSpace(dropMeta.CreatorImage)
+		}
+		expectedCreator := creatorImage == "" || isExpectedWindowsServicingParent(creatorImage, creatorImage)
+		sigChecked := dropMeta != nil && dropMeta.SigChecked
+		signedValid := dropMeta != nil && dropMeta.SignedValid
+		microsoftSigned := signedValid && common.IsMicrosoftSigner(dropMeta.Signer)
+
+		// Legitimate Windows OS servicing suppression: requires ALL contextual
+		// signals (known servicing binary + protected OS servicing directory +
+		// expected system parent + expected creator + clean cmdline + clean
+		// lineage + zero heuristic score + valid Microsoft signature when checked).
+		if isServicingBin && inServicingDir && expectedSysParent && !suspiciousParent &&
+			expectedCreator && !suspiciousCmd && !suspiciousLineage && ev.Score == 0 {
+			if !sigChecked || microsoftSigned {
+				return SequenceMatch{}, false
 			}
 		}
+
+		score := 80.0
+		if inUserWritable {
+			score = 85.0
+		} else if inServicingDir || inProgramFiles {
+			score = 65.0
+		}
+
+		if sigChecked && !signedValid {
+			score += 15
+			if isServicingBin && inServicingDir && score < 95 {
+				score = 95
+			}
+		} else if sigChecked && !microsoftSigned && isServicingBin && inServicingDir {
+			if score < 95 {
+				score = 95
+			}
+		} else if sigChecked && microsoftSigned && !suspiciousParent && !suspiciousCmd {
+			score -= 20
+		}
+
+		if suspiciousParent {
+			score += 15
+		}
+		if suspiciousCmd {
+			score += 10
+		}
+		if ev.Score >= 25 {
+			score += 10
+		}
+		if score < 20 {
+			score = 20
+		}
+		if score > 100 {
+			score = 100
+		}
+
+		severity := "low"
+		switch {
+		case score >= 90:
+			severity = "critical"
+		case score >= 75:
+			severity = "high"
+		case score >= 50:
+			severity = "medium"
+		}
+
+		mitreTags := []string{"attack.execution", "attack.t1204"}
+		if expectedSysParent && !inUserWritable && !suspiciousParent {
+			mitreTags = []string{"attack.execution", "attack.t1569.002"}
+		}
+
+		sha := prev.Hash.SHA256
+		if sha == "" {
+			sha = ev.Process.Hash
+		}
+		evData := map[string]interface{}{
+			"pid":          ev.Process.PID,
+			"process_name": ev.Process.Name,
+			"path":         ev.Process.Path,
+			"sha256":       sha,
+			"parent_name":  ev.Process.ParentName,
+			"parent_path":  ev.Process.ParentPath,
+			"command_line": ev.Process.CommandLine,
+			"user":         ev.Process.User,
+		}
+		if creatorImage != "" {
+			evData["creator_image"] = creatorImage
+		}
+		if sigChecked {
+			evData["sig_checked"] = true
+			evData["signed_valid"] = signedValid
+			evData["catalog_signed"] = dropMeta.CatalogSigned
+			if dropMeta.Signer != "" {
+				evData["signer"] = dropMeta.Signer
+			}
+		}
+
+		return SequenceMatch{
+			RuleID:      "seq-dropper-exec",
+			Title:       "Sequence: Newly Dropped File Executed",
+			Severity:    severity,
+			Score:       score,
+			Description: fmt.Sprintf("File %q was observed on disk and executed as PID %d within 120s.", ev.Process.Path, ev.Process.PID),
+			MitreTags:   mitreTags,
+			EventData:   evData,
+		}, true
 	}
 	return SequenceMatch{}, false
+}
+
+func isDropEligibleHashEvent(h *HashInfo) bool {
+	if h == nil || strings.TrimSpace(h.FilePath) == "" {
+		return false
+	}
+	pn := h.ProcessName
+	if strings.HasPrefix(pn, "reg:") ||
+		strings.HasPrefix(pn, common.BehaviorEventPrefix) ||
+		strings.HasPrefix(pn, common.URLEventPrefix) ||
+		strings.HasPrefix(pn, common.EmailEventPrefix) ||
+		strings.HasPrefix(pn, "yara:") ||
+		strings.HasPrefix(pn, "vpatch:") ||
+		strings.HasPrefix(pn, "fim:deleted") {
+		return false
+	}
+	return true
+}
+
+func isWindowsServicingDir(normLowerPath string) bool {
+	if len(normLowerPath) < 4 || normLowerPath[1] != ':' {
+		return false
+	}
+	rest := normLowerPath[2:]
+	for _, prefix := range []string{
+		`\windows\winsxs\`,
+		`\windows\servicing\`,
+		`\windows\system32\`,
+		`\windows\syswow64\`,
+		`\windows\microsoft.net\`,
+	} {
+		if strings.HasPrefix(rest, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isProtectedProgramFilesPath(normLowerPath string) bool {
+	if len(normLowerPath) < 4 || normLowerPath[1] != ':' {
+		return false
+	}
+	rest := normLowerPath[2:]
+	return strings.HasPrefix(rest, `\program files\`) || strings.HasPrefix(rest, `\program files (x86)\`)
+}
+
+func isUserWritableDropPath(normLowerPath string) bool {
+	return userWritableDir(normLowerPath) != "" || strings.Contains(normLowerPath, `\appdata\`)
+}
+
+func isKnownWindowsServicingBinary(lowerBaseName string) bool {
+	switch lowerBaseName {
+	case "tiworker.exe", "trustedinstaller.exe", "mousocoreworker.exe", "usoclient.exe",
+		"waasmedicagent.exe", "musnotification.exe", "musnotificationux.exe",
+		"dismhost.exe", "dism.exe", "wuauclt.exe", "ngen.exe", "ngentask.exe",
+		"mscorsvw.exe", "compattelrunner.exe", "msiexec.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func isExpectedWindowsServicingParent(parentName, parentPath string) bool {
+	candidate := strings.TrimSpace(parentPath)
+	if candidate == "" {
+		candidate = strings.TrimSpace(parentName)
+	}
+	if candidate == "" {
+		return false
+	}
+	switch strings.ToLower(baseName(candidate)) {
+	case "svchost.exe", "services.exe", "trustedinstaller.exe", "tiworker.exe",
+		"mousocoreworker.exe", "dismhost.exe", "dism.exe", "wininit.exe",
+		"msiexec.exe", "wuauclt.exe":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSuspiciousDropperParent(parentName, parentPath string) bool {
+	name := strings.ToLower(baseName(strings.TrimSpace(parentName)))
+	if isShellName(name) || isOfficeOrBrowserParent(parentName, parentPath) {
+		return true
+	}
+	switch name {
+	case "wmiprvse.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe":
+		return true
+	}
+	if parentPath != "" {
+		pName := strings.ToLower(baseName(strings.TrimSpace(parentPath)))
+		if isShellName(pName) {
+			return true
+		}
+		switch pName {
+		case "wmiprvse.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe", "bitsadmin.exe":
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuspiciousDropperCommandLine(cmdline string) bool {
+	lower := strings.ToLower(strings.TrimSpace(cmdline))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{
+		" -enc", " /enc", "-encodedcommand", "downloadstring", "downloadfile",
+		"invoke-expression", "iex(", "frombase64string", "http://", "https://",
+		`\\`, "&", "|", ";", `\temp\`, `\appdata\`, `\users\public\`,
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSuspiciousLineage(raw interface{}) bool {
+	chain, ok := raw.(string)
+	if !ok || strings.TrimSpace(chain) == "" {
+		return false
+	}
+	lower := strings.ToLower(chain)
+	for _, marker := range []string{
+		"powershell", "pwsh", "cmd.exe", "wscript", "cscript", "mshta",
+		"winword", "excel", "powerpnt", "outlook", "chrome.exe", "msedge.exe", "firefox.exe",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *SequenceCorrelator) checkDiscoveryExfil(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {

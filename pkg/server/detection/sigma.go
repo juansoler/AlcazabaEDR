@@ -893,6 +893,13 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 			if len(parts) >= 3 {
 				data["details"] = parts[2]
 			}
+		} else if meta, ok := pb.DecodeFileDropMetadata(h.ProcessName); ok {
+			data["process_name"] = meta.CreatorImage
+			if meta.SigChecked {
+				data["sig_checked"] = true
+				data["signed_valid"] = meta.SignedValid
+				data["signer"] = meta.Signer
+			}
 		}
 	}
 

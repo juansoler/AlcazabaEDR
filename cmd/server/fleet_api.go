@@ -25,6 +25,14 @@ import (
 	servertrust "sentinel/pkg/server/trust"
 )
 
+type osUpdateActionState struct {
+	HostID    string `json:"host_id"`
+	ActionID  string `json:"action_id"`
+	Status    string `json:"status"`
+	Message   string `json:"message"`
+	UpdatedAt int64  `json:"updated_at"`
+}
+
 // FleetServer exposes host groups, software catalog, fleet inventory, compliance
 // policies, deployment jobs, system resources, services, OS updates, and power control.
 type FleetServer struct {
@@ -34,8 +42,10 @@ type FleetServer struct {
 	wsHub          *WebSocketHub
 	apiKey         string
 
-	osUpdatesMu    sync.RWMutex
-	osUpdatesCache map[string]json.RawMessage
+	osUpdatesMu      sync.RWMutex
+	osUpdatesCache   map[string]json.RawMessage
+	osUpdateActions  map[string]osUpdateActionState
+	applyWaitTimeout time.Duration
 
 	policyAlertMu   sync.Mutex
 	policyAlertSeen map[string]time.Time
@@ -43,13 +53,15 @@ type FleetServer struct {
 
 func NewFleetServer(manager *fleet.Manager, server *Server, responseServer *ResponseServer, wsHub *WebSocketHub, apiKey string) *FleetServer {
 	return &FleetServer{
-		manager:         manager,
-		server:          server,
-		responseServer:  responseServer,
-		wsHub:           wsHub,
-		apiKey:          apiKey,
-		osUpdatesCache:  make(map[string]json.RawMessage),
-		policyAlertSeen: make(map[string]time.Time),
+		manager:          manager,
+		server:           server,
+		responseServer:   responseServer,
+		wsHub:            wsHub,
+		apiKey:           apiKey,
+		osUpdatesCache:   make(map[string]json.RawMessage),
+		osUpdateActions:  make(map[string]osUpdateActionState),
+		applyWaitTimeout: 20 * time.Second,
+		policyAlertSeen:  make(map[string]time.Time),
 	}
 }
 
@@ -99,6 +111,7 @@ func (fs *FleetServer) SetupRoutes(api *gin.RouterGroup) {
 	api.POST("/agents/:host_id/services/control", fs.ControlAgentService)
 	api.GET("/agents/:host_id/updates", fs.CheckAgentOSUpdates)
 	api.POST("/agents/:host_id/updates/apply", fs.ApplyAgentOSUpdates)
+	api.GET("/agents/:host_id/updates/actions/:action_id", fs.GetAgentOSUpdateAction)
 	api.POST("/agents/:host_id/power", fs.ControlAgentPower)
 
 	// STUI Trust Profiles
@@ -775,17 +788,47 @@ func (fs *FleetServer) DispatchQueuedJobsForHost(hostID string) {
 	}
 }
 
-// HandleActionResult updates deployment jobs when an agent reports an ActionResult.
+// HandleActionResult updates deployment jobs and OS update action tracking when an agent reports an ActionResult.
 func (fs *FleetServer) HandleActionResult(res *pb.ActionResult) {
-	if fs == nil || fs.manager == nil || res == nil || res.ActionId == "" {
+	if fs == nil || res == nil || res.ActionId == "" {
 		return
 	}
 	msg := res.ErrorMessage
 	if msg == "" && len(res.Result) > 0 {
 		msg = string(res.Result)
 	}
-	if job, ok := fs.manager.RecordActionResult(res.ActionId, res.Success, msg); ok {
-		fs.broadcastJobUpdate(job)
+	if fs.manager != nil {
+		if job, ok := fs.manager.RecordActionResult(res.ActionId, res.Success, msg); ok {
+			fs.broadcastJobUpdate(job)
+		}
+	}
+
+	fs.osUpdatesMu.Lock()
+	state, tracked := fs.osUpdateActions[res.ActionId]
+	if tracked {
+		if res.Success {
+			state.Status = "completed"
+		} else {
+			state.Status = "failed"
+		}
+		state.Message = extractActionResultMessage(res.Result, msg)
+		if !res.Success && res.ErrorMessage != "" {
+			state.Message = res.ErrorMessage
+		}
+		state.UpdatedAt = time.Now().Unix()
+		fs.osUpdateActions[res.ActionId] = state
+		delete(fs.osUpdatesCache, state.HostID)
+	}
+	fs.osUpdatesMu.Unlock()
+
+	if tracked && fs.wsHub != nil {
+		fs.wsHub.BroadcastEvent(map[string]interface{}{
+			"kind":      "os_updates_updated",
+			"host_id":   state.HostID,
+			"action_id": res.ActionId,
+			"success":   res.Success,
+			"message":   state.Message,
+		})
 	}
 }
 
@@ -997,14 +1040,96 @@ func (fs *FleetServer) ApplyAgentOSUpdates(c *gin.Context) {
 		return
 	}
 	actionID := fmt.Sprintf("updapply_%d", time.Now().UnixNano())
+	nowUnix := time.Now().Unix()
+	cutoff := nowUnix - 3600
+	fs.osUpdatesMu.Lock()
+	for id, st := range fs.osUpdateActions {
+		if st.UpdatedAt < cutoff {
+			delete(fs.osUpdateActions, id)
+		}
+	}
+	fs.osUpdateActions[actionID] = osUpdateActionState{
+		HostID:    hostID,
+		ActionID:  actionID,
+		Status:    "sent",
+		Message:   "Applying OS updates on endpoint",
+		UpdatedAt: nowUnix,
+	}
+	fs.osUpdatesMu.Unlock()
+
 	params := actionDispatchParams{
 		TargetID:   hostID,
 		TargetType: "host",
 		AlertID:    "updates",
 		Packages:   req.Packages,
 	}
-	status, msg := fs.responseServer.dispatchConfirmedAndWait(c.Request.Context(), actionID, hostID, "apply_os_updates", params, "Apply OS updates from dashboard", 20*time.Second)
-	c.JSON(http.StatusOK, gin.H{"status": status, "message": msg, "action_id": actionID})
+	waitTimeout := fs.applyWaitTimeout
+	if waitTimeout <= 0 {
+		waitTimeout = 20 * time.Second
+	}
+	status, msg := fs.responseServer.dispatchConfirmedAndWait(c.Request.Context(), actionID, hostID, "apply_os_updates", params, "Apply OS updates from dashboard", waitTimeout)
+
+	fs.osUpdatesMu.Lock()
+	fs.osUpdateActions[actionID] = osUpdateActionState{
+		HostID:    hostID,
+		ActionID:  actionID,
+		Status:    status,
+		Message:   msg,
+		UpdatedAt: time.Now().Unix(),
+	}
+	if status == "completed" {
+		delete(fs.osUpdatesCache, hostID)
+	}
+	fs.osUpdatesMu.Unlock()
+
+	code := http.StatusOK
+	if status == "no_agent" {
+		code = http.StatusConflict
+	} else if status == "failed" || status == "disabled" {
+		code = http.StatusBadGateway
+	}
+	resp := gin.H{"status": status, "message": msg, "action_id": actionID}
+	if code != http.StatusOK {
+		resp["error"] = msg
+	}
+	c.JSON(code, resp)
+}
+
+func (fs *FleetServer) GetAgentOSUpdateAction(c *gin.Context) {
+	hostID := c.Param("host_id")
+	actionID := c.Param("action_id")
+
+	fs.osUpdatesMu.RLock()
+	state, ok := fs.osUpdateActions[actionID]
+	fs.osUpdatesMu.RUnlock()
+	if ok && state.HostID == hostID {
+		c.JSON(http.StatusOK, gin.H{
+			"action_id": state.ActionID,
+			"host_id":   state.HostID,
+			"status":    state.Status,
+			"message":   state.Message,
+		})
+		return
+	}
+
+	if fs.responseServer != nil && fs.responseServer.responseMgr != nil {
+		rec, err := fs.responseServer.responseMgr.GetResponseAction(actionID)
+		if err == nil && rec.HostID == hostID {
+			msg := rec.ErrorMessage
+			if msg == "" {
+				msg = rec.Result
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"action_id": rec.ActionID,
+				"host_id":   rec.HostID,
+				"status":    rec.Status,
+				"message":   msg,
+			})
+			return
+		}
+	}
+
+	c.JSON(http.StatusNotFound, gin.H{"error": "OS update action not found"})
 }
 
 func (fs *FleetServer) ControlAgentPower(c *gin.Context) {

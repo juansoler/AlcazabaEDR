@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X, Cpu, Package, Wrench, ShieldCheck, Power, RefreshCw, Play, Square,
   RotateCw, Trash2, ArrowUpCircle, Download, AlertTriangle, CheckCircle2,
@@ -56,6 +56,16 @@ export function EndpointManageModal({
 
   // OS Updates
   const [updatesRep, setUpdatesRep] = useState<OSUpdatesReport | null>(null);
+  const [applyingUpdates, setApplyingUpdates] = useState(false);
+  const [applyLog, setApplyLog] = useState<{ status: 'running' | 'completed' | 'failed'; message: string } | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   // Posture & Live Query
   const [posture, setPosture] = useState<PostureReport | null>(null);
@@ -176,7 +186,8 @@ export function EndpointManageModal({
   const applyOSUpdates = async (packages: string[] = []) => {
     const scope = packages.length > 0 ? `${packages.length} actualización(es)` : 'todas las actualizaciones pendientes';
     if (!confirm(`¿Confirmar instalación de ${scope} en ${agent.hostname}?`)) return;
-    setLoading(true);
+    setApplyingUpdates(true);
+    setApplyLog({ status: 'running', message: 'Enviando orden de actualización al endpoint...' });
     try {
       const r = await apiFetch(`/agents/${agent.hostId}/updates/apply`, {
         method: 'POST',
@@ -184,13 +195,55 @@ export function EndpointManageModal({
         body: JSON.stringify({ packages, confirmed: true }),
       });
       const d = await r.json().catch(() => ({}));
-      if (r.ok) {
-        onNotify(d.message || 'Actualizaciones aplicadas / enviadas', 'success');
-      } else {
-        onNotify(d.error || 'Error aplicando parches', 'error');
+      if (!r.ok || d.status === 'failed' || d.status === 'no_agent' || d.status === 'disabled') {
+        const errMsg = d.message || d.error || 'Error aplicando parches';
+        setApplyLog({ status: 'failed', message: errMsg });
+        onNotify(errMsg, 'error');
+        return;
       }
+      if (d.status === 'completed') {
+        const okMsg = d.message || 'Actualizaciones aplicadas correctamente';
+        setApplyLog({ status: 'completed', message: okMsg });
+        onNotify('Actualizaciones aplicadas correctamente', 'success');
+        await fetchUpdates(true);
+        return;
+      }
+      if (d.status === 'sent' && d.action_id) {
+        setApplyLog({
+          status: 'running',
+          message: d.message || 'Instalación en curso en el endpoint. Esperando resultado...',
+        });
+        onNotify('Actualizaciones en curso en el endpoint...', 'info');
+        const deadline = Date.now() + 15 * 60 * 1000;
+        while (mountedRef.current && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 4000));
+          if (!mountedRef.current) return;
+          const pollRes = await apiFetch(`/agents/${agent.hostId}/updates/actions/${encodeURIComponent(d.action_id)}`);
+          if (!pollRes.ok) continue;
+          const pollData = await pollRes.json().catch(() => ({}));
+          if (pollData.status === 'completed') {
+            setApplyLog({ status: 'completed', message: pollData.message || 'Actualizaciones aplicadas correctamente' });
+            onNotify('Actualizaciones aplicadas correctamente', 'success');
+            await fetchUpdates(true);
+            return;
+          }
+          if (pollData.status === 'failed' || pollData.status === 'no_agent' || pollData.status === 'disabled') {
+            const errMsg = pollData.message || 'Error aplicando parches';
+            setApplyLog({ status: 'failed', message: errMsg });
+            onNotify(errMsg, 'error');
+            return;
+          }
+        }
+        if (mountedRef.current) {
+          setApplyLog({ status: 'failed', message: 'Tiempo de espera agotado esperando confirmación del endpoint.' });
+          onNotify('Tiempo de espera agotado al aplicar parches', 'warning');
+        }
+        return;
+      }
+      setApplyLog({ status: 'completed', message: d.message || 'Actualizaciones enviadas' });
+      onNotify(d.message || 'Actualizaciones enviadas', 'info');
     } finally {
-      setLoading(false);
+      if (mountedRef.current) setApplyingUpdates(false);
     }
   };
 
@@ -696,8 +749,8 @@ export function EndpointManageModal({
                 <div className="flex gap-2">
                   <button
                     onClick={() => fetchUpdates(true)}
-                    disabled={loading}
-                    className="px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 border border-slate-700 flex items-center gap-1.5"
+                    disabled={loading || applyingUpdates}
+                    className="px-3 py-2 rounded-lg text-xs font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 border border-slate-700 flex items-center gap-1.5"
                   >
                     <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
                     Buscar Parches
@@ -705,15 +758,41 @@ export function EndpointManageModal({
                   {(updatesRep?.count ?? 0) > 0 && (
                     <button
                       onClick={() => applyOSUpdates([])}
-                      disabled={loading}
-                      className="px-3 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5"
+                      disabled={loading || applyingUpdates}
+                      className="px-3 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white flex items-center gap-1.5"
                     >
-                      <Download className="w-3.5 h-3.5" />
-                      Aplicar Todos ({updatesRep?.count})
+                      <Download className={`w-3.5 h-3.5 ${applyingUpdates ? 'animate-bounce' : ''}`} />
+                      {applyingUpdates ? 'Aplicando...' : `Aplicar Todos (${updatesRep?.count})`}
                     </button>
                   )}
                 </div>
               </div>
+
+              {applyLog && (
+                <div
+                  className={`border rounded-lg p-3 text-xs space-y-1.5 ${
+                    applyLog.status === 'completed'
+                      ? 'bg-emerald-950/30 border-emerald-800 text-emerald-200'
+                      : applyLog.status === 'failed'
+                        ? 'bg-red-950/40 border-red-800 text-red-200'
+                        : 'bg-blue-950/30 border-blue-800 text-blue-200'
+                  }`}
+                >
+                  <div className="font-semibold flex items-center gap-1.5">
+                    {applyLog.status === 'completed' && <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />}
+                    {applyLog.status === 'failed' && <AlertTriangle className="w-3.5 h-3.5 text-red-400" />}
+                    {applyLog.status === 'running' && <RefreshCw className="w-3.5 h-3.5 text-blue-400 animate-spin" />}
+                    {applyLog.status === 'completed'
+                      ? 'Actualización completada'
+                      : applyLog.status === 'failed'
+                        ? 'Error al aplicar actualizaciones'
+                        : 'Aplicando actualizaciones...'}
+                  </div>
+                  <pre className="whitespace-pre-wrap break-words font-mono text-[11px] max-h-48 overflow-y-auto opacity-90">
+                    {applyLog.message}
+                  </pre>
+                </div>
+              )}
 
               {updatesRep?.error && (
                 <div className="bg-red-950/40 border border-red-800 rounded-lg p-3 text-xs text-red-300">{updatesRep.error}</div>
@@ -740,7 +819,8 @@ export function EndpointManageModal({
                         <td className="p-2.5 text-right">
                           <button
                             onClick={() => applyOSUpdates([u.id])}
-                            className="px-2 py-1 rounded bg-emerald-900/40 hover:bg-emerald-800/70 text-emerald-300"
+                            disabled={loading || applyingUpdates}
+                            className="px-2 py-1 rounded bg-emerald-900/40 hover:bg-emerald-800/70 disabled:opacity-50 text-emerald-300"
                           >
                             Instalar
                           </button>

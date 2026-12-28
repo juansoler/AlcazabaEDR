@@ -60,8 +60,15 @@ type ProcessInspectionResult struct {
 	StdinSocket  bool              `json:"stdin_socket,omitempty"`
 	StdoutSocket bool              `json:"stdout_socket,omitempty"`
 	StderrSocket bool              `json:"stderr_socket,omitempty"`
-	StdioSocket  bool              `json:"stdio_socket,omitempty"`
-	SHA256       string            `json:"sha256,omitempty"`
+	StdioSocket    bool   `json:"stdio_socket,omitempty"`
+	SHA256         string `json:"sha256,omitempty"`
+	SignedChecked  bool   `json:"signed_checked,omitempty"`
+	SignedValid    bool   `json:"signed_valid,omitempty"`
+	CatalogSigned  bool   `json:"catalog_signed,omitempty"`
+	Signer         string `json:"signer,omitempty"`
+	ProductName    string `json:"product_name,omitempty"`
+	FileVersion    string `json:"file_version,omitempty"`
+	SignatureError string `json:"signature_error,omitempty"`
 }
 
 // ContextScoreFactor explains one deterministic score adjustment.
@@ -336,9 +343,10 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 	}
 
 	lowerCmd := strings.ToLower(cmdline)
-	if strings.Contains(lowerCmd, "/dev/tcp/") || strings.Contains(lowerCmd, "/dev/udp/") ||
+	suspiciousCmd := strings.Contains(lowerCmd, "/dev/tcp/") || strings.Contains(lowerCmd, "/dev/udp/") ||
 		strings.Contains(lowerCmd, "bash -i") || strings.Contains(lowerCmd, "sh -i") ||
-		strings.Contains(lowerCmd, "nc -e") || strings.Contains(lowerCmd, "ncat -e") {
+		strings.Contains(lowerCmd, "nc -e") || strings.Contains(lowerCmd, "ncat -e")
+	if suspiciousCmd {
 		score += 25
 		factors = append(factors, ContextScoreFactor{
 			Name:   "suspicious_cmdline",
@@ -348,6 +356,7 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 	}
 
 	lowerPath := strings.ToLower(exePath)
+	normWinPath := strings.ReplaceAll(lowerPath, "/", `\`)
 	if deletedExe || strings.HasPrefix(lowerPath, "/tmp/") || strings.HasPrefix(lowerPath, "/dev/shm/") {
 		score += 20
 		factors = append(factors, ContextScoreFactor{
@@ -355,6 +364,40 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 			Delta:  +20,
 			Detail: "Ejecutable borrado en disco o ubicado en /tmp o /dev/shm",
 		})
+	}
+
+	ipMalicious := e.IPReputation != nil && e.IPReputation.Score >= enrichment.MaliciousScore
+	if e.ProcessInspect != nil && e.ProcessInspect.SignedChecked {
+		if !e.ProcessInspect.SignedValid {
+			score += 20
+			factors = append(factors, ContextScoreFactor{
+				Name:   "invalid_or_missing_signature",
+				Delta:  +20,
+				Detail: "El ejecutable no dispone de firma Authenticode o de catálogo válida",
+			})
+		} else if !stdioSocket && !suspiciousCmd && !ipMalicious {
+			inWinSystem := strings.Contains(normWinPath, `\windows\system32\`) ||
+				strings.Contains(normWinPath, `\windows\syswow64\`) ||
+				strings.Contains(normWinPath, `\windows\winsxs\`) ||
+				strings.Contains(normWinPath, `\windows\servicing\`)
+			inProgramFiles := strings.Contains(normWinPath, `\program files\`) ||
+				strings.Contains(normWinPath, `\program files (x86)\`)
+			if pb.IsMicrosoftSigner(e.ProcessInspect.Signer) && inWinSystem {
+				score -= 30
+				factors = append(factors, ContextScoreFactor{
+					Name:   "valid_microsoft_system_signature",
+					Delta:  -30,
+					Detail: fmt.Sprintf("Firma válida de Microsoft (%s) en ruta protegida del sistema", e.ProcessInspect.Signer),
+				})
+			} else if inProgramFiles {
+				score -= 15
+				factors = append(factors, ContextScoreFactor{
+					Name:   "valid_authenticode_signature",
+					Delta:  -15,
+					Detail: fmt.Sprintf("Firma digital válida (%s) en Program Files", e.ProcessInspect.Signer),
+				})
+			}
+		}
 	}
 
 	if e.IPReputation != nil {

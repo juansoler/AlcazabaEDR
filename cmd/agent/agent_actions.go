@@ -350,10 +350,13 @@ func executeAction(action *pb.Action) actionResult {
 		}
 		return actionResult{Success: true, Message: string(raw)}
 	case "apply_os_updates":
-		uCtx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		msg, err := sysmgmt.ApplyOSUpdates(uCtx, params.Packages)
 		if err != nil {
+			if msg != "" && !strings.Contains(err.Error(), msg) {
+				return actionFail("%v: %s", err, msg)
+			}
 			return actionFail("%v", err)
 		}
 		return actionOK("%s", msg)

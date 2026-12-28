@@ -29,10 +29,13 @@ var (
 )
 
 type cachedExeMeta struct {
-	sha256      string
-	signedValid bool
-	signer      string
-	checkedAt   time.Time
+	sha256        string
+	signedValid   bool
+	catalogSigned bool
+	signer        string
+	productName   string
+	fileVersion   string
+	checkedAt     time.Time
 }
 
 func getBehaviorMonitor() *collectors.BehaviorMonitor {
@@ -302,10 +305,13 @@ func lookupExeMeta(exePath string) cachedExeMeta {
 	sha := computeFileSHA256(exePath)
 	sig := trust.VerifyFileSignature(exePath)
 	meta := cachedExeMeta{
-		sha256:      sha,
-		signedValid: sig.Valid,
-		signer:      sig.Publisher,
-		checkedAt:   time.Now(),
+		sha256:        sha,
+		signedValid:   sig.Valid,
+		catalogSigned: sig.CatalogSigned,
+		signer:        sig.Publisher,
+		productName:   sig.ProductName,
+		fileVersion:   sig.FileVersion,
+		checkedAt:     time.Now(),
 	}
 	sigCacheMu.Lock()
 	if len(sigCache) > 2048 {

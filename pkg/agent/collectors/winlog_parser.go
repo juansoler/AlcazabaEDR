@@ -149,8 +149,10 @@ func parseSysmonNetworkConnect(fields map[string]string, ts int64) *NetworkData 
 
 func parseSysmonFileCreate(fields map[string]string, ts int64) *HashData {
 	return &HashData{
-		FilePath:  fields["TargetFilename"],
-		Timestamp: ts,
+		FilePath:     fields["TargetFilename"],
+		Timestamp:    ts,
+		CreatorImage: fields["Image"],
+		CreatorPID:   parsePIDString(fields["ProcessId"]),
 	}
 }
 

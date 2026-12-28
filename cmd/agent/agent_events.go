@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -85,16 +86,42 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			}},
 		}, true
 	case *collectors.HashData:
+		sha := d.SHA256
+		procField := ""
+		pid := int32(d.CreatorPID)
+		meta := common.FileDropMetadata{
+			CreatorImage: d.CreatorImage,
+			CreatorPID:   d.CreatorPID,
+		}
+		if runtime.GOOS == "windows" && d.FilePath != "" && collectors.IsInterestingFile(filepath.Base(d.FilePath)) {
+			exeMeta := lookupExeMeta(d.FilePath)
+			if sha == "" {
+				sha = exeMeta.sha256
+			}
+			meta.SigChecked = true
+			meta.SignedValid = exeMeta.signedValid
+			meta.CatalogSigned = exeMeta.catalogSigned
+			meta.Signer = exeMeta.signer
+			meta.ProductName = exeMeta.productName
+			meta.FileVersion = exeMeta.fileVersion
+		}
+		if meta.SigChecked || meta.CreatorImage != "" || meta.CreatorPID > 0 {
+			if encoded, err := common.EncodeFileDropMetadata(meta); err == nil {
+				procField = encoded
+			}
+		}
 		return &pb.Event{
 			EventId:   eventID("hash"),
 			HostId:    hostID,
 			EventType: pb.EventType_EVENT_TYPE_HASH,
 			Timestamp: now,
 			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
-				FilePath:  d.FilePath,
-				Sha256:    d.SHA256,
-				FileSize:  d.FileSize,
-				Timestamp: d.Timestamp,
+				FilePath:    d.FilePath,
+				Sha256:      sha,
+				FileSize:    d.FileSize,
+				ProcessName: procField,
+				Pid:         pid,
+				Timestamp:   d.Timestamp,
 			}},
 		}, true
 	case *collectors.DNSQueryData:

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -193,5 +194,109 @@ func TestFleetAPI_PackageUploadDownloadAndGuards(t *testing.T) {
 		if w.Code != http.StatusBadRequest {
 			t.Errorf("%s without confirmed=true expected 400, got %d", tc.path, w.Code)
 		}
+	}
+}
+
+func TestFleetAPI_OSUpdatesApplyStatusAndCacheInvalidation(t *testing.T) {
+	router, fs, _, sm := newTestFleetRouter(t)
+	fs.applyWaitTimeout = 80 * time.Millisecond
+
+	streamH1 := &fakeAgentStream{}
+	sm.RegisterStream("h1", streamH1)
+
+	// Seed cached updates report
+	fs.osUpdatesMu.Lock()
+	fs.osUpdatesCache["h1"] = json.RawMessage(`{"count":2,"updates":[{"id":"docker-ce"}]}`)
+	fs.osUpdatesMu.Unlock()
+
+	// 1. Completed apply returns 200 and invalidates cache
+	go func() {
+		for i := 0; i < 50; i++ {
+			if len(streamH1.sent) >= 1 {
+				fs.responseServer.HandleActionResult(&pb.ActionResult{
+					ActionId: streamH1.sent[0].ActionId,
+					Success:  true,
+					Result:   []byte(`{"message":"upgraded 2 packages"}`),
+				})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	w := httptest.NewRecorder()
+	req := httptest.NewRequest("POST", "/api/v1/agents/h1/updates/apply", strings.NewReader(`{"packages":[],"confirmed":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"completed"`) {
+		t.Fatalf("expected 200 completed, got %d %s", w.Code, w.Body.String())
+	}
+	fs.osUpdatesMu.RLock()
+	_, stillCached := fs.osUpdatesCache["h1"]
+	fs.osUpdatesMu.RUnlock()
+	if stillCached {
+		t.Fatalf("expected osUpdatesCache invalidated after completed apply")
+	}
+
+	// 2. Failed apply returns 502 with error field
+	go func() {
+		for i := 0; i < 50; i++ {
+			if len(streamH1.sent) >= 2 {
+				fs.responseServer.HandleActionResult(&pb.ActionResult{
+					ActionId:     streamH1.sent[1].ActionId,
+					Success:      false,
+					ErrorMessage: "apt-get failed: exit status 100",
+				})
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/v1/agents/h1/updates/apply", strings.NewReader(`{"packages":["docker-ce"],"confirmed":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusBadGateway || !strings.Contains(w.Body.String(), `"status":"failed"`) || !strings.Contains(w.Body.String(), `"error":"apt-get failed: exit status 100"`) {
+		t.Fatalf("expected 502 failed with error, got %d %s", w.Code, w.Body.String())
+	}
+
+	// 3. Async apply times out as sent, then HandleActionResult updates status endpoint and invalidates cache
+	fs.osUpdatesMu.Lock()
+	fs.osUpdatesCache["h1"] = json.RawMessage(`{"count":1,"updates":[{"id":"netbird"}]}`)
+	fs.osUpdatesMu.Unlock()
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest("POST", "/api/v1/agents/h1/updates/apply", strings.NewReader(`{"packages":["netbird"],"confirmed":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"sent"`) {
+		t.Fatalf("expected 200 sent on timeout, got %d %s", w.Code, w.Body.String())
+	}
+	var asyncResp struct {
+		ActionID string `json:"action_id"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &asyncResp)
+	if asyncResp.ActionID == "" {
+		t.Fatalf("expected action_id in response")
+	}
+
+	fs.HandleActionResult(&pb.ActionResult{
+		ActionId: asyncResp.ActionID,
+		Success:  true,
+		Result:   []byte(`netbird upgraded`),
+	})
+
+	w = httptest.NewRecorder()
+	req = httptest.NewRequest("GET", "/api/v1/agents/h1/updates/actions/"+asyncResp.ActionID, nil)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"status":"completed"`) {
+		t.Fatalf("expected 200 completed from action status endpoint, got %d %s", w.Code, w.Body.String())
+	}
+	fs.osUpdatesMu.RLock()
+	_, stillCached = fs.osUpdatesCache["h1"]
+	fs.osUpdatesMu.RUnlock()
+	if stillCached {
+		t.Fatalf("expected osUpdatesCache invalidated after async HandleActionResult")
 	}
 }

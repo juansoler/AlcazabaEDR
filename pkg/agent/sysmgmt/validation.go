@@ -27,6 +27,7 @@ var (
 	sha256Re      = regexp.MustCompile(`^[A-Fa-f0-9]{64}$`)
 	guidRe        = regexp.MustCompile(`^\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}$`)
 	guidFindRe    = regexp.MustCompile(`\{[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}\}`)
+	uuidBareRe    = regexp.MustCompile(`^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$`)
 	kbIDRe        = regexp.MustCompile(`^KB[0-9]{4,9}$`)
 )
 
@@ -151,6 +152,12 @@ func ExtractGUID(s string) string {
 // ValidateKBID checks that id is a valid Windows KB identifier (e.g. KB5034441).
 func ValidateKBID(id string) bool {
 	return kbIDRe.MatchString(strings.ToUpper(strings.TrimSpace(id)))
+}
+
+// ValidateWindowsUpdateID checks that id is either a KB identifier or a bare WUA UpdateID UUID.
+func ValidateWindowsUpdateID(id string) bool {
+	id = strings.TrimSpace(id)
+	return ValidateKBID(id) || uuidBareRe.MatchString(id)
 }
 
 // SanitizePowerMessage strips control characters and quotes and caps length at 200 chars.
