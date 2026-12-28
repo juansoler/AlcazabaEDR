@@ -59,6 +59,8 @@ type Options struct {
 	IsInMaintenanceWindow func(hostID, processPath string, ts time.Time) bool
 	// ShouldExclude optionally suppresses an alert when a controlled, scoped, non-expired exclusion matches.
 	ShouldExclude func(alert detection.Alert, ev *pipeline.NormalizedEvent) bool
+	// EvaluateVirtualPatch evaluates Layer-3 runtime virtual patch shields for an event.
+	EvaluateVirtualPatch func(hostID string, ev *pipeline.NormalizedEvent) []detection.Alert
 }
 
 // DefaultEventTimeout is the processing budget of one event.
@@ -260,6 +262,10 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 					Source:          "pipeline",
 				})
 			}
+		}
+
+		if !result.Duplicate && s.options.EvaluateVirtualPatch != nil {
+			alerts = append(alerts, s.options.EvaluateVirtualPatch(event.GetHostId(), result.Normalized)...)
 		}
 
 		if !result.Duplicate && s.ueba != nil {

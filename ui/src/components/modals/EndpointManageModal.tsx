@@ -8,10 +8,11 @@ import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid
 } from 'recharts';
 import type {
-  Agent, InstalledApp, LiveQueryResult, OSUpdatesReport, PendingActionRequest,
-  PostureReport, ResourceSample, ServiceInfo, SystemResources
+  Agent, AutoShieldResult, InstalledApp, LiveQueryResult, OSUpdatesReport,
+  PackageVulnerability, PendingActionRequest, PostureReport, ResourceSample,
+  ServiceInfo, SystemResources
 } from '@/lib/types';
-import { apiFetch } from '@/lib/api';
+import { apiFetch, autoShieldHostCVEs } from '@/lib/api';
 
 type TabID = 'resources' | 'apps' | 'services' | 'updates' | 'posture' | 'power';
 
@@ -47,7 +48,17 @@ export function EndpointManageModal({
   const [apps, setApps] = useState<InstalledApp[]>([]);
   const [appSearch, setAppSearch] = useState('');
   const [checkCVEs, setCheckCVEs] = useState(false);
-  const [vulnsCount, setVulnsCount] = useState(0);
+  const [vulns, setVulns] = useState<PackageVulnerability[]>([]);
+  const [onlyVulnerable, setOnlyVulnerable] = useState(false);
+  const [shieldingCVEs, setShieldingCVEs] = useState(false);
+  const [shieldSummary, setShieldSummary] = useState<AutoShieldResult | null>(null);
+  const [activeSwOp, setActiveSwOp] = useState<{ pkg: string; op: string } | null>(null);
+  const [swOpLog, setSwOpLog] = useState<{
+    status: 'running' | 'completed' | 'failed';
+    title: string;
+    message: string;
+    output?: string;
+  } | null>(null);
   const [adhocPkg, setAdhocPkg] = useState({ name: '', pkgId: '', provider: 'auto', version: '' });
 
   // Services
@@ -96,7 +107,7 @@ export function EndpointManageModal({
       const d = await r.json().catch(() => ({}));
       if (r.ok && Array.isArray(d.packages)) {
         setApps(d.packages);
-        setVulnsCount(Array.isArray(d.vulnerabilities) ? d.vulnerabilities.length : 0);
+        setVulns(Array.isArray(d.vulnerabilities) ? d.vulnerabilities : []);
       } else if (d.error) {
         onNotify(d.error, 'error');
       }
@@ -142,9 +153,50 @@ export function EndpointManageModal({
     if (tab === 'updates' && !updatesRep) fetchUpdates(false);
   }, [tab, apps.length, services.length, updatesRep, fetchResources, fetchInventory, fetchServices, fetchUpdates]);
 
+  const mapSourceToProvider = (source?: string): string => {
+    switch ((source || '').toLowerCase()) {
+      case 'dpkg': return 'apt';
+      case 'snap': return 'snap';
+      case 'apk': return 'apk';
+      case 'rpm': return 'dnf';
+      default: return 'auto';
+    }
+  };
+
+  const handleAutoShield = async (pkgNames?: string[]) => {
+    const label = pkgNames && pkgNames.length === 1
+      ? pkgNames[0]
+      : `${vulns.length} paquete(s) vulnerable(s)`;
+    setShieldingCVEs(true);
+    try {
+      const res: AutoShieldResult = await autoShieldHostCVEs(agent.hostId, {
+        packages: pkgNames,
+        mode: 'enforce',
+        vulnerabilities: vulns,
+      });
+      setShieldSummary(res);
+      onNotify(
+        `Blindados ${res.shielded_packages} paquete(s) (${res.created_rules} escudo(s) creados, ${res.activated_builtins} integrado(s) activados) para ${label}`,
+        'success'
+      );
+    } catch (e) {
+      onNotify(e instanceof Error ? e.message : 'Error generando escudos CVE', 'error');
+    } finally {
+      setShieldingCVEs(false);
+    }
+  };
+
   const runSoftwareOp = async (op: 'install' | 'update' | 'uninstall', payload: Record<string, unknown>, label: string) => {
-    if (!confirm(`¿Confirmar ${op.toUpperCase()} de "${label}" en ${agent.hostname}?`)) return;
+    const opVerb = op === 'update' ? 'ACTUALIZAR' : op === 'install' ? 'INSTALAR' : 'DESINSTALAR';
+    const opIng = op === 'update' ? 'Actualizando' : op === 'install' ? 'Instalando' : 'Desinstalando';
+    if (!confirm(`¿Confirmar ${opVerb} "${label}" en ${agent.hostname}?`)) return;
     setLoading(true);
+    setActiveSwOp({ pkg: label, op });
+    setSwOpLog({
+      status: 'running',
+      title: `${opIng} ${label}...`,
+      message: `Enviando orden (${String(payload.provider || 'auto')}) al endpoint ${agent.hostname}...`,
+    });
     try {
       const r = await apiFetch(`/agents/${agent.hostId}/software/${op}`, {
         method: 'POST',
@@ -152,13 +204,83 @@ export function EndpointManageModal({
         body: JSON.stringify({ ...payload, confirmed: true }),
       });
       const d = await r.json().catch(() => ({}));
-      if (r.ok) {
-        onNotify(`Trabajo de ${op} enviado (${d.status || 'ok'})`, 'success');
-      } else {
-        onNotify(d.error || `Error en ${op}`, 'error');
+      if (!r.ok || !d.job?.id) {
+        const errMsg = d.error || d.message || `Error en ${op}`;
+        setSwOpLog({ status: 'failed', title: `Error al ${opVerb.toLowerCase()} ${label}`, message: errMsg });
+        onNotify(errMsg, 'error');
+        return;
+      }
+
+      const jobId = d.job.id as string;
+      const initialTarget = d.job.targets?.[agent.hostId];
+      if (initialTarget?.status === 'queued') {
+        setSwOpLog({
+          status: 'running',
+          title: `Trabajo en cola: ${label}`,
+          message: 'El agente no tiene conexión stream activa; se ejecutará cuando reconecte.',
+        });
+        onNotify(`Trabajo de ${op} en cola para ${label}`, 'warning');
+        return;
+      }
+
+      onNotify(`${opIng} ${label} en ${agent.hostname}...`, 'info');
+      const deadline = Date.now() + 3 * 60 * 1000;
+      while (mountedRef.current && Date.now() < deadline) {
+        await new Promise(resolve => setTimeout(resolve, 2500));
+        if (!mountedRef.current) return;
+        const jobRes = await apiFetch(`/fleet/jobs/${encodeURIComponent(jobId)}`);
+        if (!jobRes.ok) continue;
+        const jobData = await jobRes.json().catch(() => ({}));
+        const target = jobData.job?.targets?.[agent.hostId];
+        if (!target) continue;
+        if (target.status === 'completed' || target.status === 'failed') {
+          let parsedOut = '';
+          let summary = target.message || (target.status === 'completed' ? 'Completado' : 'Falló en el endpoint');
+          try {
+            const sr = JSON.parse(target.output || target.message || '{}');
+            if (typeof sr === 'object' && sr !== null) {
+              const exitInfo = sr.exit_code !== undefined ? `exit=${sr.exit_code}` : '';
+              const durInfo = sr.duration_ms !== undefined ? `${(sr.duration_ms / 1000).toFixed(1)}s` : '';
+              const provInfo = sr.provider ? `${sr.provider}` : '';
+              summary = [provInfo, exitInfo, durInfo].filter(Boolean).join(' · ') || summary;
+              parsedOut = sr.output || '';
+            }
+          } catch {
+            parsedOut = target.output || '';
+          }
+          if (target.status === 'completed') {
+            setSwOpLog({
+              status: 'completed',
+              title: `${label}: ${op === 'update' ? 'actualización completada' : op === 'install' ? 'instalación completada' : 'desinstalación completada'}`,
+              message: summary,
+              output: parsedOut,
+            });
+            onNotify(`${label}: ${op} completado`, 'success');
+            await fetchInventory(checkCVEs);
+          } else {
+            setSwOpLog({
+              status: 'failed',
+              title: `${label}: error en ${op}`,
+              message: summary,
+              output: parsedOut,
+            });
+            onNotify(`${label}: error en ${op}`, 'error');
+          }
+          return;
+        }
+      }
+      if (mountedRef.current) {
+        setSwOpLog({
+          status: 'failed',
+          title: `${label}: tiempo de espera agotado`,
+          message: 'El endpoint no respondió dentro de 3 minutos. Revisa el estado del trabajo en Gestión de Apps.',
+        });
       }
     } finally {
-      setLoading(false);
+      if (mountedRef.current) {
+        setLoading(false);
+        setActiveSwOp(null);
+      }
     }
   };
 
@@ -314,11 +436,21 @@ export function EndpointManageModal({
     'Disco I/O': s.disk_io_percent ?? 0,
   }));
 
-  const filteredApps = apps.filter(a =>
-    !appSearch.trim() ||
-    a.name.toLowerCase().includes(appSearch.toLowerCase()) ||
-    (a.publisher || '').toLowerCase().includes(appSearch.toLowerCase())
-  );
+  const vulnByPkg = new Map<string, PackageVulnerability>();
+  let totalCVECount = 0;
+  for (const v of vulns) {
+    vulnByPkg.set(v.package.toLowerCase(), v);
+    totalCVECount += v.vuln_ids?.length || 0;
+  }
+
+  const filteredApps = apps.filter(a => {
+    if (onlyVulnerable && !vulnByPkg.has(a.name.toLowerCase())) return false;
+    return (
+      !appSearch.trim() ||
+      a.name.toLowerCase().includes(appSearch.toLowerCase()) ||
+      (a.publisher || '').toLowerCase().includes(appSearch.toLowerCase())
+    );
+  });
 
   const filteredServices = services.filter(s =>
     !svcSearch.trim() ||
@@ -564,10 +696,90 @@ export function EndpointManageModal({
                 </div>
               </div>
 
-              {vulnsCount > 0 && (
-                <div className="bg-red-950/40 border border-red-700/60 rounded-lg p-3 text-xs text-red-300 flex items-center gap-2">
-                  <AlertTriangle className="w-4 h-4" />
-                  Se detectaron {vulnsCount} vulnerabilidad(es) CVE conocidas en el software de este equipo.
+              {vulns.length > 0 && (
+                <div className="bg-red-950/40 border border-red-700/60 rounded-xl p-3.5 text-xs text-red-200 flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                    <span>
+                      Se detectaron <strong>{vulns.length}</strong> paquete(s) con <strong>{totalCVECount}</strong> vulnerabilidad(es) CVE conocidas en este equipo.
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button
+                      onClick={() => setOnlyVulnerable(v => !v)}
+                      className={`px-2.5 py-1.5 rounded-lg border text-xs font-medium ${
+                        onlyVulnerable
+                          ? 'bg-red-600 text-white border-red-500'
+                          : 'bg-slate-900/70 text-red-200 border-red-700/60 hover:bg-red-900/40'
+                      }`}
+                    >
+                      {onlyVulnerable ? 'Mostrando vulnerables' : `Solo vulnerables (${vulns.length})`}
+                    </button>
+                    <button
+                      onClick={() => handleAutoShield()}
+                      disabled={shieldingCVEs}
+                      className="px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      {shieldingCVEs ? 'Blindando...' : 'Blindar todos con Escudo Virtual'}
+                    </button>
+                    <button
+                      onClick={() => setTab('updates')}
+                      className="px-2.5 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-medium inline-flex items-center gap-1.5"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Parchear vía SO
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {shieldSummary && (
+                <div className="bg-emerald-950/40 border border-emerald-700/60 rounded-xl p-3 text-xs text-emerald-200 flex items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="font-semibold flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                      Escudo Virtual aplicado: {shieldSummary.shielded_packages} paquete(s) blindados ({shieldSummary.created_rules} regla(s) creadas, {shieldSummary.activated_builtins} integrada(s) activadas)
+                    </div>
+                    {shieldSummary.library_advisories > 0 && (
+                      <div className="text-emerald-300/80">
+                        {shieldSummary.library_advisories} librería(s)/componente(s) base protegidos con guardia compensatoria anti post-explotación. Se recomienda aplicar parches oficiales del SO cuando estén disponibles.
+                      </div>
+                    )}
+                  </div>
+                  <button onClick={() => setShieldSummary(null)} className="text-emerald-400 hover:text-white shrink-0">
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              )}
+
+              {swOpLog && (
+                <div className={`rounded-xl p-3.5 border text-xs space-y-2 ${
+                  swOpLog.status === 'running'
+                    ? 'bg-blue-950/40 border-blue-700/60 text-blue-200'
+                    : swOpLog.status === 'completed'
+                    ? 'bg-emerald-950/40 border-emerald-700/60 text-emerald-200'
+                    : 'bg-red-950/40 border-red-700/60 text-red-200'
+                }`}>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold">
+                      {swOpLog.status === 'running' && <RefreshCw className="w-4 h-4 animate-spin text-blue-400" />}
+                      {swOpLog.status === 'completed' && <CheckCircle2 className="w-4 h-4 text-emerald-400" />}
+                      {swOpLog.status === 'failed' && <AlertTriangle className="w-4 h-4 text-red-400" />}
+                      <span>{swOpLog.title}</span>
+                      <span className="font-normal opacity-80">— {swOpLog.message}</span>
+                    </div>
+                    {swOpLog.status !== 'running' && (
+                      <button onClick={() => setSwOpLog(null)} className="opacity-70 hover:opacity-100">
+                        <X className="w-4 h-4" />
+                      </button>
+                    )}
+                  </div>
+                  {swOpLog.output && (
+                    <pre className="bg-slate-950/80 border border-slate-800 rounded-lg p-2.5 text-[11px] font-mono text-slate-300 max-h-40 overflow-y-auto whitespace-pre-wrap">
+                      {swOpLog.output}
+                    </pre>
+                  )}
                 </div>
               )}
 
@@ -619,22 +831,53 @@ export function EndpointManageModal({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-800/70">
-                    {filteredApps.slice(0, 200).map((app, idx) => (
-                      <tr key={`${app.name}-${app.version}-${idx}`} className="hover:bg-slate-900/60">
-                        <td className="p-2.5 font-medium text-white">{app.name}</td>
+                    {filteredApps.slice(0, 200).map((app, idx) => {
+                      const pkgVuln = vulnByPkg.get(app.name.toLowerCase());
+                      const isUpdating = activeSwOp?.pkg === app.name && activeSwOp?.op === 'update';
+                      const provider = mapSourceToProvider(app.source);
+                      return (
+                      <tr key={`${app.name}-${app.version}-${idx}`} className={`hover:bg-slate-900/60 ${pkgVuln ? 'bg-red-950/10' : ''}`}>
+                        <td className="p-2.5">
+                          <div className="font-medium text-white">{app.name}</div>
+                          {pkgVuln && (
+                            <div className="flex flex-wrap gap-1 mt-1">
+                              {pkgVuln.vuln_ids.slice(0, 3).map(id => (
+                                <span key={id} className="px-1.5 py-0.5 text-[10px] font-mono rounded bg-red-500/20 text-red-300 border border-red-500/30">
+                                  {id}
+                                </span>
+                              ))}
+                              {pkgVuln.vuln_ids.length > 3 && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-slate-800 text-slate-400">
+                                  +{pkgVuln.vuln_ids.length - 3} más
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
                         <td className="p-2.5 font-mono text-slate-300">{app.version || '-'}</td>
                         <td className="p-2.5 text-slate-400 truncate max-w-[180px]">{app.publisher || '-'}</td>
                         <td className="p-2.5 text-slate-400">{app.source || app.ecosystem}</td>
                         <td className="p-2.5 text-right space-x-1.5 whitespace-nowrap">
+                          {pkgVuln && (
+                            <button
+                              onClick={() => handleAutoShield([app.name])}
+                              disabled={shieldingCVEs}
+                              className="px-2 py-1 rounded bg-emerald-900/40 hover:bg-emerald-800/70 text-emerald-300 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <ShieldCheck className="w-3 h-3" /> Blindar
+                            </button>
+                          )}
                           <button
                             onClick={() => runSoftwareOp('update', {
                               package_name: app.name,
                               pkg_identifier: app.package_id || app.name,
-                              provider: 'auto',
+                              provider,
                             }, app.name)}
-                            className="px-2 py-1 rounded bg-blue-900/40 hover:bg-blue-800/70 text-blue-300 inline-flex items-center gap-1"
+                            disabled={loading}
+                            className="px-2 py-1 rounded bg-blue-900/40 hover:bg-blue-800/70 text-blue-300 inline-flex items-center gap-1 disabled:opacity-50"
                           >
-                            <ArrowUpCircle className="w-3 h-3" /> Actualizar
+                            {isUpdating ? <RefreshCw className="w-3 h-3 animate-spin" /> : <ArrowUpCircle className="w-3 h-3" />}
+                            {isUpdating ? 'Actualizando...' : 'Actualizar'}
                           </button>
                           <button
                             onClick={() => runSoftwareOp('uninstall', {
@@ -642,15 +885,17 @@ export function EndpointManageModal({
                               pkg_identifier: app.package_id || app.name,
                               product_code: app.product_code,
                               uninstall_string: app.quiet_uninstall_string || app.uninstall_string,
-                              provider: 'auto',
+                              provider,
                             }, app.name)}
-                            className="px-2 py-1 rounded bg-red-900/40 hover:bg-red-800/70 text-red-300 inline-flex items-center gap-1"
+                            disabled={loading}
+                            className="px-2 py-1 rounded bg-red-900/40 hover:bg-red-800/70 text-red-300 inline-flex items-center gap-1 disabled:opacity-50"
                           >
                             <Trash2 className="w-3 h-3" /> Desinstalar
                           </button>
                         </td>
                       </tr>
-                    ))}
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

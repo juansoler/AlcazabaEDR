@@ -11,6 +11,7 @@ import (
 
 	"sentinel/pkg/agent/posture"
 	"sentinel/pkg/common"
+	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/fleet"
 	"sentinel/pkg/server/vpatch"
 )
@@ -125,5 +126,60 @@ func TestVPatchAPI_EndToEnd(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &expResp)
 	if expResp.TotalFindings == 0 {
 		t.Fatalf("expected apache2 exposure finding, got %+v", expResp)
+	}
+}
+
+func TestAutoShieldAPI_EndToEnd(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+
+	mgr := vpatch.NewManager(dir)
+	kev := vpatch.NewKEVClient(dir, "", nil)
+	fleetMgr := fleet.NewManager(dir)
+	_ = fleetMgr.SetInventory(fleet.CachedInventory{
+		HostID:   "debian13-127215c440dc",
+		Hostname: "debian13",
+		OS:       "linux",
+		Packages: []posture.PackageInfo{
+			{Name: "7zip", Version: "25.01+dfsg-1~deb13u2", Ecosystem: "Debian", Source: "dpkg"},
+			{Name: "accountsservice", Version: "23.13.9-7", Ecosystem: "Debian", Source: "dpkg"},
+			{Name: "libssl3t64", Version: "3.5.0-1", Ecosystem: "Debian", Source: "dpkg"},
+		},
+		Vulnerabilities: []enrichment.PackageVulnerability{
+			{Package: "7zip", Version: "25.01+dfsg-1~deb13u2", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-0411"}},
+			{Package: "accountsservice", Version: "23.13.9-7", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-9001"}},
+			{Package: "libssl3t64", Version: "3.5.0-1", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-1111"}},
+		},
+	})
+
+	vs := NewVPatchServer(mgr, kev, fleetMgr, NewAgentStreamManager(), nil)
+	router := gin.New()
+	api := router.Group("/api/v1")
+	vs.SetupRoutes(api)
+
+	body, _ := json.Marshal(map[string]interface{}{"mode": "enforce"})
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodPost, "/api/v1/vpatch/auto-shield/debian13-127215c440dc", bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("POST /auto-shield returned %d: %s", w.Code, w.Body.String())
+	}
+	var shieldResp vpatch.AutoShieldResult
+	if err := json.Unmarshal(w.Body.Bytes(), &shieldResp); err != nil {
+		t.Fatalf("decode auto-shield response failed: %v", err)
+	}
+	if shieldResp.ShieldedPackages != 3 || shieldResp.CreatedRules != 3 {
+		t.Fatalf("expected 3 shielded packages and 3 rules, got %+v", shieldResp)
+	}
+
+	// Verify exposure report now shows 0 exposed.
+	w = httptest.NewRecorder()
+	req, _ = http.NewRequest(http.MethodGet, "/api/v1/vpatch/exposure", nil)
+	router.ServeHTTP(w, req)
+	var expResp vpatch.ExposureReport
+	_ = json.Unmarshal(w.Body.Bytes(), &expResp)
+	if expResp.TotalExposed != 0 || expResp.TotalShielded < 3 {
+		t.Fatalf("expected 0 exposed and >=3 shielded after auto-shield, got %+v", expResp)
 	}
 }

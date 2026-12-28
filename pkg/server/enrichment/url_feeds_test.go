@@ -367,7 +367,7 @@ func TestURLFeedManager_URLhausAPIv1JSONAndAuthKey(t *testing.T) {
 			body := `{
 				"query_status": "ok",
 				"urls": [
-					{"id": "101", "url": "https://active-malware.example/drop.exe", "url_status": "online", "threat": "malware_download"},
+					{"id": 101, "url": "https://active-malware.example/drop.exe", "url_status": "online", "threat": "malware_download"},
 					{"id": "102", "url": "https://dead-malware.example/old.exe", "url_status": "offline", "threat": "malware_download"}
 				]
 			}`
@@ -404,8 +404,8 @@ func TestURLFeedManager_URLhausAPIv1JSONAndAuthKey(t *testing.T) {
 	if calls != 1 || seenAuthKey != "test-abusech-key" {
 		t.Fatalf("expected 1 call with Auth-Key header, got calls=%d key=%q", calls, seenAuthKey)
 	}
-	if ind, ok := mgr.MatchURL("https://active-malware.example/drop.exe"); !ok || ind.Source != "urlhaus" {
-		t.Fatalf("expected online URLhaus entry to match, got ok=%v ind=%+v", ok, ind)
+	if ind, ok := mgr.MatchURL("https://active-malware.example/drop.exe"); !ok || ind.Source != "urlhaus" || ind.ID != "101" {
+		t.Fatalf("expected online URLhaus entry (id=101) to match, got ok=%v ind=%+v", ok, ind)
 	}
 	if _, ok := mgr.MatchURL("https://dead-malware.example/old.exe"); ok {
 		t.Fatal("offline URLhaus entry must not be indexed")

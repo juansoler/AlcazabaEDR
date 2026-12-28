@@ -1070,3 +1070,34 @@ export interface VPatchTestResult {
   matched: boolean;
   matches?: VPatchTestMatch[];
 }
+
+export interface PackageVulnerability {
+  package: string;
+  version: string;
+  ecosystem: string;
+  vuln_ids: string[];
+}
+
+export interface AutoShieldItemResult {
+  package: string;
+  version: string;
+  cve_ids: string[];
+  rule_id: string;
+  rule_name: string;
+  action: 'activated_builtin' | 'created_custom' | 'updated_custom' | 'already_shielded' | string;
+  protection_type: 'waf_and_runtime' | 'network_and_runtime' | 'runtime_guard' | 'library_compensating_guard' | string;
+  note?: string;
+}
+
+export interface AutoShieldResult {
+  host_id: string;
+  total_packages: number;
+  total_cves: number;
+  shielded_packages: number;
+  created_rules: number;
+  activated_builtins: number;
+  updated_rules: number;
+  library_advisories: number;
+  pushed_agents: number;
+  items: AutoShieldItemResult[];
+}

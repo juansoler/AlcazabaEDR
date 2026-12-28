@@ -889,10 +889,10 @@ func (m *URLFeedManager) fetchURLhaus(ctx context.Context, feedURL string) ([]UR
 		var resp struct {
 			QueryStatus string `json:"query_status"`
 			URLs        []struct {
-				ID        string `json:"id"`
-				URL       string `json:"url"`
-				URLStatus string `json:"url_status"`
-				Threat    string `json:"threat"`
+				ID        json.RawMessage `json:"id"`
+				URL       string          `json:"url"`
+				URLStatus string          `json:"url_status"`
+				Threat    string          `json:"threat"`
 			} `json:"urls"`
 		}
 		if err := json.Unmarshal(trimmed, &resp); err != nil {
@@ -910,8 +910,12 @@ func (m *URLFeedManager) fetchURLhaus(ctx context.Context, feedURL string) ([]UR
 			if !ok {
 				continue
 			}
+			idStr := strings.Trim(strings.TrimSpace(string(entry.ID)), `"`)
+			if idStr == "null" {
+				idStr = ""
+			}
 			out = append(out, URLIndicator{
-				ID:         entry.ID,
+				ID:         idStr,
 				URL:        norm,
 				Domain:     host,
 				Source:     "urlhaus",

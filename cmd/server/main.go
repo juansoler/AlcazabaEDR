@@ -432,6 +432,8 @@ func main() {
 	uebaEngine := pipeline.NewUEBAEngine(pipeline.DefaultUEBAConfig(), "data", uebaStore)
 	server.uebaServer = NewUEBAServer(uebaEngine)
 
+	vpatchMgr := vpatch.NewManager("data")
+
 	alertService := detection.NewAlertService(alertSink{chClient: chClient}, wsAlertBroadcaster{hub: wsHub}, detection.DefaultAlertServiceOptions())
 	ingestService, err := ingest.New(eventPipeline, detectionEngine, alertService, eventWriter, ingest.Options{
 		EventTimeout:       cfg.EventTimeout,
@@ -440,6 +442,56 @@ func main() {
 		OnAlert:            onAlertFn,
 		SequenceCorrelator: pipeline.NewSequenceCorrelator(),
 		UEBA:               uebaEngine,
+		EvaluateVirtualPatch: func(hostID string, ev *pipeline.NormalizedEvent) []detection.Alert {
+			hits := vpatchMgr.EvaluateRuntimeEvent(hostID, ev)
+			if len(hits) == 0 {
+				return nil
+			}
+			out := make([]detection.Alert, 0, len(hits))
+			for _, hit := range hits {
+				actionTaken := "detected"
+				score := 75.0
+				if strings.EqualFold(hit.Rule.Mode, "enforce") && hit.Rule.RuntimeGuard != nil && hit.Rule.RuntimeGuard.AutoContain {
+					actionTaken = "contained"
+					score = 90.0
+				}
+				title := fmt.Sprintf("Escudo Virtual [%s]: %s", strings.ToUpper(actionTaken), hit.Rule.Name)
+				if hit.Rule.CVEID != "" {
+					title = fmt.Sprintf("Escudo %s [%s]: %s", hit.Rule.CVEID, strings.ToUpper(actionTaken), hit.Rule.Name)
+				}
+				out = append(out, detection.Alert{
+					ID:              fmt.Sprintf("vpatch_rt_%s_%s_%d", hit.Rule.ID, hostID, time.Now().UnixNano()),
+					RuleID:          "vpatch/" + hit.Rule.ID,
+					RuleTitle:       title,
+					Severity:        hit.Rule.Severity,
+					Description:     fmt.Sprintf("Guardia Runtime Virtual: %s (PID %d, cmd=%q).", hit.Reason, hit.PID, hit.CommandLine),
+					HostID:          hostID,
+					Timestamp:       time.Now(),
+					Category:        "virtual_patch",
+					Tags:            append([]string{"virtual_patch", "cve_shield", "runtime_guard"}, hit.Rule.MITRETags...),
+					Status:          "new",
+					Score:           score,
+					DetectionMethod: "virtual_patch",
+					DetectionType:   "cve_shield",
+					Engine:          "vpatch_runtime_guard",
+					EngineVersion:   "1",
+					Source:          "server_vpatch",
+					EventData: map[string]interface{}{
+						"rule_id":      hit.Rule.ID,
+						"cve_id":       hit.Rule.CVEID,
+						"rule_name":    hit.Rule.Name,
+						"layer":        "runtime_guard",
+						"action_taken": actionTaken,
+						"pid":          hit.PID,
+						"process_name": hit.ProcessName,
+						"parent_name":  hit.ParentName,
+						"command_line": hit.CommandLine,
+						"auto_contain": actionTaken == "contained",
+					},
+				})
+			}
+			return out
+		},
 		IsInMaintenanceWindow: func(hostID, processPath string, ts time.Time) bool {
 			if processPath == "host_summary" {
 				_, ok := maintenanceMgr.MatchActiveForHost(hostID, ts, 0, 0)
@@ -669,7 +721,6 @@ func main() {
 		}()
 	}
 
-	vpatchMgr := vpatch.NewManager("data")
 	kevClient := vpatch.NewKEVClient("data", "", nil)
 	vpatchServer := NewVPatchServer(vpatchMgr, kevClient, fleetMgr, streamManager, wsHub)
 	server.vpatchServer = vpatchServer

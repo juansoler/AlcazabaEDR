@@ -168,3 +168,44 @@ func TestEvaluateRuntimeEvent(t *testing.T) {
 		t.Fatalf("expected PrintNightmare runtime guard hit, got %+v", hits)
 	}
 }
+
+func TestAutoShieldHost_DebianMixedPackagesAndLibraries(t *testing.T) {
+	dir := t.TempDir()
+	mgr := NewManager(dir)
+	kev := NewKEVClient(dir, "", nil)
+
+	inv := fleet.CachedInventory{
+		HostID:   "debian13-abc123",
+		Hostname: "debian13",
+		OS:       "linux",
+		Vulnerabilities: []enrichment.PackageVulnerability{
+			{Package: "7zip", Version: "25.01+dfsg-1~deb13u2", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-0411"}},
+			{Package: "accountsservice", Version: "23.13.9-7", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-9001"}},
+			{Package: "openssh-server", Version: "1:9.6p1", Ecosystem: "Debian", VulnIDs: []string{"CVE-2024-6387"}},
+			{Package: "libssl3t64", Version: "3.5.0-1", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-1111"}},
+			{Package: "libc6", Version: "2.41-1", Ecosystem: "Debian", VulnIDs: []string{"DEBIAN-CVE-2025-2222"}},
+		},
+	}
+
+	res := mgr.AutoShieldHost(inv, AutoShieldRequest{HostID: inv.HostID, Mode: "enforce"})
+	if res.TotalPackages != 5 || res.ShieldedPackages != 5 {
+		t.Fatalf("expected all 5 packages shielded, got %+v", res)
+	}
+	if res.ActivatedBuiltins != 1 {
+		t.Fatalf("expected openssh-server to activate built-in regreSSHion rule, got %d", res.ActivatedBuiltins)
+	}
+	if res.LibraryAdvisories != 2 {
+		t.Fatalf("expected 2 library advisories (libssl3t64, libc6), got %d", res.LibraryAdvisories)
+	}
+	// 7zip + accountsservice + 1 consolidated shared-libs rule = 3 custom rules created.
+	if res.CreatedRules != 3 {
+		t.Fatalf("expected 3 custom rules created, got %d (items=%+v)", res.CreatedRules, res.Items)
+	}
+
+	// Verify exposure report now marks all 5 findings as shielded.
+	exp := kev.AssessFleetExposure([]fleet.CachedInventory{inv}, mgr.ListRules())
+	if exp.TotalExposed != 0 || exp.TotalShielded != 5 {
+		t.Fatalf("expected 0 exposed and 5 shielded after AutoShieldHost, got exposed=%d shielded=%d items=%+v",
+			exp.TotalExposed, exp.TotalShielded, exp.Items)
+	}
+}

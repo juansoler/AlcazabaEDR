@@ -16,6 +16,7 @@ import (
 	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/fleet"
 	"sentinel/pkg/server/vpatch"
 )
@@ -55,6 +56,7 @@ func (vs *VPatchServer) SetupRoutes(api *gin.RouterGroup) {
 		g.POST("/test", vs.HandleTestPayload)
 		g.GET("/events", vs.HandleListEvents)
 		g.GET("/exposure", vs.HandleExposure)
+		g.POST("/auto-shield/:host_id", vs.HandleAutoShieldHost)
 		g.POST("/kev/refresh", vs.HandleRefreshKEV)
 	}
 }
@@ -338,6 +340,56 @@ func (vs *VPatchServer) HandleExposure(c *gin.Context) {
 	}
 	report := vs.kev.AssessFleetExposure(invs, vs.manager.ListRules())
 	c.JSON(http.StatusOK, report)
+}
+
+func (vs *VPatchServer) HandleAutoShieldHost(c *gin.Context) {
+	hostID := strings.TrimSpace(c.Param("host_id"))
+	if hostID == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "host_id is required"})
+		return
+	}
+	var req struct {
+		Packages             []string                          `json:"packages"`
+		Mode                 string                            `json:"mode"`
+		IncludeNetworkShield bool                              `json:"include_network_shield"`
+		Vulnerabilities      []enrichment.PackageVulnerability `json:"vulnerabilities"`
+	}
+	_ = c.ShouldBindJSON(&req)
+
+	var inv fleet.CachedInventory
+	if vs.fleetMgr != nil {
+		if cached, ok := vs.fleetMgr.GetInventory(hostID); ok {
+			inv = cached
+		}
+	}
+	if inv.HostID == "" {
+		inv.HostID = hostID
+	}
+	if len(req.Vulnerabilities) > 0 {
+		inv.Vulnerabilities = req.Vulnerabilities
+	}
+	if len(inv.Vulnerabilities) == 0 {
+		c.JSON(http.StatusBadRequest, gin.H{
+			"error": "no hay vulnerabilidades CVE en caché para este host; activa 'Comprobar CVEs (OSV.dev)' primero",
+		})
+		return
+	}
+
+	res := vs.manager.AutoShieldHost(inv, vpatch.AutoShieldRequest{
+		HostID:               hostID,
+		Packages:             req.Packages,
+		Mode:                 req.Mode,
+		IncludeNetworkShield: req.IncludeNetworkShield,
+		Vulnerabilities:      inv.Vulnerabilities,
+	})
+
+	if res.FleetWideChange {
+		res.PushedAgents = vs.SyncAllConnected()
+	} else if err := vs.SyncHost(hostID); err == nil {
+		res.PushedAgents = 1
+	}
+	vs.broadcastUpdate()
+	c.JSON(http.StatusOK, res)
 }
 
 func (vs *VPatchServer) HandleRefreshKEV(c *gin.Context) {

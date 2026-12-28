@@ -575,3 +575,24 @@ export async function refreshKEVFeed() {
   }
   return res.json();
 }
+
+export async function autoShieldHostCVEs(
+  hostId: string,
+  payload?: {
+    packages?: string[];
+    mode?: 'enforce' | 'detect';
+    include_network_shield?: boolean;
+    vulnerabilities?: Array<{ package: string; version: string; ecosystem: string; vuln_ids: string[] }>;
+  }
+) {
+  const res = await apiFetch(`/vpatch/auto-shield/${encodeURIComponent(hostId)}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || { mode: 'enforce' }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.error || `Error generando escudos CVE (${res.status})`);
+  }
+  return res.json();
+}

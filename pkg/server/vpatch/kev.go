@@ -460,6 +460,7 @@ func shieldStatusForRule(r *common.VirtualPatchRule, hostID string) string {
 func findMatchingRule(rules []common.VirtualPatchRule, hostID, cveID, pkgName string) *common.VirtualPatchRule {
 	pkgLower := strings.ToLower(strings.TrimSpace(pkgName))
 	var fallback *common.VirtualPatchRule
+	// 1. Exact CVE match (prefer enabled host-matching rules).
 	for i := range rules {
 		r := &rules[i]
 		if cveID != "" && strings.EqualFold(strings.TrimSpace(r.CVEID), cveID) {
@@ -471,9 +472,20 @@ func findMatchingRule(rules []common.VirtualPatchRule, hostID, cveID, pkgName st
 			}
 		}
 	}
+	// 2. Exact product name match (prefer enabled host-matching rules over generic fallbacks).
+	for i := range rules {
+		r := &rules[i]
+		for _, prod := range r.TargetProducts {
+			pl := strings.ToLower(strings.TrimSpace(prod))
+			if pl != "" && pl == pkgLower && ruleAppliesToHost(r, hostID) && r.Enabled {
+				return r
+			}
+		}
+	}
 	if fallback != nil {
 		return fallback
 	}
+	// 3. Substring product match.
 	for i := range rules {
 		r := &rules[i]
 		for _, prod := range r.TargetProducts {

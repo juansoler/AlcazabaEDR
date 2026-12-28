@@ -6,9 +6,9 @@ import {
   Lock, Globe, Cpu, AlertTriangle, CheckCircle2, Flame, Radar, Settings2
 } from 'lucide-react';
 import {
-  createVPatchRule, deleteVPatchRule, fetchVPatchEvents, fetchVPatchExposure,
-  fetchVPatchRules, fetchVPatchStatus, refreshKEVFeed, syncVPatchRules,
-  testVPatchPayload, updateVPatchRule
+  autoShieldHostCVEs, createVPatchRule, deleteVPatchRule, fetchVPatchEvents,
+  fetchVPatchExposure, fetchVPatchRules, fetchVPatchStatus, refreshKEVFeed,
+  syncVPatchRules, testVPatchPayload, updateVPatchRule
 } from '@/lib/api';
 import type {
   Agent, VPatchEvent, VPatchExposureReport, VPatchStatus,
@@ -249,6 +249,22 @@ export function VirtualPatchingView({
       await loadAll();
     } catch (e) {
       onNotify?.(e instanceof Error ? e.message : 'Error aplicando escudo', 'error');
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleAutoShieldHost = async (hostId: string) => {
+    setLoading(true);
+    try {
+      const res = await autoShieldHostCVEs(hostId, { mode: 'enforce' });
+      onNotify?.(
+        `Host ${hostId}: ${res.shielded_packages} paquete(s) blindados (${res.created_rules} regla(s) creadas, ${res.activated_builtins} integrada(s) activadas)`,
+        'success'
+      );
+      await loadAll();
+    } catch (e) {
+      onNotify?.(e instanceof Error ? e.message : 'Error blindando host', 'error');
     } finally {
       setLoading(false);
     }
@@ -685,13 +701,22 @@ export function VirtualPatchingView({
                           <span className="px-2 py-0.5 text-xs rounded bg-red-500/20 text-red-300 border border-red-500/40">EXPUESTO</span>
                         )}
                       </td>
-                      <td className="p-3 text-right">
+                      <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
                         {it.status !== 'shielded' && it.recommended_rule_id && (
                           <button
                             onClick={() => handleApplyRecommended(it.recommended_rule_id!)}
                             className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
                           >
                             Aplicar Escudo
+                          </button>
+                        )}
+                        {it.status !== 'shielded' && !it.recommended_rule_id && (
+                          <button
+                            onClick={() => handleAutoShieldHost(it.host_id)}
+                            disabled={loading}
+                            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                          >
+                            Blindar Host
                           </button>
                         )}
                       </td>
