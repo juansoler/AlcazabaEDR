@@ -1069,6 +1069,26 @@ export interface VPatchExposureReport {
   items: VPatchExposureItem[];
 }
 
+export interface KEVEntry {
+  cveID: string;
+  vendorProject: string;
+  product: string;
+  vulnerabilityName: string;
+  dateAdded: string;
+  shortDescription: string;
+  requiredAction: string;
+  knownRansomwareCampaignUse: string;
+}
+
+export interface KEVCatalogResponse {
+  entries: KEVEntry[];
+  total: number;
+  count: number;
+  last_refresh: number;
+  offset: number;
+  limit: number;
+}
+
 export interface VPatchTestMatch {
   rule_id: string;
   rule_name: string;

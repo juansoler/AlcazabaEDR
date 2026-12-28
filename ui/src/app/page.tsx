@@ -4,7 +4,7 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, ShieldCheck, Activity, AlertTriangle, Server, History, Settings,
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
-  Package, Cpu, CalendarClock, Globe, Download
+  Package, Cpu, CalendarClock, Globe, Download, Bell
 } from 'lucide-react';
 import type {
   ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats, HostGroup,
@@ -34,6 +34,7 @@ import { EventDetailModal } from '@/components/modals/EventDetailModal';
 import { ConsoleModal } from '@/components/modals/ConsoleModal';
 import { EndpointManageModal } from '@/components/modals/EndpointManageModal';
 import { UpdateModal } from '@/components/modals/UpdateModal';
+import { NotificationsModal } from '@/components/modals/NotificationsModal';
 
 export default function SentinelDashboard() {
   // Estado de navegación
@@ -71,6 +72,9 @@ export default function SentinelDashboard() {
 
   // Estado de notificaciones
   const [notifications, setNotifications] = useState<Notification[]>([]);
+  const [showNotificationsModal, setShowNotificationsModal] = useState(false);
+  const [selectedNotificationId, setSelectedNotificationId] = useState<number | null>(null);
+  const notificationIdRef = useRef(0);
 
   // Estado de acciones
   const [actionInProgress, setActionInProgress] = useState<string | null>(null);
@@ -652,17 +656,28 @@ export default function SentinelDashboard() {
   // ============================================
 
   const addNotification = (message: string, type: 'success' | 'error' | 'warning' | 'info') => {
+    notificationIdRef.current += 1;
     const notification: Notification = {
-      id: Date.now(),
+      id: Date.now() * 1000 + (notificationIdRef.current % 1000),
       message,
       type,
       timestamp: Date.now()
     };
-    setNotifications(prev => [...prev.slice(-10), notification]);
+    setNotifications(prev => [...prev.slice(-99), notification]);
   };
 
   const removeNotification = (id: number) => {
     setNotifications(prev => prev.filter(n => n.id !== id));
+  };
+
+  const clearNotifications = () => {
+    setNotifications([]);
+    setSelectedNotificationId(null);
+  };
+
+  const openNotifications = (id: number | null = null) => {
+    setSelectedNotificationId(id);
+    setShowNotificationsModal(true);
   };
 
   // ============================================
@@ -767,6 +782,20 @@ export default function SentinelDashboard() {
           </div>
 
           <button
+            onClick={() => openNotifications(null)}
+            className="relative p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
+            title="Ver todas las notificaciones"
+            aria-label="Ver todas las notificaciones"
+          >
+            <Bell className="w-5 h-5" />
+            {notifications.length > 0 && (
+              <span className="absolute -top-1 -right-1 min-w-[18px] h-[18px] px-1 rounded-full bg-emerald-600 text-white text-[10px] font-semibold flex items-center justify-center">
+                {notifications.length > 99 ? '99+' : notifications.length}
+              </span>
+            )}
+          </button>
+
+          <button
             onClick={() => setSoundEnabled(!soundEnabled)}
             className={`p-2 rounded-lg transition-colors ${soundEnabled ? 'bg-slate-800 text-emerald-400' : 'bg-slate-800 text-slate-500'}`}
             title={soundEnabled ? 'Sonido de alertas activado' : 'Sonido silenciado'}
@@ -847,30 +876,78 @@ export default function SentinelDashboard() {
 
           {/* Notifications Panel */}
           <div className="border-t border-slate-700 p-2">
-            {sidebarOpen && (
-              <div className="text-xs text-slate-500 mb-2 px-2">Notificaciones</div>
-            )}
-            <div className="max-h-40 overflow-y-auto space-y-1">
-              {notifications.slice(-5).map(notification => (
-                <div
-                  key={notification.id}
-                  className={`px-2 py-1 rounded text-xs flex items-start gap-2 ${
-                    notification.type === 'success' ? 'bg-green-900/30 text-green-400' :
-                    notification.type === 'error' ? 'bg-red-900/30 text-red-400' :
-                    notification.type === 'warning' ? 'bg-yellow-900/30 text-yellow-400' :
-                    'bg-blue-900/30 text-blue-400'
-                  }`}
+            {sidebarOpen ? (
+              <div className="flex items-center justify-between mb-2 px-1">
+                <button
+                  onClick={() => openNotifications(null)}
+                  className="flex items-center gap-1.5 text-xs text-slate-400 hover:text-white transition-colors"
+                  title="Abrir panel de notificaciones"
                 >
-                  <span className="flex-1 truncate">{notification.message}</span>
-                  <button
-                    onClick={() => removeNotification(notification.id)}
-                    className="opacity-50 hover:opacity-100"
-                  >
-                    <XCircle className="w-3 h-3" />
-                  </button>
-                </div>
-              ))}
-            </div>
+                  <Bell className="w-3.5 h-3.5" />
+                  <span>Notificaciones</span>
+                  {notifications.length > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-slate-800 text-slate-300 text-[10px] font-mono">
+                      {notifications.length}
+                    </span>
+                  )}
+                </button>
+                <button
+                  onClick={() => openNotifications(null)}
+                  className="text-[11px] text-emerald-400 hover:text-emerald-300 transition-colors"
+                >
+                  Ver todas
+                </button>
+              </div>
+            ) : (
+              <button
+                onClick={() => openNotifications(null)}
+                className="relative w-full py-2 flex items-center justify-center rounded-lg text-slate-400 hover:text-white hover:bg-slate-800 transition-colors"
+                title="Ver todas las notificaciones"
+                aria-label="Ver todas las notificaciones"
+              >
+                <Bell className="w-4 h-4" />
+                {notifications.length > 0 && (
+                  <span className="absolute top-1 right-2 min-w-[16px] h-4 px-1 rounded-full bg-emerald-600 text-white text-[9px] font-semibold flex items-center justify-center">
+                    {notifications.length > 99 ? '99+' : notifications.length}
+                  </span>
+                )}
+              </button>
+            )}
+            {sidebarOpen && (
+              <div className="max-h-48 overflow-y-auto space-y-1">
+                {notifications.length === 0 ? (
+                  <div className="px-2 py-2 text-[11px] text-slate-500">
+                    Sin notificaciones
+                  </div>
+                ) : (
+                  [...notifications].slice(-5).reverse().map(notification => (
+                    <div
+                      key={notification.id}
+                      onClick={() => openNotifications(notification.id)}
+                      title={`${notification.message}\n(Haz clic para ver completa)`}
+                      className={`px-2 py-1.5 rounded text-xs flex items-start gap-2 cursor-pointer transition-opacity hover:opacity-90 ${
+                        notification.type === 'success' ? 'bg-green-900/30 text-green-400' :
+                        notification.type === 'error' ? 'bg-red-900/30 text-red-400' :
+                        notification.type === 'warning' ? 'bg-yellow-900/30 text-yellow-400' :
+                        'bg-blue-900/30 text-blue-400'
+                      }`}
+                    >
+                      <span className="flex-1 min-w-0 line-clamp-2 break-words">{notification.message}</span>
+                      <button
+                        onClick={e => {
+                          e.stopPropagation();
+                          removeNotification(notification.id);
+                        }}
+                        className="opacity-50 hover:opacity-100 shrink-0 mt-0.5"
+                        aria-label="Descartar notificación"
+                      >
+                        <XCircle className="w-3 h-3" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
         </aside>
 
@@ -1112,6 +1189,17 @@ export default function SentinelDashboard() {
           onCheckNow={handleCheckUpdates}
           onUpdateServer={handleTriggerServerUpdate}
           onUpdateSignatures={handleUpdateSignatures}
+        />
+      )}
+
+      {/* Notifications Modal */}
+      {showNotificationsModal && (
+        <NotificationsModal
+          notifications={notifications}
+          initialSelectedId={selectedNotificationId}
+          onClose={() => setShowNotificationsModal(false)}
+          onRemove={removeNotification}
+          onClearAll={clearNotifications}
         />
       )}
     </div>

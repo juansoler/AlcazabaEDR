@@ -285,6 +285,48 @@ func (k *KEVClient) Stats() (count int, lastRefresh int64) {
 	return len(k.entries), k.lastRefresh
 }
 
+// ListEntries returns cached CISA KEV entries matching optional search and filter criteria.
+func (k *KEVClient) ListEntries(query string, ransomwareOnly bool, limit, offset int) ([]KEVEntry, int) {
+	k.mu.RLock()
+	defer k.mu.RUnlock()
+
+	q := strings.ToLower(strings.TrimSpace(query))
+	filtered := make([]KEVEntry, 0, len(k.entries))
+	for _, e := range k.entries {
+		if ransomwareOnly && !strings.EqualFold(strings.TrimSpace(e.KnownRansomwareCampaignUse), "known") {
+			continue
+		}
+		if q != "" {
+			if !strings.Contains(strings.ToLower(e.CVEID), q) &&
+				!strings.Contains(strings.ToLower(e.VendorProject), q) &&
+				!strings.Contains(strings.ToLower(e.Product), q) &&
+				!strings.Contains(strings.ToLower(e.VulnerabilityName), q) &&
+				!strings.Contains(strings.ToLower(e.ShortDescription), q) {
+				continue
+			}
+		}
+		filtered = append(filtered, e)
+	}
+
+	total := len(filtered)
+	if offset < 0 {
+		offset = 0
+	}
+	if offset >= total {
+		return []KEVEntry{}, total
+	}
+	if limit <= 0 {
+		limit = 50
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	out := make([]KEVEntry, end-offset)
+	copy(out, filtered[offset:end])
+	return out, total
+}
+
 // Lookup returns a KEV entry by CVE ID if present.
 func (k *KEVClient) Lookup(cveID string) (KEVEntry, bool) {
 	k.mu.RLock()

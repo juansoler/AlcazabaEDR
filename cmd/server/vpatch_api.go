@@ -57,6 +57,7 @@ func (vs *VPatchServer) SetupRoutes(api *gin.RouterGroup) {
 		g.GET("/events", vs.HandleListEvents)
 		g.GET("/exposure", vs.HandleExposure)
 		g.POST("/auto-shield/:host_id", vs.HandleAutoShieldHost)
+		g.GET("/kev", vs.HandleListKEV)
 		g.POST("/kev/refresh", vs.HandleRefreshKEV)
 	}
 }
@@ -390,6 +391,44 @@ func (vs *VPatchServer) HandleAutoShieldHost(c *gin.Context) {
 	}
 	vs.broadcastUpdate()
 	c.JSON(http.StatusOK, res)
+}
+
+func (vs *VPatchServer) HandleListKEV(c *gin.Context) {
+	if vs.kev == nil {
+		c.JSON(http.StatusOK, gin.H{
+			"entries":      []vpatch.KEVEntry{},
+			"total":        0,
+			"count":        0,
+			"last_refresh": 0,
+			"offset":       0,
+			"limit":        50,
+		})
+		return
+	}
+	query := c.Query("q")
+	ransomwareOnly := strings.EqualFold(c.Query("ransomware"), "true") || c.Query("ransomware") == "1"
+	limit := 50
+	if lStr := c.Query("limit"); lStr != "" {
+		if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 && parsed <= 500 {
+			limit = parsed
+		}
+	}
+	offset := 0
+	if oStr := c.Query("offset"); oStr != "" {
+		if parsed, err := strconv.Atoi(oStr); err == nil && parsed >= 0 {
+			offset = parsed
+		}
+	}
+	entries, total := vs.kev.ListEntries(query, ransomwareOnly, limit, offset)
+	_, lastRefresh := vs.kev.Stats()
+	c.JSON(http.StatusOK, gin.H{
+		"entries":      entries,
+		"total":        total,
+		"count":        len(entries),
+		"last_refresh": lastRefresh,
+		"offset":       offset,
+		"limit":        limit,
+	})
 }
 
 func (vs *VPatchServer) HandleRefreshKEV(c *gin.Context) {

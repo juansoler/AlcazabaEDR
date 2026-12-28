@@ -627,6 +627,25 @@ export async function refreshKEVFeed() {
   return res.json();
 }
 
+export async function fetchKEVCatalog(params?: {
+  q?: string;
+  ransomware?: boolean;
+  limit?: number;
+  offset?: number;
+}) {
+  const qs = new URLSearchParams();
+  if (params?.q) qs.set('q', params.q);
+  if (params?.ransomware) qs.set('ransomware', 'true');
+  if (params?.limit) qs.set('limit', String(params.limit));
+  if (typeof params?.offset === 'number') qs.set('offset', String(params.offset));
+  const suffix = qs.toString() ? `?${qs.toString()}` : '';
+  const res = await apiFetch(`/vpatch/kev${suffix}`);
+  if (!res.ok) {
+    throw new Error(`Error cargando catálogo CISA KEV (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function autoShieldHostCVEs(
   hostId: string,
   payload?: {

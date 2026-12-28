@@ -1,21 +1,29 @@
 "use client";
 
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ShieldCheck, ShieldAlert, Zap, RefreshCw, Plus, Trash2, Play,
-  Lock, Globe, Cpu, AlertTriangle, CheckCircle2, Flame, Radar, Settings2
+  Lock, Globe, Cpu, AlertTriangle, CheckCircle2, Flame, Radar, Settings2,
+  Search, ChevronDown, ChevronRight, Database, ChevronLeft
 } from 'lucide-react';
 import {
-  autoShieldHostCVEs, createVPatchRule, deleteVPatchRule, fetchVPatchEvents,
-  fetchVPatchExposure, fetchVPatchRules, fetchVPatchStatus, refreshKEVFeed,
-  syncVPatchRules, testVPatchPayload, updateVPatchRule
+  autoShieldHostCVEs, createVPatchRule, deleteVPatchRule, fetchKEVCatalog,
+  fetchVPatchEvents, fetchVPatchExposure, fetchVPatchRules, fetchVPatchStatus,
+  refreshKEVFeed, syncVPatchRules, testVPatchPayload, updateVPatchRule
 } from '@/lib/api';
 import type {
-  Agent, VPatchEvent, VPatchExposureReport, VPatchStatus,
+  Agent, KEVEntry, VPatchEvent, VPatchExposureReport, VPatchStatus,
   VPatchTestResult, VirtualPatchRule
 } from '@/lib/types';
 
-type SubTab = 'shields' | 'exposure' | 'simulator' | 'events';
+type SubTab = 'shields' | 'exposure' | 'kev' | 'simulator' | 'events';
+type EventFilter = 'all' | 'blocked' | 'detected';
+type ExposureFilter = 'all' | 'exposed' | 'detect_only' | 'shielded' | 'kev' | 'ransomware';
+
+const KEV_PAGE_SIZE = 50;
+
+const isBlockedEvent = (action: string) =>
+  action === 'blocked' || action === 'rate_limited' || action === 'terminated' || action === 'killed';
 
 const EXPLOIT_PRESETS = [
   {
@@ -135,6 +143,80 @@ export function VirtualPatchingView({
   const [simBody, setSimBody] = useState('');
   const [simResult, setSimResult] = useState<VPatchTestResult | null>(null);
 
+  // Events detail & filter state
+  const [eventFilter, setEventFilter] = useState<EventFilter>('all');
+  const [eventSearch, setEventSearch] = useState('');
+  const [selectedEventId, setSelectedEventId] = useState<string | null>(null);
+
+  // Exposure detail & filter state
+  const [exposureFilter, setExposureFilter] = useState<ExposureFilter>('all');
+  const [exposureSearch, setExposureSearch] = useState('');
+  const [selectedExposureKey, setSelectedExposureKey] = useState<string | null>(null);
+
+  // CISA KEV catalog state
+  const [kevEntries, setKevEntries] = useState<KEVEntry[]>([]);
+  const [kevTotal, setKevTotal] = useState(0);
+  const [kevQuery, setKevQuery] = useState('');
+  const [kevRansomwareOnly, setKevRansomwareOnly] = useState(false);
+  const [kevOffset, setKevOffset] = useState(0);
+  const [kevLoading, setKevLoading] = useState(false);
+  const [selectedKevId, setSelectedKevId] = useState<string | null>(null);
+
+  const sectionRef = useRef<HTMLDivElement | null>(null);
+  const eventsTableRef = useRef<HTMLDivElement | null>(null);
+
+  const loadKEVCatalog = async (opts?: { q?: string; ransomware?: boolean; offset?: number }) => {
+    setKevLoading(true);
+    try {
+      const res = await fetchKEVCatalog({
+        q: opts?.q ?? kevQuery,
+        ransomware: opts?.ransomware ?? kevRansomwareOnly,
+        limit: KEV_PAGE_SIZE,
+        offset: opts?.offset ?? kevOffset,
+      });
+      setKevEntries(Array.isArray(res.entries) ? res.entries : []);
+      setKevTotal(typeof res.total === 'number' ? res.total : 0);
+    } catch (e) {
+      onNotify?.(e instanceof Error ? e.message : 'Error cargando catálogo CISA KEV', 'error');
+    } finally {
+      setKevLoading(false);
+    }
+  };
+
+  const scrollToSection = (target: React.RefObject<HTMLDivElement | null>) => {
+    setTimeout(() => {
+      target.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }, 50);
+  };
+
+  const handleOpenBlockedEvents = () => {
+    setSubTab('events');
+    setEventFilter('blocked');
+    scrollToSection(eventsTableRef);
+  };
+
+  const handleOpenExposure = () => {
+    setSubTab('exposure');
+    setExposureFilter('all');
+    scrollToSection(sectionRef);
+  };
+
+  const handleOpenKEV = () => {
+    setSubTab('kev');
+    if (kevEntries.length === 0) {
+      loadKEVCatalog({ offset: 0 });
+    }
+    scrollToSection(sectionRef);
+  };
+
+  useEffect(() => {
+    if (subTab !== 'kev') return;
+    const timer = setTimeout(() => {
+      loadKEVCatalog({ q: kevQuery, ransomware: kevRansomwareOnly, offset: kevOffset });
+    }, 200);
+    return () => clearTimeout(timer);
+  }, [subTab, kevQuery, kevRansomwareOnly, kevOffset]);
+
   const loadAll = async () => {
     try {
       const [st, rs, evs, exp] = await Promise.all([
@@ -232,6 +314,9 @@ export function VirtualPatchingView({
       const res = await refreshKEVFeed();
       onNotify?.(`Catálogo CISA KEV actualizado (${res.count} CVEs activos)`, 'success');
       await loadAll();
+      if (subTab === 'kev') {
+        await loadKEVCatalog({ offset: 0 });
+      }
     } catch (e) {
       onNotify?.(e instanceof Error ? e.message : 'Error actualizando CISA KEV', 'error');
     } finally {
@@ -408,36 +493,78 @@ export function VirtualPatchingView({
 
       {/* KPI Cards */}
       <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-        <div className="bg-slate-900 border border-slate-700 rounded-xl p-4">
-          <div className="text-xs text-slate-400 uppercase tracking-wider">Escudos Activos</div>
+        <button
+          type="button"
+          onClick={() => {
+            setSubTab('shields');
+            scrollToSection(sectionRef);
+          }}
+          className={`text-left bg-slate-900 border rounded-xl p-4 transition-all hover:border-emerald-500/70 hover:bg-slate-800/80 ${
+            subTab === 'shields' ? 'border-emerald-500/80 ring-1 ring-emerald-500/40' : 'border-slate-700'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400 uppercase tracking-wider">Escudos Activos</span>
+            <span className="text-[11px] text-emerald-400">Ver →</span>
+          </div>
           <div className="text-2xl font-bold text-emerald-400 mt-1">
             {status?.active_rules ?? 0} <span className="text-sm text-slate-500 font-normal">/ {status?.total_rules ?? rules.length}</span>
           </div>
           <div className="text-xs text-slate-500 mt-1">
             {status?.enforce_rules ?? 0} bloqueando · {status?.detect_rules ?? 0} detectando
           </div>
-        </div>
-        <div className="bg-slate-900 border border-slate-700 rounded-xl p-4">
-          <div className="text-xs text-slate-400 uppercase tracking-wider">Ataques Bloqueados</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleOpenBlockedEvents}
+          className={`text-left bg-slate-900 border rounded-xl p-4 transition-all hover:border-rose-500/70 hover:bg-slate-800/80 ${
+            subTab === 'events' ? 'border-rose-500/80 ring-1 ring-rose-500/40' : 'border-slate-700'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400 uppercase tracking-wider">Ataques Bloqueados</span>
+            <span className="text-[11px] text-rose-400">Ver registros →</span>
+          </div>
           <div className="text-2xl font-bold text-rose-400 mt-1">{status?.blocked_events ?? 0}</div>
           <div className="text-xs text-slate-500 mt-1">{status?.total_events ?? 0} eventos registrados</div>
-        </div>
-        <div className="bg-slate-900 border border-slate-700 rounded-xl p-4">
-          <div className="text-xs text-slate-400 uppercase tracking-wider">Exposición CVE / Blindaje</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleOpenExposure}
+          className={`text-left bg-slate-900 border rounded-xl p-4 transition-all hover:border-amber-500/70 hover:bg-slate-800/80 ${
+            subTab === 'exposure' ? 'border-amber-500/80 ring-1 ring-amber-500/40' : 'border-slate-700'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400 uppercase tracking-wider">Exposición CVE / Blindaje</span>
+            <span className="text-[11px] text-amber-400">Ver detalle →</span>
+          </div>
           <div className="text-2xl font-bold text-amber-400 mt-1">
             {exposure?.total_exposed ?? 0} <span className="text-sm text-slate-500 font-normal">expuestos</span>
           </div>
           <div className="text-xs text-slate-500 mt-1">
             {exposure?.total_shielded ?? 0} blindados ({(exposure?.coverage_percent ?? 0).toFixed(0)}% cobertura)
           </div>
-        </div>
-        <div className="bg-slate-900 border border-slate-700 rounded-xl p-4">
-          <div className="text-xs text-slate-400 uppercase tracking-wider">Catálogo CISA KEV</div>
+        </button>
+
+        <button
+          type="button"
+          onClick={handleOpenKEV}
+          className={`text-left bg-slate-900 border rounded-xl p-4 transition-all hover:border-sky-500/70 hover:bg-slate-800/80 ${
+            subTab === 'kev' ? 'border-sky-500/80 ring-1 ring-sky-500/40' : 'border-slate-700'
+          }`}
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs text-slate-400 uppercase tracking-wider">Catálogo CISA KEV</span>
+            <span className="text-[11px] text-sky-400">Explorar →</span>
+          </div>
           <div className="text-2xl font-bold text-sky-400 mt-1">{status?.kev_count ?? exposure?.kev_count ?? 0}</div>
           <div className="text-xs text-slate-500 mt-1">
             {exposure?.kev_matches ?? 0} coincidencias en flota
           </div>
-        </div>
+        </button>
       </div>
 
       {/* Create Custom 0-Day Shield Form */}
@@ -490,12 +617,13 @@ export function VirtualPatchingView({
       )}
 
       {/* Sub-tabs */}
-      <div className="flex flex-wrap gap-2 border-b border-slate-700 pb-2">
+      <div ref={sectionRef} className="flex flex-wrap gap-2 border-b border-slate-700 pb-2">
         {[
           { id: 'shields', label: 'Escudos Virtuales', icon: ShieldCheck },
-          { id: 'exposure', label: 'Radar CVE y Exposición (CISA KEV)', icon: Radar },
+          { id: 'exposure', label: 'Radar CVE y Exposición', icon: Radar },
+          { id: 'kev', label: 'Catálogo CISA KEV', icon: Database },
           { id: 'simulator', label: 'Simulador de Exploits', icon: Play },
-          { id: 'events', label: 'Bloqueos y Amenazas Europa/España', icon: Flame },
+          { id: 'events', label: 'Ataques y Bloqueos', icon: Flame },
         ].map(tab => (
           <button
             key={tab.id}
@@ -649,85 +777,394 @@ export function VirtualPatchingView({
       )}
 
       {/* Sub-tab 2: Exposure Radar */}
-      {subTab === 'exposure' && (
-        <div className="space-y-4">
-          <div className="flex items-center justify-between">
-            <p className="text-sm text-slate-400">
-              Cruce automático del inventario de software de la flota y alertas OSV frente al catálogo CISA KEV de CVEs explotados activamente.
-            </p>
-            <button
-              onClick={handleRefreshKEV}
-              disabled={loading}
-              className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm flex items-center gap-1.5"
-            >
-              <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
-              Actualizar CISA KEV
-            </button>
-          </div>
-          {!exposure || exposure.items.length === 0 ? (
-            <div className="bg-slate-900 border border-slate-700 rounded-xl p-8 text-center text-slate-400">
-              <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2" />
-              Sin exposiciones detectadas todavía. Ejecuta un inventario de software en tus agentes para correlacionar CVEs y servicios.
+      {subTab === 'exposure' && (() => {
+        const items = exposure?.items ?? [];
+        const q = exposureSearch.trim().toLowerCase();
+        const counts = {
+          all: items.length,
+          exposed: items.filter(it => it.status !== 'shielded' && it.status !== 'detect_only').length,
+          detect_only: items.filter(it => it.status === 'detect_only').length,
+          shielded: items.filter(it => it.status === 'shielded').length,
+          kev: items.filter(it => it.source === 'cisa_kev').length,
+          ransomware: items.filter(it => it.ransomware_linked).length,
+        };
+        const filteredExposure = items.filter(it => {
+          if (exposureFilter === 'exposed' && (it.status === 'shielded' || it.status === 'detect_only')) return false;
+          if (exposureFilter === 'detect_only' && it.status !== 'detect_only') return false;
+          if (exposureFilter === 'shielded' && it.status !== 'shielded') return false;
+          if (exposureFilter === 'kev' && it.source !== 'cisa_kev') return false;
+          if (exposureFilter === 'ransomware' && !it.ransomware_linked) return false;
+          if (q) {
+            return (
+              (it.host_id || '').toLowerCase().includes(q) ||
+              (it.hostname || '').toLowerCase().includes(q) ||
+              (it.package_name || '').toLowerCase().includes(q) ||
+              (it.cve_id || '').toLowerCase().includes(q) ||
+              (it.description || '').toLowerCase().includes(q) ||
+              (it.shield_rule_name || '').toLowerCase().includes(q)
+            );
+          }
+          return true;
+        });
+
+        return (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-sm text-slate-400">
+                Cruce automático del inventario de software de la flota y alertas OSV frente al catálogo CISA KEV de CVEs explotados activamente.
+              </p>
+              <button
+                onClick={handleRefreshKEV}
+                disabled={loading}
+                className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+                Actualizar CISA KEV
+              </button>
             </div>
-          ) : (
-            <div className="overflow-x-auto bg-slate-900 border border-slate-700 rounded-xl">
-              <table className="w-full text-sm">
-                <thead className="bg-slate-800/70 text-slate-300 text-xs uppercase">
-                  <tr>
-                    <th className="p-3 text-left">Host</th>
-                    <th className="p-3 text-left">Servicio / Paquete</th>
-                    <th className="p-3 text-left">CVE / Origen</th>
-                    <th className="p-3 text-left">Estado</th>
-                    <th className="p-3 text-right">Acción</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-800">
-                  {exposure.items.map((it, idx) => (
-                    <tr key={`${it.host_id}-${it.package_name}-${idx}`} className="hover:bg-slate-800/40">
-                      <td className="p-3 font-mono text-xs text-slate-200">{it.hostname || it.host_id}</td>
-                      <td className="p-3 text-white">{it.package_name} <span className="text-slate-500 text-xs">{it.package_version}</span></td>
-                      <td className="p-3">
-                        <span className="font-mono text-xs text-emerald-300">{it.cve_id || '-'}</span>
-                        {it.ransomware_linked && (
-                          <span className="ml-2 px-1.5 py-0.5 text-[10px] rounded bg-red-500/20 text-red-300 border border-red-500/40">RANSOMWARE</span>
-                        )}
-                      </td>
-                      <td className="p-3">
-                        {it.status === 'shielded' ? (
-                          <span className="px-2 py-0.5 text-xs rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">BLINDADO</span>
-                        ) : it.status === 'detect_only' ? (
-                          <span className="px-2 py-0.5 text-xs rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">SOLO DETECTAR</span>
-                        ) : (
-                          <span className="px-2 py-0.5 text-xs rounded bg-red-500/20 text-red-300 border border-red-500/40">EXPUESTO</span>
-                        )}
-                      </td>
-                      <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
-                        {it.status !== 'shielded' && it.recommended_rule_id && (
-                          <button
-                            onClick={() => handleApplyRecommended(it.recommended_rule_id!)}
-                            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
-                          >
-                            Aplicar Escudo
-                          </button>
-                        )}
-                        {it.status !== 'shielded' && !it.recommended_rule_id && (
-                          <button
-                            onClick={() => handleAutoShieldHost(it.host_id)}
-                            disabled={loading}
-                            className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
-                          >
-                            Blindar Host
-                          </button>
-                        )}
-                      </td>
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap gap-1.5">
+                {([
+                  { id: 'all', label: 'Todos', count: counts.all },
+                  { id: 'exposed', label: 'Expuestos', count: counts.exposed },
+                  { id: 'detect_only', label: 'Solo detectar', count: counts.detect_only },
+                  { id: 'shielded', label: 'Blindados', count: counts.shielded },
+                  { id: 'kev', label: 'CISA KEV', count: counts.kev },
+                  { id: 'ransomware', label: 'Ransomware', count: counts.ransomware },
+                ] as const).map(f => (
+                  <button
+                    key={f.id}
+                    onClick={() => setExposureFilter(f.id)}
+                    className={`px-2.5 py-1 rounded-full text-xs border transition-colors flex items-center gap-1.5 ${
+                      exposureFilter === f.id
+                        ? 'bg-amber-500/20 text-amber-200 border-amber-500/50'
+                        : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                    }`}
+                  >
+                    <span>{f.label}</span>
+                    <span className="font-mono text-[10px] opacity-80">{f.count}</span>
+                  </button>
+                ))}
+              </div>
+              <div className="relative min-w-[240px]">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={exposureSearch}
+                  onChange={e => setExposureSearch(e.target.value)}
+                  placeholder="Buscar host, paquete o CVE..."
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-1.5 text-xs text-white placeholder-slate-500"
+                />
+              </div>
+            </div>
+
+            {!exposure || filteredExposure.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-700 rounded-xl p-8 text-center text-slate-400">
+                <CheckCircle2 className="w-10 h-10 text-emerald-500 mx-auto mb-2" />
+                {!exposure || items.length === 0
+                  ? 'Sin exposiciones detectadas todavía. Ejecuta un inventario de software en tus agentes para correlacionar CVEs y servicios.'
+                  : 'Ninguna exposición coincide con los filtros actuales.'}
+              </div>
+            ) : (
+              <div className="overflow-x-auto bg-slate-900 border border-slate-700 rounded-xl">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-800/70 text-slate-300 text-xs uppercase">
+                    <tr>
+                      <th className="p-3 w-8"></th>
+                      <th className="p-3 text-left">Host</th>
+                      <th className="p-3 text-left">Servicio / Paquete</th>
+                      <th className="p-3 text-left">CVE / Origen</th>
+                      <th className="p-3 text-left">Estado</th>
+                      <th className="p-3 text-right">Acción</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {filteredExposure.map((it, idx) => {
+                      const rowKey = `${it.host_id}-${it.package_name}-${it.cve_id || ''}-${idx}`;
+                      const isExpanded = selectedExposureKey === rowKey;
+                      return (
+                        <React.Fragment key={rowKey}>
+                          <tr
+                            onClick={() => setSelectedExposureKey(isExpanded ? null : rowKey)}
+                            className="hover:bg-slate-800/40 cursor-pointer"
+                          >
+                            <td className="p-3 text-slate-500">
+                              {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                            </td>
+                            <td className="p-3 font-mono text-xs text-slate-200">{it.hostname || it.host_id}</td>
+                            <td className="p-3 text-white">{it.package_name} <span className="text-slate-500 text-xs">{it.package_version}</span></td>
+                            <td className="p-3">
+                              <span className="font-mono text-xs text-emerald-300">{it.cve_id || '-'}</span>
+                              {it.source === 'cisa_kev' && (
+                                <span className="ml-2 px-1.5 py-0.5 text-[10px] rounded bg-sky-500/20 text-sky-300 border border-sky-500/40">KEV</span>
+                              )}
+                              {it.ransomware_linked && (
+                                <span className="ml-2 px-1.5 py-0.5 text-[10px] rounded bg-red-500/20 text-red-300 border border-red-500/40">RANSOMWARE</span>
+                              )}
+                            </td>
+                            <td className="p-3">
+                              {it.status === 'shielded' ? (
+                                <span className="px-2 py-0.5 text-xs rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">BLINDADO</span>
+                              ) : it.status === 'detect_only' ? (
+                                <span className="px-2 py-0.5 text-xs rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">SOLO DETECTAR</span>
+                              ) : (
+                                <span className="px-2 py-0.5 text-xs rounded bg-red-500/20 text-red-300 border border-red-500/40">EXPUESTO</span>
+                              )}
+                            </td>
+                            <td className="p-3 text-right space-x-1.5 whitespace-nowrap" onClick={e => e.stopPropagation()}>
+                              {it.status !== 'shielded' && it.recommended_rule_id && (
+                                <button
+                                  onClick={() => handleApplyRecommended(it.recommended_rule_id!)}
+                                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                                >
+                                  Aplicar Escudo
+                                </button>
+                              )}
+                              {it.status !== 'shielded' && !it.recommended_rule_id && (
+                                <button
+                                  onClick={() => handleAutoShieldHost(it.host_id)}
+                                  disabled={loading}
+                                  className="px-2.5 py-1 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium"
+                                >
+                                  Blindar Host
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="bg-slate-950/60">
+                              <td colSpan={6} className="p-4 text-xs space-y-2">
+                                <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                                  <div><span className="text-slate-500">Host ID:</span> <span className="font-mono text-slate-200">{it.host_id}</span></div>
+                                  <div><span className="text-slate-500">Sistema Operativo:</span> <span className="text-slate-200">{it.os || '-'}</span></div>
+                                  <div><span className="text-slate-500">Origen:</span> <span className="font-mono text-sky-300">{it.source}</span></div>
+                                  <div><span className="text-slate-500">Severidad:</span> <span className="uppercase text-amber-300">{it.severity || '-'}</span></div>
+                                </div>
+                                {(it.shield_rule_name || it.recommended_rule_id) && (
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-1">
+                                    {it.shield_rule_name && (
+                                      <div><span className="text-slate-500">Escudo que lo cubre:</span> <span className="text-emerald-300">{it.shield_rule_name}</span></div>
+                                    )}
+                                    {it.recommended_rule_id && (
+                                      <div><span className="text-slate-500">Regla recomendada:</span> <span className="font-mono text-slate-300">{it.recommended_rule_id}</span></div>
+                                    )}
+                                  </div>
+                                )}
+                                {it.description && (
+                                  <div className="pt-2 border-t border-slate-800 text-slate-300 whitespace-pre-wrap break-words leading-relaxed">
+                                    {it.description}
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        );
+      })()}
+
+      {/* Sub-tab 3: CISA KEV Catalog */}
+      {subTab === 'kev' && (() => {
+        const fleetMatchesByCVE = new Map<string, string[]>();
+        for (const it of exposure?.items ?? []) {
+          if (it.cve_id) {
+            const key = it.cve_id.toUpperCase();
+            const list = fleetMatchesByCVE.get(key) ?? [];
+            const label = it.hostname || it.host_id;
+            if (!list.includes(label)) list.push(label);
+            fleetMatchesByCVE.set(key, list);
+          }
+        }
+        const totalPages = Math.max(1, Math.ceil(kevTotal / KEV_PAGE_SIZE));
+        const currentPage = Math.floor(kevOffset / KEV_PAGE_SIZE) + 1;
+
+        return (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <p className="text-sm text-slate-300 font-medium">
+                  Catálogo CISA KEV ({status?.kev_count ?? exposure?.kev_count ?? kevTotal} vulnerabilidades explotadas activamente)
+                </p>
+                <p className="text-xs text-slate-500">
+                  {status?.kev_last_refresh
+                    ? `Última actualización: ${new Date(status.kev_last_refresh * 1000).toLocaleString()}`
+                    : 'Usando catálogo base local'}
+                  {exposure?.kev_matches ? ` · ${exposure.kev_matches} coincidencias detectadas en tu flota` : ''}
+                </p>
+              </div>
+              <button
+                onClick={handleRefreshKEV}
+                disabled={loading || kevLoading}
+                className="px-3 py-2 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-sm flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-4 h-4 ${loading || kevLoading ? 'animate-spin' : ''}`} />
+                Actualizar CISA KEV
+              </button>
             </div>
-          )}
-        </div>
-      )}
+
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="relative flex-1 min-w-[240px] max-w-md">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={kevQuery}
+                  onChange={e => {
+                    setKevQuery(e.target.value);
+                    setKevOffset(0);
+                  }}
+                  placeholder="Buscar CVE, fabricante, producto o descripción..."
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg pl-8 pr-3 py-2 text-xs text-white placeholder-slate-500"
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => {
+                    setKevRansomwareOnly(v => !v);
+                    setKevOffset(0);
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs border transition-colors ${
+                    kevRansomwareOnly
+                      ? 'bg-red-500/20 text-red-200 border-red-500/50'
+                      : 'bg-slate-900 text-slate-400 border-slate-700 hover:text-white'
+                  }`}
+                >
+                  Solo vinculadas a Ransomware
+                </button>
+                <span className="text-xs text-slate-400 font-mono">
+                  {kevTotal} resultado(s)
+                </span>
+              </div>
+            </div>
+
+            {kevLoading && kevEntries.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-700 rounded-xl p-8 text-center text-slate-400 text-sm">
+                Cargando catálogo CISA KEV...
+              </div>
+            ) : kevEntries.length === 0 ? (
+              <div className="bg-slate-900 border border-slate-700 rounded-xl p-8 text-center text-slate-400 text-sm">
+                No se encontraron entradas en el catálogo CISA KEV con ese filtro.
+              </div>
+            ) : (
+              <div className="overflow-x-auto bg-slate-900 border border-slate-700 rounded-xl">
+                <table className="w-full text-sm">
+                  <thead className="bg-slate-800/70 text-slate-300 text-xs uppercase">
+                    <tr>
+                      <th className="p-3 w-8"></th>
+                      <th className="p-3 text-left">CVE ID</th>
+                      <th className="p-3 text-left">Fabricante / Producto</th>
+                      <th className="p-3 text-left">Vulnerabilidad</th>
+                      <th className="p-3 text-left">Añadido</th>
+                      <th className="p-3 text-left">Ransomware / Flota</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-800">
+                    {kevEntries.map(entry => {
+                      const isExpanded = selectedKevId === entry.cveID;
+                      const isRansomware = (entry.knownRansomwareCampaignUse || '').toLowerCase() === 'known';
+                      const matchedHosts = fleetMatchesByCVE.get(entry.cveID.toUpperCase()) ?? [];
+                      return (
+                        <React.Fragment key={entry.cveID}>
+                          <tr
+                            onClick={() => setSelectedKevId(isExpanded ? null : entry.cveID)}
+                            className="hover:bg-slate-800/40 cursor-pointer"
+                          >
+                            <td className="p-3 text-slate-500">
+                              {isExpanded ? <ChevronDown className="w-4 h-4" /> : <ChevronRight className="w-4 h-4" />}
+                            </td>
+                            <td className="p-3 font-mono text-xs text-sky-300 whitespace-nowrap">{entry.cveID}</td>
+                            <td className="p-3 text-xs">
+                              <div className="text-white font-medium">{entry.vendorProject}</div>
+                              <div className="text-slate-400">{entry.product}</div>
+                            </td>
+                            <td className="p-3 text-xs text-slate-200 max-w-md">{entry.vulnerabilityName}</td>
+                            <td className="p-3 text-xs font-mono text-slate-400 whitespace-nowrap">{entry.dateAdded || '-'}</td>
+                            <td className="p-3 whitespace-nowrap space-x-1.5">
+                              {isRansomware && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-red-500/20 text-red-300 border border-red-500/40">
+                                  RANSOMWARE
+                                </span>
+                              )}
+                              {matchedHosts.length > 0 && (
+                                <span className="px-1.5 py-0.5 text-[10px] rounded bg-amber-500/20 text-amber-300 border border-amber-500/40">
+                                  {matchedHosts.length} host(s)
+                                </span>
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="bg-slate-950/60">
+                              <td colSpan={6} className="p-4 text-xs space-y-2.5">
+                                <div>
+                                  <div className="text-slate-500 uppercase text-[10px] mb-1">Descripción</div>
+                                  <p className="text-slate-200 whitespace-pre-wrap break-words leading-relaxed">
+                                    {entry.shortDescription || 'Sin descripción disponible.'}
+                                  </p>
+                                </div>
+                                {entry.requiredAction && (
+                                  <div>
+                                    <div className="text-slate-500 uppercase text-[10px] mb-1">Acción recomendada por CISA</div>
+                                    <p className="text-emerald-300 whitespace-pre-wrap break-words leading-relaxed">
+                                      {entry.requiredAction}
+                                    </p>
+                                  </div>
+                                )}
+                                {matchedHosts.length > 0 && (
+                                  <div className="pt-2 border-t border-slate-800">
+                                    <div className="text-amber-400 font-medium mb-1">Coincidencias detectadas en tu flota:</div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {matchedHosts.map(h => (
+                                        <span key={h} className="px-2 py-0.5 rounded bg-amber-950/50 border border-amber-700/50 font-mono text-[11px] text-amber-200">
+                                          {h}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                )}
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+
+            {kevTotal > KEV_PAGE_SIZE && (
+              <div className="flex items-center justify-between text-xs text-slate-400">
+                <span>
+                  Mostrando {kevOffset + 1} - {Math.min(kevOffset + kevEntries.length, kevTotal)} de {kevTotal}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    disabled={kevOffset === 0 || kevLoading}
+                    onClick={() => setKevOffset(Math.max(0, kevOffset - KEV_PAGE_SIZE))}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 flex items-center gap-1"
+                  >
+                    <ChevronLeft className="w-3.5 h-3.5" /> Anterior
+                  </button>
+                  <span className="font-mono">
+                    {currentPage} / {totalPages}
+                  </span>
+                  <button
+                    disabled={kevOffset + KEV_PAGE_SIZE >= kevTotal || kevLoading}
+                    onClick={() => setKevOffset(kevOffset + KEV_PAGE_SIZE)}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 disabled:opacity-40 flex items-center gap-1"
+                  >
+                    Siguiente <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        );
+      })()}
 
       {/* Sub-tab 3: Exploit Simulator */}
       {subTab === 'simulator' && (
@@ -795,69 +1232,171 @@ export function VirtualPatchingView({
       )}
 
       {/* Sub-tab 4: Live Events & EU/ES Threat Matrix */}
-      {subTab === 'events' && (
-        <div className="space-y-6">
-          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-            {EU_THREAT_MATRIX.map(item => (
-              <div key={item.name} className="bg-slate-900 border border-slate-700 rounded-xl p-4 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-sm font-semibold text-white">{item.name}</span>
-                  <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
-                </div>
-                <div className="text-[11px] text-sky-400 font-mono">{item.source}</div>
-                <p className="text-xs text-slate-400">{item.detail}</p>
-                <div className="text-xs text-emerald-300 pt-1 border-t border-slate-800">
-                  Mitigación Sentinel: {item.mitigation}
-                </div>
-              </div>
-            ))}
-          </div>
+      {subTab === 'events' && (() => {
+        const q = eventSearch.trim().toLowerCase();
+        const blockedCount = events.filter(ev => isBlockedEvent(ev.action_taken)).length;
+        const detectedCount = events.length - blockedCount;
+        const filteredEvents = events.filter(ev => {
+          if (eventFilter === 'blocked' && !isBlockedEvent(ev.action_taken)) return false;
+          if (eventFilter === 'detected' && isBlockedEvent(ev.action_taken)) return false;
+          if (q) {
+            return (
+              (ev.host_id || '').toLowerCase().includes(q) ||
+              (ev.cve_id || '').toLowerCase().includes(q) ||
+              (ev.rule_id || '').toLowerCase().includes(q) ||
+              (ev.rule_name || '').toLowerCase().includes(q) ||
+              (ev.client_ip || '').toLowerCase().includes(q) ||
+              (ev.path || '').toLowerCase().includes(q) ||
+              (ev.process_name || '').toLowerCase().includes(q) ||
+              (ev.matched_snippet || '').toLowerCase().includes(q)
+            );
+          }
+          return true;
+        });
 
-          <div className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
-            <div className="px-4 py-3 border-b border-slate-700 text-sm font-semibold text-white">
-              Eventos recientes del Escudo Virtual ({events.length})
-            </div>
-            {events.length === 0 ? (
-              <div className="p-6 text-center text-slate-400 text-sm">
-                Sin eventos de bloqueo o detección todavía.
+        return (
+          <div className="space-y-6">
+            <div ref={eventsTableRef} className="bg-slate-900 border border-slate-700 rounded-xl overflow-hidden">
+              <div className="px-4 py-3 border-b border-slate-700 flex flex-wrap items-center justify-between gap-3">
+                <div className="text-sm font-semibold text-white">
+                  Registros del Escudo Virtual ({filteredEvents.length} / {events.length})
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  {([
+                    { id: 'all', label: 'Todos', count: events.length },
+                    { id: 'blocked', label: 'Bloqueados', count: blockedCount },
+                    { id: 'detected', label: 'Solo detectados', count: detectedCount },
+                  ] as const).map(f => (
+                    <button
+                      key={f.id}
+                      onClick={() => setEventFilter(f.id)}
+                      className={`px-2.5 py-1 rounded-full text-xs border transition-colors flex items-center gap-1.5 ${
+                        eventFilter === f.id
+                          ? 'bg-rose-500/20 text-rose-200 border-rose-500/50'
+                          : 'bg-slate-800 text-slate-400 border-slate-700 hover:text-white'
+                      }`}
+                    >
+                      <span>{f.label}</span>
+                      <span className="font-mono text-[10px] opacity-80">{f.count}</span>
+                    </button>
+                  ))}
+                  <div className="relative min-w-[210px]">
+                    <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                    <input
+                      value={eventSearch}
+                      onChange={e => setEventSearch(e.target.value)}
+                      placeholder="Buscar host, CVE, IP, ruta..."
+                      className="w-full bg-slate-800 border border-slate-700 rounded-lg pl-8 pr-3 py-1 text-xs text-white placeholder-slate-500"
+                    />
+                  </div>
+                </div>
               </div>
-            ) : (
-              <div className="overflow-x-auto">
-                <table className="w-full text-xs">
-                  <thead className="bg-slate-800/70 text-slate-300 uppercase">
-                    <tr>
-                      <th className="p-2.5 text-left">Fecha</th>
-                      <th className="p-2.5 text-left">Host</th>
-                      <th className="p-2.5 text-left">CVE / Regla</th>
-                      <th className="p-2.5 text-left">Acción</th>
-                      <th className="p-2.5 text-left">Origen / Ruta</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-800">
-                    {events.map(ev => (
-                      <tr key={ev.id}>
-                        <td className="p-2.5 text-slate-400">{new Date(ev.timestamp * 1000).toLocaleString()}</td>
-                        <td className="p-2.5 font-mono text-slate-200">{ev.host_id}</td>
-                        <td className="p-2.5 text-white">{ev.cve_id || ev.rule_id}</td>
-                        <td className="p-2.5">
-                          <span className={`px-2 py-0.5 rounded border uppercase ${
-                            ev.action_taken === 'blocked' || ev.action_taken === 'rate_limited'
-                              ? 'bg-red-500/20 text-red-300 border-red-500/40'
-                              : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
-                          }`}>
-                            {ev.action_taken}
-                          </span>
-                        </td>
-                        <td className="p-2.5 font-mono text-slate-300">{ev.client_ip} {ev.method} {ev.path}</td>
+              {filteredEvents.length === 0 ? (
+                <div className="p-6 text-center text-slate-400 text-sm">
+                  {events.length === 0
+                    ? 'Sin eventos de bloqueo o detección todavía.'
+                    : 'No hay eventos que coincidan con el filtro seleccionado.'}
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full text-xs">
+                    <thead className="bg-slate-800/70 text-slate-300 uppercase">
+                      <tr>
+                        <th className="p-2.5 w-8"></th>
+                        <th className="p-2.5 text-left">Fecha</th>
+                        <th className="p-2.5 text-left">Host</th>
+                        <th className="p-2.5 text-left">CVE / Regla</th>
+                        <th className="p-2.5 text-left">Acción</th>
+                        <th className="p-2.5 text-left">Origen / Ruta / Proceso</th>
                       </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
+                    </thead>
+                    <tbody className="divide-y divide-slate-800">
+                      {filteredEvents.map(ev => {
+                        const isExpanded = selectedEventId === ev.id;
+                        const blocked = isBlockedEvent(ev.action_taken);
+                        return (
+                          <React.Fragment key={ev.id}>
+                            <tr
+                              onClick={() => setSelectedEventId(isExpanded ? null : ev.id)}
+                              className="hover:bg-slate-800/40 cursor-pointer"
+                            >
+                              <td className="p-2.5 text-slate-500">
+                                {isExpanded ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+                              </td>
+                              <td className="p-2.5 text-slate-400 whitespace-nowrap">
+                                {new Date(ev.timestamp * 1000).toLocaleString()}
+                              </td>
+                              <td className="p-2.5 font-mono text-slate-200">{ev.host_id}</td>
+                              <td className="p-2.5">
+                                <div className="text-white font-medium">{ev.rule_name || ev.cve_id || ev.rule_id}</div>
+                                {ev.cve_id && <div className="font-mono text-[11px] text-emerald-300">{ev.cve_id}</div>}
+                              </td>
+                              <td className="p-2.5">
+                                <span className={`px-2 py-0.5 rounded border uppercase ${
+                                  blocked
+                                    ? 'bg-red-500/20 text-red-300 border-red-500/40'
+                                    : 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                                }`}>
+                                  {ev.action_taken}
+                                </span>
+                              </td>
+                              <td className="p-2.5 font-mono text-slate-300">
+                                {[ev.client_ip, ev.method, ev.path, ev.process_name].filter(Boolean).join(' ') || '-'}
+                              </td>
+                            </tr>
+                            {isExpanded && (
+                              <tr className="bg-slate-950/60">
+                                <td colSpan={6} className="p-4 text-xs space-y-2.5">
+                                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                                    <div><span className="text-slate-500">ID Evento:</span> <span className="font-mono text-slate-200 break-all">{ev.id}</span></div>
+                                    <div><span className="text-slate-500">Regla:</span> <span className="font-mono text-slate-200">{ev.rule_id}</span></div>
+                                    <div><span className="text-slate-500">Capa:</span> <span className="text-sky-300">{ev.layer || '-'}</span></div>
+                                    <div><span className="text-slate-500">Severidad:</span> <span className="uppercase text-amber-300">{ev.severity || '-'}</span></div>
+                                  </div>
+                                  <div className="grid grid-cols-1 md:grid-cols-4 gap-3">
+                                    <div><span className="text-slate-500">IP Cliente:</span> <span className="font-mono text-slate-200">{ev.client_ip || '-'}</span></div>
+                                    <div><span className="text-slate-500">Método / Ruta:</span> <span className="font-mono text-slate-200">{ev.method || ''} {ev.path || '-'}</span></div>
+                                    <div><span className="text-slate-500">Proceso:</span> <span className="font-mono text-slate-200">{ev.process_name || '-'}{ev.pid ? ` (PID ${ev.pid})` : ''}</span></div>
+                                    <div><span className="text-slate-500">Patrón ID:</span> <span className="font-mono text-slate-200">{ev.pattern_id || '-'}</span></div>
+                                  </div>
+                                  {ev.matched_snippet && (
+                                    <div className="pt-2 border-t border-slate-800">
+                                      <div className="text-slate-500 uppercase text-[10px] mb-1">Fragmento coincidente / Evidencia</div>
+                                      <pre className="p-2.5 rounded bg-slate-900 border border-slate-700 font-mono text-amber-300 whitespace-pre-wrap break-all">
+                                        {ev.matched_snippet}
+                                      </pre>
+                                    </div>
+                                  )}
+                                </td>
+                              </tr>
+                            )}
+                          </React.Fragment>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+              {EU_THREAT_MATRIX.map(item => (
+                <div key={item.name} className="bg-slate-900 border border-slate-700 rounded-xl p-4 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-sm font-semibold text-white">{item.name}</span>
+                    <AlertTriangle className="w-4 h-4 text-amber-400 shrink-0" />
+                  </div>
+                  <div className="text-[11px] text-sky-400 font-mono">{item.source}</div>
+                  <p className="text-xs text-slate-400">{item.detail}</p>
+                  <div className="text-xs text-emerald-300 pt-1 border-t border-slate-800">
+                    Mitigación Sentinel: {item.mitigation}
+                  </div>
+                </div>
+              ))}
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
     </div>
   );
 }
