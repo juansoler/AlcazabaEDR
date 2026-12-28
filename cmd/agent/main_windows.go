@@ -42,7 +42,8 @@ func main() {
 		return
 	}
 
-	log.Println("Running in Session 0 (non-interactive); embedded tray skipped. Desktop tray uses --tray helper.")
+	log.Println("Running in Session 0 (non-interactive); embedded tray skipped. Launching --tray helper in user session.")
+	startSession0TrayLauncher()
 	runAgent(agentHooks{})
 }
 

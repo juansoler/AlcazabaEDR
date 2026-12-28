@@ -375,7 +375,7 @@ Start-ScheduledTask -TaskName $TaskName
 $TrayTaskName = "$TaskName-Tray"
 $trayAction = New-ScheduledTaskAction -Execute "$InstallDir\sentinel-agent.exe" -Argument "--tray" -WorkingDirectory $InstallDir
 $trayTrigger = New-ScheduledTaskTrigger -AtLogOn
-$trayPrincipal = New-ScheduledTaskPrincipal -GroupId "BUILTIN\Users" -RunLevel Limited
+$trayPrincipal = New-ScheduledTaskPrincipal -GroupId "S-1-5-32-545" -RunLevel Limited
 $traySettings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
 Unregister-ScheduledTask -TaskName $TrayTaskName -Confirm:$false -ErrorAction SilentlyContinue
 Register-ScheduledTask -TaskName $TrayTaskName -Action $trayAction -Trigger $trayTrigger -Principal $trayPrincipal -Settings $traySettings | Out-Null
