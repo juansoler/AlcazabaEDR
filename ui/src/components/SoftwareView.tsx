@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Package, RefreshCw, Upload, Rocket, ShieldAlert, ListChecks, Search,
   Trash2, ArrowUpCircle, Plus, CheckCircle2, XCircle, Clock, Play, ChevronDown, ChevronRight
@@ -45,7 +45,9 @@ export function SoftwareView({
   const [packages, setPackages] = useState<SoftwarePackage[]>([]);
   const [newPkg, setNewPkg] = useState({ name: '', version: '', os: 'windows', provider: 'winget', package_id: '', silent_args: '' });
   const [uploadFile, setUploadFile] = useState<File | null>(null);
+  const [uploading, setUploading] = useState(false);
   const [uploadMeta, setUploadMeta] = useState({ name: '', version: '', os: 'windows', silent_args: '' });
+  const uploadInputRef = useRef<HTMLInputElement>(null);
 
   // Deploy modal
   const [deployModal, setDeployModal] = useState<{
@@ -181,8 +183,11 @@ export function SoftwareView({
 
   const uploadCustomInstaller = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!uploadFile) return;
-    setLoading(true);
+    if (!uploadFile) {
+      onNotify('Selecciona un archivo .msi, .exe, .deb o .rpm antes de subir', 'warning');
+      return;
+    }
+    setUploading(true);
     try {
       const fd = new FormData();
       fd.append('file', uploadFile);
@@ -196,13 +201,14 @@ export function SoftwareView({
       if (r.ok) {
         onNotify(`Instalador subido (SHA-256: ${String(d.package?.sha256 || '').slice(0, 12)})`, 'success');
         setUploadFile(null);
+        if (uploadInputRef.current) uploadInputRef.current.value = '';
         setUploadMeta({ name: '', version: '', os: 'windows', silent_args: '' });
         await loadCatalog();
       } else {
         onNotify(d.error || 'Error subiendo instalador', 'error');
       }
     } finally {
-      setLoading(false);
+      setUploading(false);
     }
   };
 
@@ -615,20 +621,36 @@ export function SoftwareView({
                   <option value="windows">Windows</option>
                   <option value="linux">Linux</option>
                 </select>
-                <input
-                  type="file"
-                  accept=".msi,.exe,.deb,.rpm"
-                  onChange={e => setUploadFile(e.target.files?.[0] || null)}
-                  className="col-span-2 text-slate-300"
-                />
+                <div className="col-span-2 bg-slate-950 border border-dashed border-slate-700 rounded-lg px-3 py-2.5 flex flex-wrap items-center gap-2">
+                  <input
+                    ref={uploadInputRef}
+                    type="file"
+                    accept=".msi,.exe,.deb,.rpm"
+                    onChange={e => setUploadFile(e.target.files?.[0] || null)}
+                    className="text-slate-300 file:mr-3 file:py-1 file:px-3 file:rounded-md file:border-0 file:text-xs file:font-medium file:bg-slate-800 file:text-slate-100 hover:file:bg-slate-700 file:cursor-pointer"
+                  />
+                  {uploadFile && (
+                    <span className="text-[11px] text-emerald-400 font-mono truncate">
+                      {uploadFile.name} ({(uploadFile.size / (1024 * 1024)).toFixed(2)} MB)
+                    </span>
+                  )}
+                </div>
               </div>
-              <button
-                type="submit"
-                disabled={!uploadFile || loading}
-                className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium disabled:opacity-40"
-              >
-                Subir y Calcular SHA-256
-              </button>
+              <div className="flex flex-wrap items-center gap-3">
+                <button
+                  type="submit"
+                  disabled={!uploadFile || uploading}
+                  title={!uploadFile ? 'Selecciona primero un archivo .msi, .exe, .deb o .rpm' : undefined}
+                  className="px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-xs font-medium disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  {uploading ? 'Subiendo y calculando SHA-256...' : 'Subir y Calcular SHA-256'}
+                </button>
+                {!uploadFile && !uploading && (
+                  <span className="text-xs text-slate-400">
+                    Selecciona un archivo .msi, .exe, .deb o .rpm para habilitar la subida.
+                  </span>
+                )}
+              </div>
             </form>
           </div>
 
