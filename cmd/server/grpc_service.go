@@ -164,6 +164,7 @@ type Server struct {
 	vpatchServer      *VPatchServer
 	updateManager     *UpdateManager
 	endpointAuth      *EndpointAuthManager
+	userManager       *UserManager
 }
 
 const agentOfflineTimeoutSeconds = 90

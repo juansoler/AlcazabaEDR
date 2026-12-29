@@ -167,11 +167,12 @@ func (d *DeployServer) GetDeployInfo(c *gin.Context) {
 	}
 
 	c.JSON(http.StatusOK, gin.H{
-		"available":   available,
-		"tls_enabled": d.tlsEnabled,
-		"grpc_port":   d.grpcPort,
-		"version":     version,
-		"checksums":   d.computeChecksums(),
+		"available":     available,
+		"tls_enabled":   d.tlsEnabled,
+		"grpc_port":     d.grpcPort,
+		"version":       version,
+		"agent_api_key": d.agentAPIKey,
+		"checksums":     d.computeChecksums(),
 	})
 }
 

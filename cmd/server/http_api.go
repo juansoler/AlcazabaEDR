@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -166,9 +167,342 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 	})
 
-	api := router.Group("/api/v1")
-	api.Use(apiKeyAuth(apiKey))
+	publicAPI := router.Group("/api/v1")
 	{
+		publicAPI.GET("/setup/status", func(c *gin.Context) {
+			ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Second)
+			defer cancel()
+
+			needsSetup := true
+			orgName := "Sentinel EDR"
+			if server != nil && server.userManager != nil {
+				if v, err := server.userManager.NeedsSetup(ctx); err == nil {
+					needsSetup = v
+				} else {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "no se pudo verificar el estado inicial del sistema"})
+					return
+				}
+				orgName = server.userManager.GetSetupConfig().OrganizationName
+			}
+
+			chStatus := "connected"
+			if chClient == nil {
+				chStatus = "unavailable"
+			} else if err := chClient.Ping(ctx); err != nil {
+				chStatus = "unavailable"
+			}
+			pgStatus := "disabled"
+			if server != nil && server.pg != nil {
+				if err := server.pg.Health(ctx); err != nil {
+					pgStatus = "unavailable"
+				} else {
+					pgStatus = "connected"
+				}
+			}
+			preventionMode := PreventionSmartQuarantine
+			if responseServer != nil && responseServer.prevention != nil {
+				preventionMode = responseServer.prevention.Mode()
+			}
+
+			c.JSON(http.StatusOK, gin.H{
+				"needs_setup":       needsSetup,
+				"organization_name": orgName,
+				"version":           version,
+				"tls_enabled":       tlsEnabled,
+				"prevention_mode":   preventionMode,
+				"databases": gin.H{
+					"clickhouse": chStatus,
+					"postgres":   pgStatus,
+				},
+			})
+		})
+
+		publicAPI.POST("/setup/complete", func(c *gin.Context) {
+			if server == nil || server.userManager == nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+				return
+			}
+			var req SetupCompleteRequest
+			if err := c.ShouldBindJSON(&req); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+				return
+			}
+			user, token, exp, err := server.userManager.CompleteSetup(c.Request.Context(), req)
+			if err != nil {
+				code := http.StatusBadRequest
+				if errors.Is(err, ErrAlreadyConfigured) {
+					code = http.StatusConflict
+				}
+				c.JSON(code, gin.H{"error": err.Error()})
+				return
+			}
+
+			// Apply optional initial system configuration chosen in the wizard.
+			if req.PreventionMode != "" && responseServer != nil && responseServer.prevention != nil {
+				if err := responseServer.prevention.SetMode(req.PreventionMode); err != nil {
+					log.Printf("setup: invalid prevention_mode %q ignored: %v", req.PreventionMode, err)
+				}
+			}
+			if strings.TrimSpace(req.EndpointPassword) != "" && server.endpointAuth != nil {
+				maxPause := req.EndpointMaxPauseMinute
+				if maxPause <= 0 {
+					maxPause = defaultMaxPauseMinutes
+				}
+				if _, _, err := server.endpointAuth.SetPassword(c.Request.Context(), req.EndpointPassword, maxPause, user.Username); err != nil {
+					log.Printf("setup: optional endpoint password error: %v", err)
+				}
+			}
+			if req.ThreatIntel != nil && server.tiSettings != nil {
+				if _, err := server.tiSettings.Update(c.Request.Context(), *req.ThreatIntel); err != nil {
+					log.Printf("setup: optional threat intel update error: %v", err)
+				}
+			}
+
+			c.JSON(http.StatusCreated, gin.H{
+				"token":      token,
+				"expires_at": exp.Unix(),
+				"user":       toUserPublic(user),
+				"setup":      server.userManager.GetSetupConfig(),
+			})
+		})
+
+		publicAPI.POST("/auth/login", func(c *gin.Context) {
+			if server == nil || server.userManager == nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+				return
+			}
+			var req struct {
+				Username string `json:"username"`
+				Password string `json:"password"`
+			}
+			if err := c.ShouldBindJSON(&req); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+				return
+			}
+			user, token, exp, err := server.userManager.Authenticate(c.Request.Context(), req.Username, req.Password, c.ClientIP())
+			if err != nil {
+				code := http.StatusUnauthorized
+				if errors.Is(err, ErrTooManyAttempts) {
+					code = http.StatusTooManyRequests
+				} else if errors.Is(err, ErrUserDisabled) {
+					code = http.StatusForbidden
+				}
+				c.JSON(code, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"token":      token,
+				"expires_at": exp.Unix(),
+				"user":       toUserPublic(user),
+			})
+		})
+	}
+
+	api := router.Group("/api/v1")
+	var userMgr *UserManager
+	if server != nil {
+		userMgr = server.userManager
+	}
+	api.Use(combinedAuth(apiKey, userMgr))
+	{
+		// Session & account endpoints for authenticated users
+		api.GET("/auth/me", func(c *gin.Context) {
+			orgName := "Sentinel EDR"
+			if server != nil && server.userManager != nil {
+				orgName = server.userManager.GetSetupConfig().OrganizationName
+			}
+			role := c.GetString("auth_role")
+			method := c.GetString("auth_method")
+			userID := c.GetString("auth_user_id")
+			if method == "session" && userID != "" && server != nil && server.userManager != nil {
+				if u, found, err := server.userManager.getByID(c.Request.Context(), userID); err == nil && found && u != nil {
+					c.JSON(http.StatusOK, gin.H{
+						"user":              toUserPublic(u),
+						"role":              u.Role,
+						"auth_method":       method,
+						"organization_name": orgName,
+					})
+					return
+				}
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"user": gin.H{
+					"id":           "api-key",
+					"username":     c.GetString("auth_username"),
+					"display_name": "API Key",
+					"role":         role,
+					"enabled":      true,
+				},
+				"role":              role,
+				"auth_method":       method,
+				"organization_name": orgName,
+			})
+		})
+
+		api.POST("/auth/logout", func(c *gin.Context) {
+			if c.GetString("auth_method") == "session" && server != nil && server.userManager != nil {
+				if userID := c.GetString("auth_user_id"); userID != "" {
+					_ = server.userManager.Logout(c.Request.Context(), userID)
+				}
+			}
+			c.JSON(http.StatusOK, gin.H{"message": "sesión cerrada"})
+		})
+
+		api.PUT("/auth/password", func(c *gin.Context) {
+			if c.GetString("auth_method") != "session" || server == nil || server.userManager == nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "esta acción solo está disponible para sesiones de usuario"})
+				return
+			}
+			var req struct {
+				CurrentPassword string `json:"current_password"`
+				NewPassword     string `json:"new_password"`
+			}
+			if err := c.ShouldBindJSON(&req); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+				return
+			}
+			user, token, exp, err := server.userManager.ChangeOwnPassword(
+				c.Request.Context(),
+				c.GetString("auth_user_id"),
+				req.CurrentPassword,
+				req.NewPassword,
+			)
+			if err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"token":      token,
+				"expires_at": exp.Unix(),
+				"user":       toUserPublic(user),
+				"message":    "contraseña actualizada",
+			})
+		})
+
+		// Admin-only user & role management routes
+		usersAdmin := api.Group("/users")
+		usersAdmin.Use(requireAdmin())
+		{
+			usersAdmin.GET("", func(c *gin.Context) {
+				if server == nil || server.userManager == nil {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+					return
+				}
+				users, err := server.userManager.ListUsers(c.Request.Context())
+				if err != nil {
+					c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"users": users, "count": len(users)})
+			})
+
+			usersAdmin.POST("", func(c *gin.Context) {
+				if server == nil || server.userManager == nil {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+					return
+				}
+				var req CreateUserRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+					return
+				}
+				created, err := server.userManager.CreateUser(c.Request.Context(), req)
+				if err != nil {
+					code := http.StatusBadRequest
+					if errors.Is(err, ErrUsernameExists) {
+						code = http.StatusConflict
+					}
+					c.JSON(code, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusCreated, gin.H{"user": created})
+			})
+
+			usersAdmin.PUT("/:id", func(c *gin.Context) {
+				if server == nil || server.userManager == nil {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+					return
+				}
+				var req UpdateUserRequest
+				if err := c.ShouldBindJSON(&req); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+					return
+				}
+				updated, err := server.userManager.UpdateUser(c.Request.Context(), c.Param("id"), req, c.GetString("auth_user_id"))
+				if err != nil {
+					code := http.StatusBadRequest
+					if errors.Is(err, ErrUserNotFound) {
+						code = http.StatusNotFound
+					} else if errors.Is(err, ErrLastAdmin) || errors.Is(err, ErrCannotModifySelf) {
+						code = http.StatusConflict
+					}
+					c.JSON(code, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"user": updated})
+			})
+
+			usersAdmin.PUT("/:id/password", func(c *gin.Context) {
+				if server == nil || server.userManager == nil {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+					return
+				}
+				var req struct {
+					Password string `json:"password"`
+				}
+				if err := c.ShouldBindJSON(&req); err != nil {
+					c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+					return
+				}
+				if err := server.userManager.ResetUserPassword(c.Request.Context(), c.Param("id"), req.Password); err != nil {
+					code := http.StatusBadRequest
+					if errors.Is(err, ErrUserNotFound) {
+						code = http.StatusNotFound
+					}
+					c.JSON(code, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"message": "contraseña restablecida"})
+			})
+
+			usersAdmin.DELETE("/:id", func(c *gin.Context) {
+				if server == nil || server.userManager == nil {
+					c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+					return
+				}
+				if err := server.userManager.DeleteUser(c.Request.Context(), c.Param("id"), c.GetString("auth_user_id")); err != nil {
+					code := http.StatusBadRequest
+					if errors.Is(err, ErrUserNotFound) {
+						code = http.StatusNotFound
+					} else if errors.Is(err, ErrLastAdmin) || errors.Is(err, ErrCannotModifySelf) {
+						code = http.StatusConflict
+					}
+					c.JSON(code, gin.H{"error": err.Error()})
+					return
+				}
+				c.JSON(http.StatusOK, gin.H{"message": "usuario eliminado"})
+			})
+		}
+
+		api.PUT("/settings/system", requireAdmin(), func(c *gin.Context) {
+			if server == nil || server.userManager == nil {
+				c.JSON(http.StatusServiceUnavailable, gin.H{"error": "gestor de usuarios no disponible"})
+				return
+			}
+			var req struct {
+				OrganizationName string `json:"organization_name"`
+			}
+			if err := c.ShouldBindJSON(&req); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "solicitud inválida"})
+				return
+			}
+			cfg, err := server.userManager.UpdateOrganizationName(c.Request.Context(), req.OrganizationName, c.GetString("auth_username"))
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+			c.JSON(http.StatusOK, cfg)
+		})
 		api.GET("/rules/yara/bundle", func(c *gin.Context) {
 			platform := c.Query("platform")
 			data, sha, count, err := rules.BuildYaraBundle("rules", platform)
@@ -546,7 +880,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		// Clear all events and alerts
-		api.DELETE("/data/clear", func(c *gin.Context) {
+		api.DELETE("/data/clear", requireAdmin(), func(c *gin.Context) {
 			ctx := c.Request.Context()
 
 			confirm := c.Query("confirm")
@@ -584,7 +918,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		// Clear data for specific host
-		api.DELETE("/data/clear/:host_id", func(c *gin.Context) {
+		api.DELETE("/data/clear/:host_id", requireAdmin(), func(c *gin.Context) {
 			ctx := c.Request.Context()
 			hostID := c.Param("host_id")
 
@@ -627,7 +961,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		// Clear only events
-		api.DELETE("/events/clear", func(c *gin.Context) {
+		api.DELETE("/events/clear", requireAdmin(), func(c *gin.Context) {
 			ctx := c.Request.Context()
 			hostID := c.Query("host_id")
 
@@ -656,7 +990,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		})
 
 		// Clear only alerts
-		api.DELETE("/alerts/clear", func(c *gin.Context) {
+		api.DELETE("/alerts/clear", requireAdmin(), func(c *gin.Context) {
 			ctx := c.Request.Context()
 			hostID := c.Query("host_id")
 
@@ -751,12 +1085,21 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 	}
 
 	// WebSocket alerts stream. Browsers cannot set headers on WebSocket
-	// handshakes, so the API key is accepted as an ?api_key= query param.
+	// handshakes, so either ?api_key= or a valid session ?token= is accepted.
 	upgrader := newUpgrader(allowedOrigins)
 	router.GET("/api/v1/ws/alerts", func(c *gin.Context) {
 		key := c.Query("api_key")
-		if !constantTimeKeyEqual(key, apiKey) {
-			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid API key"})
+		token := c.Query("token")
+		authorized := false
+		if constantTimeKeyEqual(key, apiKey) {
+			authorized = true
+		} else if token != "" && server != nil && server.userManager != nil {
+			if _, err := server.userManager.ValidateToken(c.Request.Context(), token); err == nil {
+				authorized = true
+			}
+		}
+		if !authorized {
+			c.JSON(http.StatusUnauthorized, gin.H{"error": "missing or invalid credentials"})
 			return
 		}
 

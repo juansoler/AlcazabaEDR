@@ -164,6 +164,10 @@ func TestThreatIntelSettings_MasksKeysAndHotReloads(t *testing.T) {
 	srv := &Server{tiSettings: mgr}
 	r := gin.New()
 	api := r.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", RoleAdmin)
+		c.Next()
+	})
 	registerThreatIntelSettingsRoutes(api, srv)
 
 	// PUT a new AbuseIPDB key.

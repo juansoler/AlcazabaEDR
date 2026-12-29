@@ -45,6 +45,45 @@ export function loadRuntimeConfig(): Promise<RuntimeConfig> {
   return runtimeConfigPromise;
 }
 
+const AUTH_TOKEN_STORAGE_KEY = 'sentinel_auth_token';
+let authTokenMemory: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function getAuthToken(): string | null {
+  if (authTokenMemory) return authTokenMemory;
+  if (typeof window !== 'undefined') {
+    try {
+      authTokenMemory = window.localStorage.getItem(AUTH_TOKEN_STORAGE_KEY);
+    } catch {
+      authTokenMemory = null;
+    }
+  }
+  return authTokenMemory;
+}
+
+export function setAuthToken(token: string | null): void {
+  authTokenMemory = token;
+  if (typeof window !== 'undefined') {
+    try {
+      if (token) {
+        window.localStorage.setItem(AUTH_TOKEN_STORAGE_KEY, token);
+      } else {
+        window.localStorage.removeItem(AUTH_TOKEN_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }
+}
+
+export function clearAuthToken(): void {
+  setAuthToken(null);
+}
+
+export function onUnauthorized(cb: (() => void) | null): void {
+  unauthorizedHandler = cb;
+}
+
 export function getApiKey(): string {
   return API_KEY;
 }
@@ -52,28 +91,53 @@ export function getApiKey(): string {
 export function getAlertsWebSocketUrl(): string {
   const base = WS_URL.replace(/\/$/, '');
   const path = base.endsWith('/alerts') ? base : `${base}/alerts`;
+  const token = getAuthToken();
+  if (token) {
+    return `${path}?token=${encodeURIComponent(token)}`;
+  }
   return API_KEY ? `${path}?api_key=${encodeURIComponent(API_KEY)}` : path;
 }
 
-/** Fetch con autenticación: añade el header X-API-Key a todas las peticiones. */
+/** Fetch con autenticación: prioriza el token de sesión (RBAC) y usa X-API-Key como respaldo. */
 export async function apiFetch(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers);
-  if (API_KEY) {
+  const token = getAuthToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  } else if (API_KEY) {
     headers.set('X-API-Key', API_KEY);
   }
-  return fetch(`${API_URL}${path}`, { ...options, headers });
+  const res = await fetch(`${API_URL}${path}`, { ...options, headers });
+  if (res.status === 401 && token) {
+    clearAuthToken();
+    unauthorizedHandler?.();
+  }
+  return res;
 }
 
-/** Fetch a rutas relativas /api/v1 (proxy de Next.js) con API key. */
+/** Fetch a rutas relativas /api/v1 (proxy de Next.js) con sesión o API key. */
 export async function apiFetchRelative(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers);
-  if (API_KEY) {
+  const token = getAuthToken();
+  if (token) {
+    headers.set('Authorization', `Bearer ${token}`);
+  } else if (API_KEY) {
     headers.set('X-API-Key', API_KEY);
   }
-  return fetch(`/api/v1${path}`, { ...options, headers });
+  const res = await fetch(`/api/v1${path}`, { ...options, headers });
+  if (res.status === 401 && token) {
+    clearAuthToken();
+    unauthorizedHandler?.();
+  }
+  return res;
 }
 
-import type { Agent, AllowlistEntry, DashboardStats, HostGroup, IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus, ThreatIntelSettings, ThreatIntelSettingsUpdate } from './types';
+import type {
+  Agent, AllowlistEntry, AuthSession, CreateUserPayload, DashboardStats, HostGroup,
+  IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SetupCompletePayload,
+  SetupStatus, SystemStatus, ThreatIntelSettings, ThreatIntelSettingsUpdate, UpdateUserPayload,
+  UserAccount
+} from './types';
 
 export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
   const engines = (raw.detection_engines || raw.detectionEngines) as Record<string, unknown> | undefined;
@@ -693,4 +757,149 @@ export async function clearEndpointPassword() {
     throw new Error(err.error || `Error eliminando contraseña (${res.status})`);
   }
   return res.json();
+}
+
+// ============================================
+// AUTENTICACIÓN, ASISTENTE INICIAL Y USUARIOS
+// ============================================
+
+export async function fetchSetupStatus(): Promise<SetupStatus> {
+  const res = await fetch(`${API_URL}/setup/status`, { cache: 'no-store' });
+  if (!res.ok) {
+    throw new Error(`Error verificando estado inicial (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function completeInitialSetup(payload: SetupCompletePayload): Promise<AuthSession> {
+  const res = await fetch(`${API_URL}/setup/complete`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error completando la configuración inicial (${res.status})`);
+  }
+  if (data.token) {
+    setAuthToken(data.token);
+  }
+  return data as AuthSession;
+}
+
+export async function loginWithPassword(username: string, password: string): Promise<AuthSession> {
+  const res = await fetch(`${API_URL}/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username, password }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error iniciando sesión (${res.status})`);
+  }
+  if (data.token) {
+    setAuthToken(data.token);
+  }
+  return data as AuthSession;
+}
+
+export async function fetchCurrentUser(): Promise<{
+  user: UserAccount;
+  role: string;
+  auth_method: string;
+  organization_name: string;
+}> {
+  const res = await apiFetch('/auth/me');
+  if (!res.ok) {
+    throw new Error(`Sesión no válida (${res.status})`);
+  }
+  return res.json();
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    await apiFetch('/auth/logout', { method: 'POST' });
+  } catch {
+    // ignore network errors during logout
+  } finally {
+    clearAuthToken();
+  }
+}
+
+export async function changeOwnPassword(
+  currentPassword: string,
+  newPassword: string
+): Promise<AuthSession> {
+  const res = await apiFetch('/auth/password', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error cambiando la contraseña (${res.status})`);
+  }
+  if (data.token) {
+    setAuthToken(data.token);
+  }
+  return data as AuthSession;
+}
+
+export async function fetchUsers(): Promise<{ users: UserAccount[]; count: number }> {
+  const res = await apiFetch('/users');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error cargando usuarios (${res.status})`);
+  }
+  return data;
+}
+
+export async function createUser(payload: CreateUserPayload): Promise<{ user: UserAccount }> {
+  const res = await apiFetch('/users', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error creando usuario (${res.status})`);
+  }
+  return data;
+}
+
+export async function updateUser(id: string, payload: UpdateUserPayload): Promise<{ user: UserAccount }> {
+  const res = await apiFetch(`/users/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error actualizando usuario (${res.status})`);
+  }
+  return data;
+}
+
+export async function resetUserPassword(id: string, password: string): Promise<{ message: string }> {
+  const res = await apiFetch(`/users/${encodeURIComponent(id)}/password`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ password }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error restableciendo contraseña (${res.status})`);
+  }
+  return data;
+}
+
+export async function deleteUser(id: string): Promise<{ message: string }> {
+  const res = await apiFetch(`/users/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || `Error eliminando usuario (${res.status})`);
+  }
+  return data;
 }

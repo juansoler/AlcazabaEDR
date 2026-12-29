@@ -11,6 +11,7 @@ interface DeployInfo {
   tls_enabled: boolean;
   grpc_port: string;
   version: string;
+  agent_api_key?: string;
 }
 
 export function DeployView({ agents }: { agents: Agent[] }) {
@@ -31,7 +32,11 @@ export function DeployView({ agents }: { agents: Agent[] }) {
     try {
       const response = await apiFetch('/deploy/info');
       if (response.ok) {
-        setInfo(await response.json());
+        const data: DeployInfo = await response.json();
+        setInfo(data);
+        if (data.agent_api_key) {
+          setApiKey((prev) => prev || data.agent_api_key || '');
+        }
       }
     } catch (error) {
       console.error('Error fetching deploy info:', error);

@@ -850,6 +850,9 @@ func main() {
 	endpointAuthMgr := NewEndpointAuthManager(startupCtx, pgClient, "data", streamManager)
 	server.endpointAuth = endpointAuthMgr
 
+	userMgr := NewUserManager(startupCtx, pgClient, "data")
+	server.userManager = userMgr
+
 	server.onStreamConnected = func(hostID string) {
 		fleetServer.DispatchQueuedJobsForHost(hostID)
 		maintenanceServer.SyncHost(hostID)

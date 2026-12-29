@@ -277,7 +277,7 @@ func registerThreatIntelSettingsRoutes(api *gin.RouterGroup, server *Server) {
 		c.JSON(http.StatusOK, server.tiSettings.Response())
 	})
 
-	api.PUT("/settings/threat-intel", func(c *gin.Context) {
+	api.PUT("/settings/threat-intel", requireAdmin(), func(c *gin.Context) {
 		if server == nil || server.tiSettings == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "threat intel settings manager unavailable"})
 			return

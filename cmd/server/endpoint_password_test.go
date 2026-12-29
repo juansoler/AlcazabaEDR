@@ -85,6 +85,10 @@ func TestEndpointPasswordRoutes_AndSync(t *testing.T) {
 
 	router := gin.New()
 	api := router.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", RoleAdmin)
+		c.Next()
+	})
 	registerEndpointPasswordRoutes(api, srv)
 
 	// PUT sets password and pushes sync_endpoint_auth

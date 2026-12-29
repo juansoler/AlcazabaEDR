@@ -318,7 +318,7 @@ func registerEndpointPasswordRoutes(api *gin.RouterGroup, server *Server) {
 		c.JSON(http.StatusOK, mgr.Status())
 	})
 
-	api.PUT("/settings/endpoint-password", func(c *gin.Context) {
+	api.PUT("/settings/endpoint-password", requireAdmin(), func(c *gin.Context) {
 		var req struct {
 			Password        string `json:"password"`
 			MaxPauseMinutes int    `json:"max_pause_minutes"`
@@ -348,7 +348,7 @@ func registerEndpointPasswordRoutes(api *gin.RouterGroup, server *Server) {
 		})
 	})
 
-	api.DELETE("/settings/endpoint-password", func(c *gin.Context) {
+	api.DELETE("/settings/endpoint-password", requireAdmin(), func(c *gin.Context) {
 		status, pushed, err := mgr.ClearPassword(c.Request.Context(), c.ClientIP())
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

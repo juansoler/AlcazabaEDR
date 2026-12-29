@@ -1151,3 +1151,68 @@ export interface EndpointPasswordUpdate {
   password: string;
   max_pause_minutes: number;
 }
+
+export type UserRole = 'admin' | 'analyst' | 'viewer';
+
+export interface UserAccount {
+  id: string;
+  username: string;
+  display_name: string;
+  email: string;
+  role: UserRole;
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
+  last_login_at?: string | null;
+}
+
+export interface AuthSession {
+  token: string;
+  expires_at: number;
+  user: UserAccount;
+  setup?: {
+    setup_completed: boolean;
+    organization_name: string;
+    setup_completed_at?: number;
+    setup_completed_by?: string;
+  };
+}
+
+export interface SetupStatus {
+  needs_setup: boolean;
+  organization_name: string;
+  version: string;
+  tls_enabled: boolean;
+  prevention_mode: PreventionMode;
+  databases: {
+    clickhouse: string;
+    postgres: string;
+  };
+}
+
+export interface SetupCompletePayload {
+  username: string;
+  display_name?: string;
+  email?: string;
+  password: string;
+  organization_name: string;
+  prevention_mode?: PreventionMode;
+  endpoint_password?: string;
+  endpoint_max_pause_minutes?: number;
+  threat_intel?: ThreatIntelSettingsUpdate;
+}
+
+export interface CreateUserPayload {
+  username: string;
+  display_name?: string;
+  email?: string;
+  role: UserRole;
+  password: string;
+}
+
+export interface UpdateUserPayload {
+  display_name?: string;
+  email?: string;
+  role?: UserRole;
+  enabled?: boolean;
+}

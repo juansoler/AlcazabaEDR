@@ -4,16 +4,17 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, ShieldCheck, Activity, AlertTriangle, Server, History, Settings,
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
-  Package, Cpu, CalendarClock, Globe, Download, Bell
+  Package, Cpu, CalendarClock, Globe, Download, Bell, Users, LogOut, KeyRound, Loader2
 } from 'lucide-react';
 import type {
-  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, DashboardStats, HostGroup,
-  Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SystemStatus,
-  SystemUpdateStatus
+  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, AuthSession, DashboardStats, HostGroup,
+  Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SetupStatus, SystemStatus,
+  SystemUpdateStatus, UserAccount
 } from '@/lib/types';
 import {
-  apiFetch, getAlertsWebSocketUrl, loadRuntimeConfig, normalizeAgent, normalizeAllowlist, normalizeEvent,
-  normalizeQuarantine, normalizeStats, normalizeSystemStatus
+  apiFetch, clearAuthToken, fetchCurrentUser, fetchSetupStatus, getAlertsWebSocketUrl, getAuthToken,
+  loadRuntimeConfig, logoutSession, normalizeAgent, normalizeAllowlist, normalizeEvent,
+  normalizeQuarantine, normalizeStats, normalizeSystemStatus, onUnauthorized
 } from '@/lib/api';
 import { COLORS, SEVERITY_ORDER, formatActionFeedback } from '@/lib/utils';
 import { ConfirmActionModal } from '@/components/modals/ConfirmActionModal';
@@ -35,10 +36,21 @@ import { ConsoleModal } from '@/components/modals/ConsoleModal';
 import { EndpointManageModal } from '@/components/modals/EndpointManageModal';
 import { UpdateModal } from '@/components/modals/UpdateModal';
 import { NotificationsModal } from '@/components/modals/NotificationsModal';
+import { SetupWizard } from '@/components/SetupWizard';
+import { LoginView } from '@/components/LoginView';
+import { UsersView } from '@/components/UsersView';
+import { ChangePasswordModal } from '@/components/modals/ChangePasswordModal';
 
 export default function SentinelDashboard() {
+  // Estado de autenticación y asistente inicial
+  const [authState, setAuthState] = useState<'loading' | 'setup' | 'login' | 'authenticated'>('loading');
+  const [setupStatus, setSetupStatus] = useState<SetupStatus | null>(null);
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [organizationName, setOrganizationName] = useState<string>('Sentinel EDR');
+  const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
+
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'events' | 'quarantine' | 'deploy' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // Estado de datos
@@ -94,16 +106,71 @@ export default function SentinelDashboard() {
   }, []);
 
   useEffect(() => {
+    onUnauthorized(() => {
+      setCurrentUser(null);
+      setAuthState('login');
+    });
+    return () => onUnauthorized(null);
+  }, []);
+
+  useEffect(() => {
     if (!configReady) return;
-    fetchAllData();
+    let cancelled = false;
+
+    const bootstrapAuth = async () => {
+      try {
+        const status = await fetchSetupStatus();
+        if (cancelled) return;
+        setSetupStatus(status);
+        if (status.organization_name) {
+          setOrganizationName(status.organization_name);
+        }
+        if (status.needs_setup) {
+          clearAuthToken();
+          setCurrentUser(null);
+          setAuthState('setup');
+          return;
+        }
+        if (getAuthToken()) {
+          try {
+            const me = await fetchCurrentUser();
+            if (cancelled) return;
+            setCurrentUser(me.user);
+            if (me.organization_name) {
+              setOrganizationName(me.organization_name);
+            }
+            setAuthState('authenticated');
+            return;
+          } catch {
+            clearAuthToken();
+          }
+        }
+        setCurrentUser(null);
+        setAuthState('login');
+      } catch {
+        if (!cancelled) {
+          setAuthState('login');
+        }
+      }
+    };
+
+    bootstrapAuth();
+    return () => {
+      cancelled = true;
+    };
   }, [configReady]);
 
   useEffect(() => {
-    if (configReady && isAutoRefreshing) {
+    if (!configReady || authState !== 'authenticated') return;
+    fetchAllData();
+  }, [configReady, authState]);
+
+  useEffect(() => {
+    if (configReady && authState === 'authenticated' && isAutoRefreshing) {
       const interval = setInterval(fetchAllData, 3000);
       return () => clearInterval(interval);
     }
-  }, [configReady, isAutoRefreshing]);
+  }, [configReady, authState, isAutoRefreshing]);
 
   useEffect(() => {
     setMounted(true);
@@ -130,7 +197,7 @@ export default function SentinelDashboard() {
   };
 
   useEffect(() => {
-    if (!configReady) return;
+    if (!configReady || authState !== 'authenticated') return;
     let ws: WebSocket | null = null;
     let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
     let closed = false;
@@ -207,7 +274,7 @@ export default function SentinelDashboard() {
       if (reconnectTimer) clearTimeout(reconnectTimer);
       if (ws) ws.close();
     };
-  }, [configReady]);
+  }, [configReady, authState]);
 
   // ============================================
   // FUNCIONES DE API
@@ -722,9 +789,50 @@ export default function SentinelDashboard() {
     { name: 'Low', value: alertStats.low, color: COLORS.low },
   ];
 
+  const handleAuthSuccess = (session: AuthSession) => {
+    setCurrentUser(session.user);
+    if (session.setup?.organization_name) {
+      setOrganizationName(session.setup.organization_name);
+    }
+    setAuthState('authenticated');
+    setActiveTab('dashboard');
+  };
+
+  const handleLogout = async () => {
+    await logoutSession();
+    setCurrentUser(null);
+    setAuthState('login');
+  };
+
   // ============================================
   // RENDER
   // ============================================
+
+  if (authState === 'loading') {
+    return (
+      <div className="min-h-screen bg-slate-950 text-slate-200 flex items-center justify-center">
+        <div className="flex flex-col items-center gap-3">
+          <Loader2 className="w-8 h-8 text-emerald-500 animate-spin" />
+          <p className="text-sm text-slate-400">Cargando Sentinel EDR...</p>
+        </div>
+      </div>
+    );
+  }
+
+  if (authState === 'setup' && setupStatus) {
+    return <SetupWizard status={setupStatus} onComplete={handleAuthSuccess} />;
+  }
+
+  if (authState !== 'authenticated' || !currentUser) {
+    return <LoginView organizationName={organizationName} onLogin={handleAuthSuccess} />;
+  }
+
+  const roleBadgeLabel =
+    currentUser.role === 'admin'
+      ? 'Admin'
+      : currentUser.role === 'analyst'
+      ? 'Analista'
+      : 'Solo lectura';
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 font-sans">
@@ -762,7 +870,11 @@ export default function SentinelDashboard() {
                 {wsConnected ? '● En vivo' : '○ Polling'}
               </span>
             </div>
-            <p className="text-xs text-slate-400">Endpoint Detection & Response</p>
+            <p className="text-xs text-slate-400">
+              {organizationName && organizationName !== 'Sentinel EDR'
+                ? organizationName
+                : 'Endpoint Detection & Response'}
+            </p>
           </div>
         </div>
 
@@ -822,10 +934,41 @@ export default function SentinelDashboard() {
           </button>
 
           {mounted && lastUpdate && (
-            <span className="text-xs text-slate-500">
+            <span className="text-xs text-slate-500 hidden xl:inline">
               Actualizado: {lastUpdate.toLocaleTimeString()}
             </span>
           )}
+
+          <div className="flex items-center gap-2 pl-2 border-l border-slate-700">
+            <div className="hidden md:flex flex-col items-end leading-tight">
+              <span className="text-xs font-medium text-slate-200">{currentUser.display_name || currentUser.username}</span>
+              <span className={`text-[10px] px-1.5 py-0.2 rounded border ${
+                currentUser.role === 'admin'
+                  ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                  : currentUser.role === 'analyst'
+                  ? 'bg-blue-500/15 text-blue-300 border-blue-500/30'
+                  : 'bg-slate-800 text-slate-300 border-slate-600'
+              }`}>
+                {roleBadgeLabel}
+              </span>
+            </div>
+            <button
+              onClick={() => setShowChangePasswordModal(true)}
+              className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"
+              title="Cambiar mi contraseña"
+              aria-label="Cambiar mi contraseña"
+            >
+              <KeyRound className="w-4 h-4" />
+            </button>
+            <button
+              onClick={handleLogout}
+              className="p-2 rounded-lg bg-slate-800 hover:bg-red-900/50 text-slate-300 hover:text-red-300 transition-colors"
+              title="Cerrar sesión"
+              aria-label="Cerrar sesión"
+            >
+              <LogOut className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       </header>
 
@@ -852,6 +995,7 @@ export default function SentinelDashboard() {
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
               { id: 'deploy', icon: Rocket, label: 'Desplegar' },
+              ...(currentUser.role === 'admin' ? [{ id: 'users', icon: Users, label: 'Usuarios' }] : []),
               { id: 'settings', icon: Settings, label: 'Configuración' },
             ].map(item => (
               <button
@@ -1109,6 +1253,11 @@ export default function SentinelDashboard() {
             <VirtualPatchingView agents={agents} onNotify={addNotification} />
           )}
 
+          {/* USERS */}
+          {activeTab === 'users' && currentUser.role === 'admin' && (
+            <UsersView currentUser={currentUser} onNotify={addNotification} />
+          )}
+
           {/* SETTINGS */}
           {activeTab === 'settings' && (
             <SettingsView
@@ -1200,6 +1349,18 @@ export default function SentinelDashboard() {
           onClose={() => setShowNotificationsModal(false)}
           onRemove={removeNotification}
           onClearAll={clearNotifications}
+        />
+      )}
+
+      {/* Change Own Password Modal */}
+      {showChangePasswordModal && (
+        <ChangePasswordModal
+          onClose={() => setShowChangePasswordModal(false)}
+          onChanged={(session) => {
+            setCurrentUser(session.user);
+            setShowChangePasswordModal(false);
+            addNotification('Tu contraseña se ha actualizado correctamente', 'success');
+          }}
         />
       )}
     </div>

@@ -61,7 +61,7 @@ func NewResponseServer(chClient *storage.ClickHouseClient, dataDir string, strea
 func (rs *ResponseServer) SetupRoutes(router *gin.RouterGroup) {
 	// Endpoints de política de prevención automática (auto-cuarentena)
 	router.GET("/policy/prevention", rs.GetPreventionPolicy)
-	router.PUT("/policy/prevention", rs.UpdatePreventionPolicy)
+	router.PUT("/policy/prevention", requireAdmin(), rs.UpdatePreventionPolicy)
 
 	// Endpoints de cuarentena
 	router.GET("/quarantine", rs.GetQuarantineList)
