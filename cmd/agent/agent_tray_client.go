@@ -176,6 +176,14 @@ func runTrayClient() {
 		if agentVer == "" {
 			agentVer = version
 		}
+		// If the background agent updated to a newer version while this tray
+		// helper is still running the old binary, exit cleanly so Windows
+		// releases the file lock and the new agent can start its own --tray.
+		if snap.Version != "" && version != "" && version != "dev" && snap.Version != version {
+			log.Printf("tray: agent upgraded %s -> %s; exiting old tray helper", version, snap.Version)
+			systray.Quit()
+			return
+		}
 		verPart := "v" + agentVer
 		if snap.UpdateAvailable && snap.LatestVersion != "" {
 			verPart = fmt.Sprintf("v%s (Nueva: %s)", agentVer, snap.LatestVersion)

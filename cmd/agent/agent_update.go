@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -259,11 +260,37 @@ func downloadAndVerify(ctx context.Context, client *http.Client, url, apiKey, de
 	return nil
 }
 
+func cleanupOldBinaries(exePath string) {
+	dir := filepath.Dir(exePath)
+	base := filepath.Base(exePath)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == base+".old" || (strings.HasPrefix(name, base+".") && strings.HasSuffix(name, ".old")) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
+	}
+}
+
 func replaceAndRestart(exePath, tmpPath string) error {
+	cleanupOldBinaries(exePath)
+
 	oldPath := exePath + ".old"
-	_ = os.Remove(oldPath)
 	if err := os.Rename(exePath, oldPath); err != nil {
-		return err
+		// On Windows, a previously spawned `--tray` helper may still hold
+		// sentinel-agent.exe.old mapped in memory, causing os.Rename to fail
+		// with "Access is denied" when overwriting the existing .old file.
+		// Fall back to a unique backup name so the update still succeeds.
+		oldPath = fmt.Sprintf("%s.%d.old", exePath, time.Now().UnixNano())
+		if err2 := os.Rename(exePath, oldPath); err2 != nil {
+			return err
+		}
 	}
 	if err := os.Rename(tmpPath, exePath); err != nil {
 		_ = os.Rename(oldPath, exePath)
