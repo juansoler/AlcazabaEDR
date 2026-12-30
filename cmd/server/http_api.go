@@ -1077,6 +1077,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			server.predictiveServer.SetupRoutes(api)
 		}
 
+		// Geo-IP Country Blocking & Real-time SSH Alerts
+		registerGeoBlockAndSSHRoutes(api, server)
+
 		// Admin panel threat intel API keys & enrichment settings (masked GET, hot-reload PUT)
 		registerThreatIntelSettingsRoutes(api, server)
 

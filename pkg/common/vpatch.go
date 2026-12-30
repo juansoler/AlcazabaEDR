@@ -41,10 +41,12 @@ type HTTPShieldConfig struct {
 // exposed or vulnerable network ports and block lateral movement / C2 egress.
 type NetworkShieldConfig struct {
 	Port         int      `json:"port"`
-	Protocol     string   `json:"protocol"`  // "tcp" | "udp"
-	Direction    string   `json:"direction"` // "in" | "out"
-	Action       string   `json:"action"`    // "restrict_to_cidrs" | "block_all" | "block_egress_ports"
+	Protocol     string   `json:"protocol"`  // "tcp" | "udp" | "any"
+	Direction    string   `json:"direction"` // "in" | "out" | "both"
+	Action       string   `json:"action"`    // "restrict_to_cidrs" | "block_all" | "block_egress_ports" | "block_cidrs"
 	AllowedCIDRs []string `json:"allowed_cidrs,omitempty"`
+	BlockedCIDRs []string `json:"blocked_cidrs,omitempty"`
+	CountryCodes []string `json:"country_codes,omitempty"`
 	EgressPorts  []int    `json:"egress_ports,omitempty"`
 	ProcessPath  string   `json:"process_path,omitempty"`
 }

@@ -228,6 +228,9 @@ export default function SentinelDashboard() {
               if (incoming.severity === 'critical' || incoming.severity === 'high') {
                 addNotification(`Nueva alerta ${incoming.severity.toUpperCase()}: ${incoming.ruleTitle}`, 'error');
                 playAlertBeep();
+              } else if ((incoming.ruleId || '').startsWith('ssh/')) {
+                addNotification(`Aviso SSH: ${incoming.ruleTitle}`, 'warning');
+                playAlertBeep();
               }
             } else if (msg.type === 'event' && msg.payload) {
               const kind = msg.payload.kind;
@@ -1256,7 +1259,7 @@ export default function SentinelDashboard() {
           )}
 
           {activeTab === 'predictive' && (
-            <PredictiveDefenseView />
+            <PredictiveDefenseView agents={agents} />
           )}
 
           {/* USERS */}

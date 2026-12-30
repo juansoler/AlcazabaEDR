@@ -4,13 +4,17 @@ package vpatch
 
 import (
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 
 	"sentinel/pkg/common"
 )
 
-const winNetShieldPrefix = "Sentinel VPatch "
+const (
+	winNetShieldPrefix = "Sentinel VPatch "
+	winCIDRChunkSize   = 150
+)
 
 // Apply replaces all managed Windows Firewall virtual patch rules with the active set.
 func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []string) {
@@ -32,11 +36,59 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 			proto = "TCP"
 		}
 		dir := strings.ToLower(strings.TrimSpace(cfg.Direction))
-		if dir != "in" && dir != "out" {
+		if dir != "in" && dir != "out" && dir != "both" {
 			dir = "in"
 		}
 
 		switch strings.ToLower(strings.TrimSpace(cfg.Action)) {
+		case "block_cidrs":
+			valid := filterSafeBlockedCIDRs(cfg.BlockedCIDRs, serverIP)
+			if len(valid) == 0 {
+				continue
+			}
+			dirs := []string{dir}
+			if dir == "both" {
+				dirs = []string{"in", "out"}
+			}
+			ruleApplied := false
+			for _, d := range dirs {
+				for i := 0; i < len(valid); i += winCIDRChunkSize {
+					end := i + winCIDRChunkSize
+					if end > len(valid) {
+						end = len(valid)
+					}
+					batch := valid[i:end]
+					name := fmt.Sprintf("%s-%s-b%d", ruleName, d, i/winCIDRChunkSize)
+					args := []string{
+						"advfirewall", "firewall", "add", "rule",
+						"name=" + name,
+						"dir=" + d,
+						"action=block",
+						"protocol=" + proto,
+						"remoteip=" + strings.Join(batch, ","),
+					}
+					if cfg.Port > 0 && proto != "ANY" {
+						if d == "out" {
+							args = append(args, "remoteport="+strconv.Itoa(cfg.Port))
+						} else {
+							args = append(args, "localport="+strconv.Itoa(cfg.Port))
+						}
+					}
+					if cfg.ProcessPath != "" {
+						args = append(args, "program="+cfg.ProcessPath)
+					}
+					if out, err := e.runCmd("netsh", args...); err != nil {
+						errs = append(errs, fmt.Sprintf("netsh %s failed: %v: %s", name, err, strings.TrimSpace(string(out))))
+						continue
+					}
+					e.activeIDs = append(e.activeIDs, name)
+					ruleApplied = true
+				}
+			}
+			if ruleApplied {
+				applied++
+			}
+
 		case "restrict_to_cidrs":
 			ranges := computeIPv4ComplementRanges(cfg.AllowedCIDRs, serverIP)
 			if len(ranges) == 0 {
@@ -168,6 +220,43 @@ func hasIPv6Entry(entries []string) bool {
 		}
 	}
 	return false
+}
+
+func filterSafeBlockedCIDRs(raw []string, serverIP net.IP) []string {
+	out := make([]string, 0, len(raw))
+	seen := make(map[string]bool, len(raw))
+	for _, item := range raw {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		_, ipNet, err := net.ParseCIDR(item)
+		if err != nil {
+			if ip := net.ParseIP(item); ip != nil && ip.To4() != nil {
+				if serverIP != nil && serverIP.Equal(ip) {
+					continue
+				}
+				c := ip.String() + "/32"
+				if !seen[c] {
+					seen[c] = true
+					out = append(out, c)
+				}
+			}
+			continue
+		}
+		if ipNet.IP.To4() == nil {
+			continue
+		}
+		if serverIP != nil && ipNet.Contains(serverIP) {
+			continue
+		}
+		c := ipNet.String()
+		if !seen[c] {
+			seen[c] = true
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 // CleanupAll removes previously created Windows Firewall virtual patch rules,

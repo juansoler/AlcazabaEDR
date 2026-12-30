@@ -29,6 +29,7 @@ import (
 	"sentinel/pkg/server/emailproxy"
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/fleet"
+	"sentinel/pkg/server/geoblock"
 	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/maintenance"
 	"sentinel/pkg/server/notify"
@@ -357,6 +358,9 @@ func main() {
 	onAlertFn := func(alert detection.Alert) {
 		if server.vpatchServer != nil {
 			server.vpatchServer.RecordFromAlert(alert)
+		}
+		if server.predictiveServer != nil {
+			server.predictiveServer.IngestAlert(alert)
 		}
 		autoContained := responseServer.EvaluateAutoPrevention(alert)
 		if notifier != nil && (strings.EqualFold(alert.Severity, "high") || strings.EqualFold(alert.Severity, "critical")) {
@@ -882,8 +886,10 @@ func main() {
 
 	kevClient := vpatch.NewKEVClient("data", "", nil)
 	vpatchServer := NewVPatchServer(vpatchMgr, kevClient, fleetMgr, streamManager, wsHub)
+	vpatchServer.geoBlock = geoblock.NewManager("data")
 	server.vpatchServer = vpatchServer
 	server.predictiveServer = NewPredictiveServer()
+	server.predictiveServer.SetServer(server)
 	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
 
 	endpointAuthMgr := NewEndpointAuthManager(startupCtx, pgClient, "data", streamManager)

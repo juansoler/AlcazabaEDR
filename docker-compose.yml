@@ -25,7 +25,7 @@ services:
       context: .
       dockerfile: Dockerfile.server
       args:
-        SENTINEL_VERSION: ${SENTINEL_VERSION:-1.43.4}
+        SENTINEL_VERSION: ${SENTINEL_VERSION:-1.47.0}
     environment:
       GRPC_PORT: ${GRPC_PORT:-50051}
       HTTP_PORT: ${HTTP_PORT:-8080}
@@ -81,6 +81,12 @@ services:
       SENTINEL_SIGNING_KEY: ${SENTINEL_SIGNING_KEY:-}
       SENTINEL_EVENT_TIMEOUT: ${SENTINEL_EVENT_TIMEOUT:-5s}
       SENTINEL_ENABLE_TEST_API: ${SENTINEL_ENABLE_TEST_API:-false}
+      # AI SOC multi-agent LLM configuration (optional; deterministic offline
+      # mode always stays active when disabled or unreachable).
+      AI_SOC_ENABLED: ${AI_SOC_ENABLED:-false}
+      AI_SOC_LLM_URL: ${AI_SOC_LLM_URL:-}
+      AI_SOC_LLM_MODEL: ${AI_SOC_LLM_MODEL:-}
+      AI_SOC_LLM_API_KEY: ${AI_SOC_LLM_API_KEY:-}
       # Required metadata store (agent registry and file hash verdicts).
       # Without it the server runs in development mode.
       POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://${POSTGRES_USER:-sentinel}:${POSTGRES_PASSWORD:-sentinel}@postgres:5432/${POSTGRES_DB:-sentinel}}

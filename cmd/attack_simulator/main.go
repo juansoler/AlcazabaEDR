@@ -4,16 +4,15 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"time"
 )
 
 var serverURL = getEnv("SENTINEL_SERVER_URL", "http://localhost:8080")
-var hostID = "TEST-HOST-001"
-
-// apiKey se lee de SENTINEL_API_KEY (la misma que usa el servidor).
 var apiKey = os.Getenv("SENTINEL_API_KEY")
 
 func getEnv(key, defaultValue string) string {
@@ -23,206 +22,106 @@ func getEnv(key, defaultValue string) string {
 	return defaultValue
 }
 
-func main() {
-	hostname, _ := os.Hostname()
-	if hostname != "" {
-		hostID = fmt.Sprintf("%s-%d", hostname, time.Now().Unix()%10000)
-	}
+var cliScenarios = []struct {
+	num   string
+	id    string
+	label string
+}{
+	{"1", "ransomware", "Ransomware y Cifradores (vssadmin + alta entropía + nota rescate)"},
+	{"2", "deception", "Señuelos y Honeytokens (.env.backup.canary + acceso PowerShell)"},
+	{"3", "exfiltration", "Exfiltración No Autorizada (rclone + puerto 9000)"},
+	{"4", "ssh_unauthorized", "SSH No Autorizado y Fuerza Bruta (authorized_keys + 4 IPs)"},
+	{"5", "c2_network", "Conexiones C2 sospechosas y Reverse Shell Linux"},
+	{"6", "credentials", "Robo de Credenciales (LSASS + Infostealer + exposición .env)"},
+	{"7", "persistence_evasion", "Persistencia, Evasión, AMSI, Defender y Masquerading"},
+	{"8", "lateral_movement", "Movimiento Lateral (WMI + ClickFix mshta + Office->PS->Net)"},
+	{"9", "cve_exploit", "Explotación CVE-2024-4577, CES, Patch Diff y Attack Path"},
+	{"10", "ai_adversary", "Reconocimiento IA Distribuido y Adaptativo (4 IPs)"},
+	{"11", "ai_agent_abuse", "Abuso de MCP y Prompt Injection (OWASP ASI01-ASI10)"},
+}
 
-	fmt.Println("==================================================")
-	fmt.Println("SENTINEL EDR - Simulador de Ataque (REST API)")
-	fmt.Println("==================================================")
-	fmt.Println()
-	fmt.Println("Este programa genera eventos maliciosos para probar el EDR")
-	fmt.Println()
+func main() {
+	fmt.Println("==========================================================")
+	fmt.Println("ALCAZABA EDR - Batería de Simulacros Predictivos (11 tipos)")
+	fmt.Println("==========================================================")
+	fmt.Printf("Servidor: %s\n\n", serverURL)
 
 	if len(os.Args) > 1 {
-		arg := os.Args[1]
-		switch arg {
-		case "1":
-			simulateSuspiciousProcess()
-			return
-		case "2":
-			simulateMaliciousIP()
-			return
-		case "3":
-			simulateNonStandardPort()
-			return
-		case "4":
-			simulateMasquerading()
-			return
-		case "5", "all":
-			simulateAllAttacks()
+		arg := strings.ToLower(strings.TrimSpace(os.Args[1]))
+		if arg == "all" || arg == "12" {
+			runDrillScenario("all")
 			return
 		}
+		if arg == "ssh" {
+			arg = "ssh_unauthorized"
+		} else if arg == "c2" {
+			arg = "c2_network"
+		} else if arg == "persistence" {
+			arg = "persistence_evasion"
+		} else if arg == "lateral" {
+			arg = "lateral_movement"
+		} else if arg == "cve" {
+			arg = "cve_exploit"
+		} else if arg == "adversary" {
+			arg = "ai_adversary"
+		} else if arg == "aisoc" {
+			arg = "ai_agent_abuse"
+		}
+		for _, s := range cliScenarios {
+			if arg == s.num || arg == s.id {
+				runDrillScenario(s.id)
+				return
+			}
+		}
+		fmt.Printf("Escenario desconocido: %s\n", arg)
+		os.Exit(1)
 	}
 
 	showMenu()
 }
 
 func showMenu() {
-	fmt.Println("[1] Proceso sospechoso (no firmado, temp)")
-	fmt.Println("[2] Conexion a IP maliciosa (C2)")
-	fmt.Println("[3] Puerto no estandar (exfiltracion)")
-	fmt.Println("[4] Masquerading (suplantacion)")
-	fmt.Println("[5] TODOS LOS ATAQUES")
-	fmt.Println("[0] Salir")
+	for _, s := range cliScenarios {
+		fmt.Printf("[%2s] %s\n", s.num, s.label)
+	}
+	fmt.Println("[12] EJECUTAR BATERIA COMPLETA (TODOS LOS SIMULACROS)")
+	fmt.Println("[ 0] Salir")
 	fmt.Println()
-	fmt.Print("Opcion: ")
+	fmt.Print("Opción: ")
 
-	var opcion string
-	fmt.Scanln(&opcion)
+	var opt string
+	_, _ = fmt.Scanln(&opt)
+	opt = strings.TrimSpace(opt)
 	fmt.Println()
 
-	switch opcion {
-	case "1":
-		simulateSuspiciousProcess()
-	case "2":
-		simulateMaliciousIP()
-	case "3":
-		simulateNonStandardPort()
-	case "4":
-		simulateMasquerading()
-	case "5":
-		simulateAllAttacks()
-	case "0":
-		fmt.Println("Adios!")
+	if opt == "0" {
 		os.Exit(0)
-	default:
-		fmt.Println("Opcion invalida")
+	}
+	if opt == "12" || strings.EqualFold(opt, "all") {
+		runDrillScenario("all")
+	} else {
+		found := false
+		for _, s := range cliScenarios {
+			if opt == s.num || strings.EqualFold(opt, s.id) {
+				runDrillScenario(s.id)
+				found = true
+				break
+			}
+		}
+		if !found {
+			fmt.Println("Opción inválida")
+		}
 	}
 	fmt.Println()
 	showMenu()
 }
 
-func simulateSuspiciousProcess() {
-	fmt.Println("SIMULANDO: Proceso Sospechoso")
-	fmt.Println("  Ejecutando: svch0st.exe desde C:/Temp/")
-	fmt.Println("  - No firmado digitalmente")
-	fmt.Println("  - Ubicacion en TEMP")
-	fmt.Println()
-	sendEvent("process", map[string]interface{}{
-		"event_id":   fmt.Sprintf("suspicious_svch0st_%d", time.Now().UnixNano()),
-		"host_id":    hostID,
-		"event_type": "process",
-		"timestamp":  time.Now().Unix(),
-		"process": map[string]interface{}{
-			"name":         "svch0st.exe",
-			"path":         "C:/Temp/svch0st.exe",
-			"pid":          12345 + time.Now().Unix()%10000,
-			"command_line": "powershell -encodedcommand ABC123",
-			"parent_name":  "cmd.exe",
-			"parent_pid":   1234,
-			"user":         "TEST\\Admin",
-		},
-	})
-	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
-}
-
-func simulateMaliciousIP() {
-	fmt.Println("SIMULANDO: Conexion C2")
-	fmt.Println("  IP: 91.219.236.166:4444")
-	fmt.Println("  Proceso: powershell.exe")
-	fmt.Println()
-	sendEvent("network", map[string]interface{}{
-		"event_id":   fmt.Sprintf("network_c2_%d", time.Now().UnixNano()),
-		"host_id":    hostID,
-		"event_type": "network",
-		"timestamp":  time.Now().Unix(),
-		"network": map[string]interface{}{
-			"protocol":       "TCP",
-			"local_address":  "192.168.1.100",
-			"local_port":     54321,
-			"remote_address": "91.219.236.166",
-			"remote_port":    4444,
-			"state":          "ESTABLISHED",
-			"pid":            1234,
-			"process_name":   "powershell.exe",
-		},
-	})
-	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
-}
-
-func simulateNonStandardPort() {
-	fmt.Println("SIMULANDO: Exfiltracion")
-	fmt.Println("  Puerto: 9000")
-	fmt.Println("  Proceso: upload.exe")
-	fmt.Println()
-	sendEvent("network", map[string]interface{}{
-		"event_id":   fmt.Sprintf("network_exfil_%d", time.Now().UnixNano()),
-		"host_id":    hostID,
-		"event_type": "network",
-		"timestamp":  time.Now().Unix(),
-		"network": map[string]interface{}{
-			"protocol":       "TCP",
-			"local_address":  "192.168.1.100",
-			"local_port":     54321,
-			"remote_address": "203.0.113.50",
-			"remote_port":    9000,
-			"state":          "ESTABLISHED",
-			"pid":            5678,
-			"process_name":   "upload.exe",
-		},
-	})
-	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
-}
-
-func simulateMasquerading() {
-	fmt.Println("SIMULANDO: Masquerading")
-	fmt.Println("  Nombre: expl0rer.exe")
-	fmt.Println("  Ubicacion: C:/Temp/")
-	fmt.Println()
-	sendEvent("process", map[string]interface{}{
-		"event_id":   fmt.Sprintf("masquerading_%d", time.Now().UnixNano()),
-		"host_id":    hostID,
-		"event_type": "process",
-		"timestamp":  time.Now().Unix(),
-		"process": map[string]interface{}{
-			"name":         "expl0rer.exe",
-			"path":         "C:/Temp/expl0rer.exe",
-			"pid":          9999,
-			"command_line": "expl0rer.exe /c calc.exe",
-			"parent_name":  "cmd.exe",
-			"parent_pid":   1234,
-			"user":         "TEST\\Admin",
-		},
-	})
-	fmt.Println("  Evento enviado: el servidor lo evalua con las mismas reglas que un agente.")
-}
-
-func simulateAllAttacks() {
-	fmt.Println("EJECUTANDO TODOS LOS ATAQUES")
-	fmt.Println()
-	time.Sleep(300 * time.Millisecond)
-	fmt.Println("  [1/4] Proceso sospechoso...")
-	simulateSuspiciousProcess()
-	fmt.Println()
-	time.Sleep(300 * time.Millisecond)
-	fmt.Println("  [2/4] Conexion C2...")
-	simulateMaliciousIP()
-	fmt.Println()
-	time.Sleep(300 * time.Millisecond)
-	fmt.Println("  [3/4] Exfiltracion...")
-	simulateNonStandardPort()
-	fmt.Println()
-	time.Sleep(300 * time.Millisecond)
-	fmt.Println("  [4/4] Masquerading...")
-	simulateMasquerading()
-	fmt.Println()
-	fmt.Println("TODOS LOS EVENTOS ENVIADOS - Revisa la UI en http://localhost:3002")
-}
-
-func sendEvent(eventType string, data map[string]interface{}) {
-	jsonData, err := json.Marshal(data)
+func runDrillScenario(scenarioID string) {
+	payload, _ := json.Marshal(map[string]string{"scenario": scenarioID})
+	url := strings.TrimRight(serverURL, "/") + "/api/v1/predictive/drill/run"
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(payload))
 	if err != nil {
-		fmt.Printf("Error serializando evento: %v\n", err)
-		return
-	}
-
-	url := fmt.Sprintf("%s/api/v1/events", serverURL)
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(jsonData))
-	if err != nil {
-		fmt.Printf("Error creando peticion: %v\n", err)
+		fmt.Printf("Error creando petición: %v\n", err)
 		return
 	}
 	req.Header.Set("Content-Type", "application/json")
@@ -230,21 +129,61 @@ func sendEvent(eventType string, data map[string]interface{}) {
 		req.Header.Set("X-API-Key", apiKey)
 	}
 
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		fmt.Printf("Error enviando evento: %v\n", err)
+		fmt.Printf("Error conectando con %s: %v\n", url, err)
 		return
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
-		fmt.Printf("  Evento %s enviado correctamente (HTTP %d)\n", eventType, resp.StatusCode)
-	} else if resp.StatusCode == http.StatusUnauthorized {
-		fmt.Println("  Error 401: configura SENTINEL_API_KEY con la misma clave del servidor")
-	} else {
-		fmt.Printf("  Error del servidor (HTTP %d)\n", resp.StatusCode)
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		fmt.Printf("Error HTTP %d: configura SENTINEL_API_KEY con permisos admin\n", resp.StatusCode)
+		return
 	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		fmt.Printf("Error del servidor (HTTP %d): %s\n", resp.StatusCode, string(body))
+		return
+	}
+
+	var out struct {
+		TotalScenarios int `json:"total_scenarios"`
+		Passed         int `json:"passed"`
+		Failed         int `json:"failed"`
+		TotalAlerts    int `json:"total_alerts"`
+		Results        []struct {
+			ScenarioID      string   `json:"scenario_id"`
+			Title           string   `json:"title"`
+			MITRE           string   `json:"mitre"`
+			EventsSent      int      `json:"events_sent"`
+			AlertsTriggered int      `json:"alerts_triggered"`
+			RuleIDs         []string `json:"rule_ids"`
+			PredictiveHits  []string `json:"predictive_hits"`
+			Passed          bool     `json:"passed"`
+			DurationMs      int64    `json:"duration_ms"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &out); err != nil {
+		fmt.Println(string(body))
+		return
+	}
+
+	for _, r := range out.Results {
+		tag := "PASS"
+		if !r.Passed {
+			tag = "FAIL"
+		}
+		fmt.Printf("[%s] %-22s | %s | alertas=%d | predictivo=%d | %dms\n",
+			tag, r.ScenarioID, r.MITRE, r.AlertsTriggered, len(r.PredictiveHits), r.DurationMs)
+		if len(r.RuleIDs) > 0 {
+			fmt.Printf("       reglas: %s\n", strings.Join(r.RuleIDs, ", "))
+		}
+		if len(r.PredictiveHits) > 0 {
+			fmt.Printf("       hits:   %s\n", strings.Join(r.PredictiveHits, ", "))
+		}
+	}
+	fmt.Printf("\nResumen: %d/%d PASS | %d alertas reales disparadas\n", out.Passed, out.TotalScenarios, out.TotalAlerts)
 }
 
 func init() {

@@ -24,16 +24,66 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 	serverIP := resolveServerIP(e.serverAddr)
 	var inputRules []string
 	var outputRules []string
+	var setDefs []string
 	var errs []string
 	applied := 0
+	geoSetIdx := 0
 
 	for _, rule := range active {
 		cfg := rule.NetworkShield
 		proto := strings.ToLower(strings.TrimSpace(cfg.Protocol))
-		if proto != "udp" {
+		if proto != "udp" && proto != "any" {
 			proto = "tcp"
 		}
 		switch strings.ToLower(strings.TrimSpace(cfg.Action)) {
+		case "block_cidrs":
+			var v4, v6 []string
+			for _, c := range cfg.BlockedCIDRs {
+				canonical, fam, ok := validateNFTAddrOrCIDR(c)
+				if !ok {
+					errs = append(errs, fmt.Sprintf("invalid CIDR/IP %q in rule %s skipped", c, rule.ID))
+					continue
+				}
+				if fam == "ip6" {
+					v6 = append(v6, canonical)
+				} else {
+					v4 = append(v4, canonical)
+				}
+			}
+			if len(v4) == 0 && len(v6) == 0 {
+				continue
+			}
+			dir := strings.ToLower(strings.TrimSpace(cfg.Direction))
+			if dir != "in" && dir != "out" && dir != "both" {
+				dir = "in"
+			}
+			portMatch := ""
+			if cfg.Port > 0 && proto != "any" {
+				portMatch = fmt.Sprintf(" %s dport %d", proto, cfg.Port)
+			}
+			geoSetIdx++
+			if len(v4) > 0 {
+				setName := fmt.Sprintf("geo_v4_%d", geoSetIdx)
+				setDefs = append(setDefs, fmt.Sprintf("\tset %s {\n\t\ttype ipv4_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}", setName, strings.Join(v4, ", ")))
+				if dir == "in" || dir == "both" {
+					inputRules = append(inputRules, fmt.Sprintf("\t\tip saddr @%s%s drop", setName, portMatch))
+				}
+				if dir == "out" || dir == "both" {
+					outputRules = append(outputRules, fmt.Sprintf("\t\tip daddr @%s%s drop", setName, portMatch))
+				}
+			}
+			if len(v6) > 0 {
+				setName := fmt.Sprintf("geo_v6_%d", geoSetIdx)
+				setDefs = append(setDefs, fmt.Sprintf("\tset %s {\n\t\ttype ipv6_addr\n\t\tflags interval\n\t\tauto-merge\n\t\telements = { %s }\n\t}", setName, strings.Join(v6, ", ")))
+				if dir == "in" || dir == "both" {
+					inputRules = append(inputRules, fmt.Sprintf("\t\tip6 saddr @%s%s drop", setName, portMatch))
+				}
+				if dir == "out" || dir == "both" {
+					outputRules = append(outputRules, fmt.Sprintf("\t\tip6 daddr @%s%s drop", setName, portMatch))
+				}
+			}
+			applied++
+
 		case "restrict_to_cidrs":
 			for _, c := range cfg.AllowedCIDRs {
 				canonical, fam, ok := validateNFTAddrOrCIDR(c)
@@ -83,6 +133,9 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 	script.WriteString(fmt.Sprintf("add table inet %s\n", linuxVPatchTable))
 	script.WriteString(fmt.Sprintf("flush table inet %s\n", linuxVPatchTable))
 	script.WriteString(fmt.Sprintf("table inet %s {\n", linuxVPatchTable))
+	for _, sdef := range setDefs {
+		script.WriteString(sdef + "\n")
+	}
 	script.WriteString("\tchain input {\n\t\ttype filter hook input priority -5; policy accept;\n")
 	script.WriteString("\t\tiif \"lo\" accept\n\t\tct state established,related accept\n")
 	if serverIP != nil {

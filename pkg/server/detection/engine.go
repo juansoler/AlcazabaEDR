@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -27,20 +29,37 @@ import (
 // literals against process command lines (as an earlier version did) is not
 // YARA and produced meaningless alerts, so it was removed.
 type MasterEngine struct {
-	sigmaEngine *DetectionEngine
-	iocEngine   *IOCEngine
-	urlMatcher  URLMatcher
-	urlRep      URLReputationEvaluator
-	enabled     bool
-	mu          sync.RWMutex
+	sigmaEngine      *DetectionEngine
+	iocEngine        *IOCEngine
+	urlMatcher       URLMatcher
+	urlRep           URLReputationEvaluator
+	enabled          bool
+	sshAlertsEnabled bool
+	mu               sync.RWMutex
 }
 
 func NewMasterEngine() *MasterEngine {
+	sshEnabled := !strings.EqualFold(strings.TrimSpace(os.Getenv("SSH_ALERTS_ENABLED")), "false")
 	return &MasterEngine{
-		sigmaEngine: NewDetectionEngine(),
-		iocEngine:   NewIOCEngine(nil),
-		enabled:     true,
+		sigmaEngine:      NewDetectionEngine(),
+		iocEngine:        NewIOCEngine(nil),
+		enabled:          true,
+		sshAlertsEnabled: sshEnabled,
 	}
+}
+
+// SetSSHAlertsEnabled toggles real-time SSH inbound/outbound connection alerts.
+func (m *MasterEngine) SetSSHAlertsEnabled(enabled bool) {
+	m.mu.Lock()
+	m.sshAlertsEnabled = enabled
+	m.mu.Unlock()
+}
+
+// SSHAlertsEnabled reports whether real-time SSH connection alerts are active.
+func (m *MasterEngine) SSHAlertsEnabled() bool {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.sshAlertsEnabled
 }
 
 // Initialize loads the rule sets. A rule file that cannot be parsed is
@@ -61,6 +80,7 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 func (m *MasterEngine) EvaluateEventWithContext(ctx context.Context, event *pb.Event, agentOS string, extra map[string]interface{}) ([]Alert, error) {
 	m.mu.RLock()
 	enabled := m.enabled
+	sshEnabled := m.sshAlertsEnabled
 	urlMatcher := m.urlMatcher
 	urlRep := m.urlRep
 	var hashMatcher FileIOCMatcher
@@ -93,7 +113,102 @@ func (m *MasterEngine) EvaluateEventWithContext(ctx context.Context, event *pb.E
 	allAlerts = append(allAlerts, evaluateAgentVPatchEvent(event)...)
 	allAlerts = append(allAlerts, evaluateURLAndDNSEvent(ctx, event, urlMatcher, urlRep)...)
 	allAlerts = append(allAlerts, evaluateAgentEmailEvent(event, urlMatcher, hashMatcher)...)
+	if sshEnabled {
+		allAlerts = append(allAlerts, evaluateSSHConnectionEvent(event)...)
+	}
 	return allAlerts, nil
+}
+
+func evaluateSSHConnectionEvent(event *pb.Event) []Alert {
+	if event == nil || event.EventType != pb.EventType_EVENT_TYPE_NETWORK {
+		return nil
+	}
+	netEv := event.GetNetwork()
+	if netEv == nil {
+		return nil
+	}
+	state := strings.ToUpper(strings.TrimSpace(netEv.State))
+	if state == "LISTEN" || state == "LISTENING" {
+		return nil
+	}
+	remoteStr := strings.TrimSpace(netEv.RemoteAddress)
+	if remoteStr == "" {
+		return nil
+	}
+	addr, err := netip.ParseAddr(remoteStr)
+	if err != nil || addr.IsLoopback() || addr.IsUnspecified() {
+		return nil
+	}
+
+	isInbound := netEv.LocalPort == 22
+	isOutbound := netEv.RemotePort == 22
+	if !isInbound && !isOutbound {
+		return nil
+	}
+
+	isPublic := !addr.IsPrivate() && !addr.IsLinkLocalUnicast()
+	sev := "medium"
+	if isPublic {
+		sev = "high"
+	}
+	score := 55.0
+	if isPublic {
+		score = 75.0
+	}
+
+	proc := strings.TrimSpace(netEv.ProcessName)
+	if proc == "" {
+		proc = "unknown"
+	}
+	direction := "inbound"
+	ruleID := "ssh/inbound_connection"
+	title := fmt.Sprintf("Conexión SSH entrante detectada (%s -> %s:22)", remoteStr, event.HostId)
+	desc := fmt.Sprintf("Se detectó una conexión SSH entrante desde %s:%d hacia %s:22 (estado=%s, proceso=%s, PID=%d).",
+		remoteStr, netEv.RemotePort, event.HostId, state, proc, netEv.Pid)
+	tags := []string{"ssh", "ssh_inbound", "attack.lateral_movement", "attack.t1021.004"}
+
+	if isOutbound && !isInbound {
+		direction = "outbound"
+		ruleID = "ssh/outbound_connection"
+		title = fmt.Sprintf("Conexión SSH saliente detectada (%s -> %s:22)", proc, remoteStr)
+		desc = fmt.Sprintf("Se detectó una conexión SSH saliente desde %s (%s, PID=%d) hacia %s:22 (estado=%s).",
+			event.HostId, proc, netEv.Pid, remoteStr, state)
+		tags = []string{"ssh", "ssh_outbound", "attack.lateral_movement", "attack.t1021.004"}
+	}
+
+	return []Alert{{
+		ID:          fmt.Sprintf("ssh_%s_%s_%d", direction, event.HostId, time.Now().UnixNano()),
+		RuleID:      ruleID,
+		RuleTitle:   title,
+		Severity:    sev,
+		Description: desc,
+		HostID:      event.HostId,
+		EventID:     event.EventId,
+		Timestamp:   time.Now(),
+		EventData: map[string]interface{}{
+			"direction":      direction,
+			"protocol":       netEv.Protocol,
+			"local_address":  netEv.LocalAddress,
+			"local_port":     int(netEv.LocalPort),
+			"remote_address": remoteStr,
+			"remote_port":    int(netEv.RemotePort),
+			"state":          state,
+			"pid":            int(netEv.Pid),
+			"process_name":   proc,
+			"public_ip":      isPublic,
+		},
+		Category:        "network",
+		Tags:            tags,
+		Status:          "new",
+		Score:           score,
+		DetectionMethod: "network_policy",
+		DetectionType:   "ssh_connection",
+		Engine:          "ssh_monitor",
+		EngineVersion:   "1",
+		Source:          "agent_network",
+		IOCType:         "ip",
+		IOCValue:        remoteStr,
+	}}
 }
 
 func evaluateAgentVPatchEvent(event *pb.Event) []Alert {

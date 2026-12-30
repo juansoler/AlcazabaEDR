@@ -18,6 +18,7 @@ import (
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/fleet"
+	"sentinel/pkg/server/geoblock"
 	"sentinel/pkg/server/vpatch"
 )
 
@@ -25,6 +26,7 @@ import (
 // testing exploit payloads, viewing blocked events, and assessing fleet CVE/KEV exposure.
 type VPatchServer struct {
 	manager       *vpatch.Manager
+	geoBlock      *geoblock.Manager
 	kev           *vpatch.KEVClient
 	fleetMgr      *fleet.Manager
 	streamManager *AgentStreamManager
@@ -68,6 +70,9 @@ func (vs *VPatchServer) SyncHost(hostID string) error {
 		return nil
 	}
 	rules := vs.manager.RulesForHost(hostID)
+	if vs.geoBlock != nil {
+		rules = append(rules, vs.geoBlock.RulesForHost(hostID)...)
+	}
 	raw, err := json.Marshal(actionDispatchParams{
 		TargetID:   hostID,
 		TargetType: "host",

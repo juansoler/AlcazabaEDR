@@ -2,6 +2,8 @@ package main
 
 import (
 	"net/http"
+	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 
@@ -9,6 +11,7 @@ import (
 	"sentinel/pkg/server/aisoc"
 	"sentinel/pkg/server/attackgraph"
 	"sentinel/pkg/server/deception"
+	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enterprise"
 	"sentinel/pkg/server/protection"
 	"sentinel/pkg/server/radar"
@@ -20,6 +23,7 @@ import (
 // (P2 Exposure & Attack Path Graph, P3 AI Adversary/Deception/Radar/Protection,
 // P4 Multi-Agent AI SOC, P5 Enterprise Approvals & Prometheus metrics).
 type PredictiveServer struct {
+	server      *Server
 	vulnEngine  *vuln.Engine
 	surfaceEng  *surface.Engine
 	attackGraph *attackgraph.Graph
@@ -31,6 +35,8 @@ type PredictiveServer struct {
 }
 
 func NewPredictiveServer() *PredictiveServer {
+	coord := aisoc.NewCoordinator()
+	coord.SetConfigPath("data/aisoc_config.json")
 	return &PredictiveServer{
 		vulnEngine:  vuln.NewEngine(),
 		surfaceEng:  surface.NewEngine(),
@@ -38,9 +44,71 @@ func NewPredictiveServer() *PredictiveServer {
 		adversary:   aiadversary.NewDetector(0),
 		deception:   deception.NewManager(),
 		protection:  protection.NewEngine(),
-		aisocCoord:  aisoc.NewCoordinator(),
+		aisocCoord:  coord,
 		approvals:   enterprise.NewApprovalManager(),
 	}
+}
+
+// SetServer links the main gRPC/ingest server so live drills flow through the real ingestion path.
+func (ps *PredictiveServer) SetServer(s *Server) {
+	if ps == nil {
+		return
+	}
+	ps.server = s
+}
+
+// IngestAlert feeds live EDR alerts into predictive engines (AI Adversary & Kill-Chain tracking).
+func (ps *PredictiveServer) IngestAlert(alert detection.Alert) {
+	if ps == nil || alert.HostID == "" {
+		return
+	}
+	ruleLower := strings.ToLower(alert.RuleID)
+	titleLower := strings.ToLower(alert.RuleTitle)
+	phase := aiadversary.PhaseRecon
+	switch {
+	case strings.Contains(ruleLower, "ransom") || strings.Contains(ruleLower, "edr-015") || strings.Contains(ruleLower, "entropy"):
+		phase = aiadversary.PhaseExecution
+	case strings.Contains(ruleLower, "edr-007") || strings.Contains(ruleLower, "edr-024") || strings.Contains(titleLower, "credential") || strings.Contains(titleLower, "lsass"):
+		phase = aiadversary.PhaseCredAccess
+	case strings.Contains(ruleLower, "edr-017") || strings.Contains(ruleLower, "edr-019") || strings.Contains(ruleLower, "registry/") || strings.Contains(ruleLower, "fim/"):
+		phase = aiadversary.PhasePersistence
+	case strings.Contains(ruleLower, "edr-026") || strings.Contains(ruleLower, "vpatch/"):
+		phase = aiadversary.PhaseExploitAttempt
+	case strings.Contains(ruleLower, "edr-008") || strings.Contains(titleLower, "lateral") || strings.Contains(titleLower, "wmic"):
+		phase = aiadversary.PhaseLateralMovement
+	case strings.Contains(ruleLower, "seq-"):
+		phase = aiadversary.PhaseExecution
+	case strings.Contains(alert.Category, "network"):
+		phase = aiadversary.PhaseVulnProbe
+	}
+
+	srcIP := ""
+	targetPath := ""
+	if alert.EventData != nil {
+		if v, ok := alert.EventData["remote_address"].(string); ok {
+			srcIP = v
+		}
+		if v, ok := alert.EventData["url"].(string); ok && v != "" {
+			targetPath = v
+		} else if v, ok := alert.EventData["path"].(string); ok && v != "" {
+			targetPath = v
+		} else if v, ok := alert.EventData["file_path"].(string); ok && v != "" {
+			targetPath = v
+		}
+	}
+	ts := alert.Timestamp
+	if ts.IsZero() {
+		ts = time.Now().UTC()
+	}
+	ps.adversary.Observe(aiadversary.Signal{
+		EventID:      alert.ID,
+		TargetHostID: alert.HostID,
+		SourceIP:     srcIP,
+		TargetPath:   targetPath,
+		Technique:    alert.RuleID,
+		Phase:        phase,
+		Timestamp:    ts,
+	})
 }
 
 func (ps *PredictiveServer) SetupRoutes(api *gin.RouterGroup) {
@@ -64,11 +132,15 @@ func (ps *PredictiveServer) SetupRoutes(api *gin.RouterGroup) {
 		pred.GET("/mitigations", ps.ListMitigations)
 		pred.POST("/mitigations/:id/approve", requireAdmin(), ps.ApproveMitigation)
 		pred.POST("/mitigations/:id/rollback", requireAdmin(), ps.RollbackMitigation)
+		pred.GET("/drill/scenarios", ps.ListDrillScenarios)
+		pred.POST("/drill/run", requireAdmin(), ps.RunDrill)
 	}
 
 	ai := api.Group("/aisoc")
 	{
 		ai.GET("/status", ps.GetAISOCStatus)
+		ai.GET("/config", ps.GetAISOCConfig)
+		ai.PUT("/config", requireAdmin(), ps.UpdateAISOCConfig)
 		ai.POST("/investigate", ps.RunAISOCInvestigation)
 		ai.GET("/investigations", ps.ListAISOCInvestigations)
 	}
@@ -208,6 +280,27 @@ func (ps *PredictiveServer) RollbackMitigation(c *gin.Context) {
 
 func (ps *PredictiveServer) GetAISOCStatus(c *gin.Context) {
 	c.JSON(http.StatusOK, ps.aisocCoord.Status())
+}
+
+func (ps *PredictiveServer) GetAISOCConfig(c *gin.Context) {
+	c.JSON(http.StatusOK, ps.aisocCoord.GetConfig())
+}
+
+func (ps *PredictiveServer) UpdateAISOCConfig(c *gin.Context) {
+	var cfg aisoc.LLMConfig
+	if err := c.ShouldBindJSON(&cfg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	if err := ps.aisocCoord.UpdateConfig(cfg); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{
+		"status": "updated",
+		"config": ps.aisocCoord.GetConfig(),
+		"aisoc":  ps.aisocCoord.Status(),
+	})
 }
 
 func (ps *PredictiveServer) RunAISOCInvestigation(c *gin.Context) {

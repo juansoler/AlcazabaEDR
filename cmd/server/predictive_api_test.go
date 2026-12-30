@@ -16,7 +16,7 @@ func TestPredictiveServer_EndpointsAndRBAC(t *testing.T) {
 	ps := NewPredictiveServer()
 	api := r.Group("/api/v1")
 	api.Use(func(c *gin.Context) {
-		c.Set("role", "viewer")
+		c.Set("auth_role", RoleViewer)
 		c.Next()
 	})
 	ps.SetupRoutes(api)
