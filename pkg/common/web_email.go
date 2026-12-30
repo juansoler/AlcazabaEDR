@@ -395,7 +395,7 @@ var protectedGlobalPlatformSuffixes = []string{
 	"facebook.com", "fb.com", "fbcdn.net", "instagram.com", "whatsapp.com",
 	"whatsapp.net", "meta.com", "messenger.com", "threads.net", "twitter.com",
 	"x.com", "twimg.com", "tiktok.com", "reddit.com", "wikipedia.org",
-	"wikimedia.org",
+	"wikimedia.org", "telegram.org", "t.me",
 	// Cloud / Dev / Major SaaS
 	"cloudflare.com", "github.com", "githubusercontent.com", "gitlab.com",
 	"bitbucket.org", "npmjs.org", "pypi.org", "docker.com", "docker.io",

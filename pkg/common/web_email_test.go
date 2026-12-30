@@ -168,6 +168,9 @@ func TestIsSharedHostingDomain_ProtectsGlobalPlatforms(t *testing.T) {
 		"drive.google.com",
 		"urlscan.io",
 		"www.virustotal.com",
+		"telegram.org",
+		"api.telegram.org",
+		"t.me",
 	}
 	for _, d := range shouldProtect {
 		if !IsSharedHostingDomain(d) {

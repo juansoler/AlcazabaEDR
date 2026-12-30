@@ -413,6 +413,9 @@ func (s *etwSink) handleDNSQuery(ev etwRawEvent) {
 		return
 	}
 	pid := int(ev.processID)
+	if pid == os.Getpid() {
+		return
+	}
 	procName, procPath, _ := s.collector.LookupProcess(pid)
 	select {
 	case s.eventCh <- &DNSQueryData{

@@ -164,23 +164,32 @@ func blockDomainOrURL(target string) actionResult {
 		return actionFail("refusing to sinkhole shared hosting domain %s", domain)
 	}
 
+	// Best-effort firewall IP block for active connections / DoH bypasses.
+	// Resolve BEFORE writing the hosts sinkhole so we capture the real public IPs
+	// rather than 0.0.0.0. Track blocked IPs per domain so unblockDomainOrURL can
+	// cleanly reverse them.
+	var resolvedIPs []string
+	if ips, err := lookupIPFn(domain); err == nil {
+		for _, ip := range ips {
+			if !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsUnspecified() {
+				if validIP, _ := validateBlockableIP(ip.String(), serverAddress()); validIP != nil {
+					resolvedIPs = append(resolvedIPs, validIP.String())
+				}
+			}
+		}
+	}
+
 	if err := writeManagedHostsBlock(hostsFilePathFn(), domains); err != nil {
 		return actionFail("failed to update hosts file: %v", err)
 	}
 	flushDNSCacheFn()
 	syncBrowserPolicyFn(domains, urls)
 
-	// Best-effort firewall IP block for active connections / DoH bypasses.
-	// Track blocked IPs per domain so unblockDomainOrURL can cleanly reverse them.
-	if ips, err := lookupIPFn(domain); err == nil {
+	if len(resolvedIPs) > 0 {
 		var recorded []string
-		for _, ip := range ips {
-			if !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsUnspecified() {
-				if validIP, _ := validateBlockableIP(ip.String(), serverAddress()); validIP != nil {
-					if r := blockIPFn(validIP.String()); r.Success {
-						recorded = append(recorded, validIP.String())
-					}
-				}
+		for _, ipStr := range resolvedIPs {
+			if r := blockIPFn(ipStr); r.Success {
+				recorded = append(recorded, ipStr)
 			}
 		}
 		if len(recorded) > 0 {

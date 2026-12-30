@@ -125,6 +125,9 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			}},
 		}, true
 	case *collectors.DNSQueryData:
+		if d.PID > 0 && d.PID == os.Getpid() {
+			return nil, false
+		}
 		proc := d.ProcessPath
 		if proc == "" {
 			proc = d.ProcessName
