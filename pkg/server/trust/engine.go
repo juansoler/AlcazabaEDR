@@ -110,7 +110,7 @@ func AssessFIM(filePath, op string, ctx *agenttrust.FIMTrustContext) Assessment 
 
 	// Only suppress when signature is valid AND path is coherent AND matches a known update profile
 	exePath := ""
-	if len(ctx.Task.ExecCommands) > 0 {
+	if ctx.Task != nil && len(ctx.Task.ExecCommands) > 0 {
 		exePath = ctx.Task.ExecCommands[0]
 	}
 	exeBase := strings.ToLower(filepath.Base(strings.ReplaceAll(exePath, `\`, "/")))

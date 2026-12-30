@@ -221,9 +221,17 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 			s.options.Logf("ingest: %v", result.Err)
 		}
 
-		// Signature detection sees the original event, on every delivery:
-		// two identical events are still two detections of one behaviour.
-		engineAlerts, err := s.engine.EvaluateEvent(ctx, event, s.options.AgentOS(event.GetHostId()))
+		// Signature detection sees the original event (plus pipeline-enriched
+		// fields like parent_command_line) on every delivery.
+		type contextEngine interface {
+			EvaluateEventWithContext(ctx context.Context, event *pb.Event, agentOS string, extra map[string]interface{}) ([]detection.Alert, error)
+		}
+		var engineAlerts []detection.Alert
+		if ce, ok := s.engine.(contextEngine); ok {
+			engineAlerts, err = ce.EvaluateEventWithContext(ctx, event, s.options.AgentOS(event.GetHostId()), normalized.EnrichedData)
+		} else {
+			engineAlerts, err = s.engine.EvaluateEvent(ctx, event, s.options.AgentOS(event.GetHostId()))
+		}
 		if err != nil {
 			s.stats.engineErrors.Add(1)
 			result.Err = errors.Join(result.Err, fmt.Errorf("detection: %w", err))
@@ -477,9 +485,15 @@ func (s *Service) Stats() ServiceStats {
 func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.Alert {
 	factors := make([]string, 0, len(event.Factors))
 	details := make(map[string]interface{}, len(event.Factors))
+	scoreFactors := make([]detection.ScoreFactor, 0, len(event.Factors))
 	for _, factor := range event.Factors {
 		factors = append(factors, factor.Name)
 		details[factor.Name] = factor.Detail
+		scoreFactors = append(scoreFactors, detection.ScoreFactor{
+			Name:        factor.Name,
+			Weight:      float64(factor.Points),
+			Description: factor.Detail,
+		})
 	}
 
 	description := "Heuristic score based on: " + strings.Join(factors, ", ")
@@ -508,6 +522,7 @@ func HeuristicAlert(event *pipeline.NormalizedEvent, severity string) detection.
 		Tags:            heuristicTags(factors),
 		Status:          "new",
 		Score:           float64(event.Score),
+		ScoreBreakdown:  &detection.ScoreBreakdown{BaseScore: float64(event.Score), FinalScore: float64(event.Score), Factors: scoreFactors},
 		DetectionMethod: "heuristic",
 		DetectionType:   "behavior",
 		Engine:          detection.PipelineEngineName,
@@ -531,6 +546,9 @@ var heuristicFactorMITRE = map[string][]string{
 	"webserver_spawns_shell":               {"attack.initial_access", "attack.t1505.003", "attack.t1059"},
 	"encoded_or_hidden_script_execution":   {"attack.execution", "attack.t1059.001", "attack.t1027"},
 	"unauthorized_persistence_tamper":      {"attack.persistence", "attack.t1098.004"},
+	"clickfix_lure_execution":              {"attack.execution", "attack.t1204.002"},
+	"infostealer_vault_access":             {"attack.credential_access", "attack.t1555.003"},
+	"data_exfil_tool_usage":                {"attack.exfiltration", "attack.t1567.002"},
 	"script_interpreter_network":           {"attack.command_and_control", "attack.t1071"},
 	"commonly_abused_port":                 {"attack.command_and_control", "attack.t1071"},
 }

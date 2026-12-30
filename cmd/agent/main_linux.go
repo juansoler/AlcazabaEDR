@@ -140,25 +140,53 @@ func neutralizeQuarantined(path string) {
 	}
 }
 
-// blockNetworkTarget blocks an IP on Linux using nftables (with iptables fallback).
+func ensureLinuxBlockTable() error {
+	script := `add table inet sentinel_block
+table inet sentinel_block {
+	set blocked_v4 {
+		type ipv4_addr
+	}
+	set blocked_v6 {
+		type ipv6_addr
+	}
+	chain output {
+		type filter hook output priority 0; policy accept;
+		ip daddr @blocked_v4 drop
+		ip6 daddr @blocked_v6 drop
+	}
+	chain input {
+		type filter hook input priority 0; policy accept;
+		ip saddr @blocked_v4 drop
+		ip6 saddr @blocked_v6 drop
+	}
+}
+`
+	cmd := exec.Command("nft", "-f", "-")
+	cmd.Stdin = strings.NewReader(script)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("nft init failed (%v): %s", err, strings.TrimSpace(string(out)))
+	}
+	return nil
+}
+
+// blockNetworkTarget blocks an IP on Linux using nftables sets (with iptables fallback).
 func blockNetworkTarget(target string) actionResult {
 	ip, rejectReason := validateBlockableIP(target, serverAddress())
 	if ip == nil {
 		return actionFail("%s", rejectReason)
 	}
 	family := "ip"
+	setName := "blocked_v4"
 	if ip.To4() == nil {
 		family = "ip6"
+		setName = "blocked_v6"
 	}
 	if _, err := exec.LookPath("nft"); err == nil {
-		_ = exec.Command("nft", "add", "table", "inet", "sentinel_block").Run()
-		_ = exec.Command("nft", "add", "chain", "inet", "sentinel_block", "output", "{ type filter hook output priority 0; }").Run()
-		_ = exec.Command("nft", "add", "chain", "inet", "sentinel_block", "input", "{ type filter hook input priority 0; }").Run()
-		if out, err := exec.Command("nft", "add", "rule", "inet", "sentinel_block", "output", family, "daddr", ip.String(), "drop").CombinedOutput(); err != nil {
-			return actionFail("nft block out failed (%v): %s", err, strings.TrimSpace(string(out)))
+		if err := ensureLinuxBlockTable(); err != nil {
+			return actionFail("%v", err)
 		}
-		if out, err := exec.Command("nft", "add", "rule", "inet", "sentinel_block", "input", family, "saddr", ip.String(), "drop").CombinedOutput(); err != nil {
-			return actionFail("nft block in failed (%v): %s", err, strings.TrimSpace(string(out)))
+		if out, err := exec.Command("nft", "add", "element", "inet", "sentinel_block", setName, "{", ip.String(), "}").CombinedOutput(); err != nil {
+			return actionFail("nft block %s failed (%v): %s", ip, err, strings.TrimSpace(string(out)))
 		}
 		return actionOK("IP %s blocked via nftables (inbound and outbound)", ip)
 	}
@@ -180,9 +208,14 @@ func unblockNetworkTarget(target string) actionResult {
 	if ip == nil {
 		return actionFail("network unblocking needs an IP address; %q is not one", target)
 	}
+	setName := "blocked_v4"
 	ipt := "iptables"
 	if ip.To4() == nil {
+		setName = "blocked_v6"
 		ipt = "ip6tables"
+	}
+	if _, err := exec.LookPath("nft"); err == nil {
+		_ = exec.Command("nft", "delete", "element", "inet", "sentinel_block", setName, "{", ip.String(), "}").Run()
 	}
 	_ = exec.Command(ipt, "-D", "OUTPUT", "-d", ip.String(), "-j", "DROP").Run()
 	_ = exec.Command(ipt, "-D", "INPUT", "-s", ip.String(), "-j", "DROP").Run()

@@ -81,7 +81,7 @@ func ExecuteSoftware(ctx context.Context, req SoftwareRequest) SoftwareResult {
 		if op == "uninstall" && req.DownloadURL == "" {
 			provider = detectLinuxPkgManager()
 		} else {
-			tmpPath, err := DownloadAndVerifyInstaller(ctx, req.DownloadURL, req.APIKey, req.FileName, req.SHA256)
+			tmpPath, err := DownloadAndVerifyInstallerForServer(ctx, req.DownloadURL, req.TrustedServerURL, req.APIKey, req.FileName, req.SHA256)
 			if err != nil {
 				res.Output = err.Error()
 				res.ExitCode = -1

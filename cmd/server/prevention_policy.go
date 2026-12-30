@@ -33,17 +33,21 @@ type PreventionPolicyState struct {
 }
 
 type PreventionController struct {
-	mu                sync.RWMutex
-	path              string
-	mode              string
-	updatedAt         int64
-	recentMu          sync.Mutex
-	recentTargets     map[string]time.Time
-	autoQuarantined   atomic.Int64
-	autoTerminated    atomic.Int64
-	autoSuspended     atomic.Int64
-	autoBlockedURLs   atomic.Int64
-	autoBlockedEmails atomic.Int64
+	mu                       sync.RWMutex
+	path                     string
+	mode                     string
+	updatedAt                int64
+	recentMu                 sync.Mutex
+	recentTargets            map[string]time.Time
+	killHistory              map[string][]time.Time
+	isolateHistory           []time.Time
+	maxKillsPerHostPerMin    int
+	maxIsolatesPerFleet10Min int
+	autoQuarantined          atomic.Int64
+	autoTerminated           atomic.Int64
+	autoSuspended            atomic.Int64
+	autoBlockedURLs          atomic.Int64
+	autoBlockedEmails        atomic.Int64
 }
 
 func NewPreventionController(dataDir string) *PreventionController {
@@ -52,13 +56,58 @@ func NewPreventionController(dataDir string) *PreventionController {
 		defaultMode = PreventionSmartQuarantine
 	}
 	p := &PreventionController{
-		path:          filepath.Join(dataDir, "prevention_policy.json"),
-		mode:          defaultMode,
-		updatedAt:     time.Now().Unix(),
-		recentTargets: make(map[string]time.Time),
+		path:                     filepath.Join(dataDir, "prevention_policy.json"),
+		mode:                     defaultMode,
+		updatedAt:                time.Now().Unix(),
+		recentTargets:            make(map[string]time.Time),
+		killHistory:              make(map[string][]time.Time),
+		maxKillsPerHostPerMin:    5,
+		maxIsolatesPerFleet10Min: 3,
 	}
 	p.load()
 	return p
+}
+
+// allowAutoContainment enforces a sliding-window blast-radius circuit breaker
+// for automated terminations (per host/min) and host isolations (per fleet/10m).
+func (p *PreventionController) allowAutoContainment(hostID, kind string) bool {
+	now := time.Now()
+	p.recentMu.Lock()
+	defer p.recentMu.Unlock()
+	switch kind {
+	case "kill":
+		cutoff := now.Add(-1 * time.Minute)
+		var kept []time.Time
+		for _, ts := range p.killHistory[hostID] {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) >= p.maxKillsPerHostPerMin {
+			p.killHistory[hostID] = kept
+			log.Printf("CIRCUIT BREAKER: suppressed auto-terminate on %s (%d/%d in 1m)", hostID, len(kept), p.maxKillsPerHostPerMin)
+			return false
+		}
+		p.killHistory[hostID] = append(kept, now)
+		return true
+	case "isolate":
+		cutoff := now.Add(-10 * time.Minute)
+		var kept []time.Time
+		for _, ts := range p.isolateHistory {
+			if ts.After(cutoff) {
+				kept = append(kept, ts)
+			}
+		}
+		if len(kept) >= p.maxIsolatesPerFleet10Min {
+			p.isolateHistory = kept
+			log.Printf("CIRCUIT BREAKER: suppressed fleet auto-isolate for %s (%d/%d in 10m)", hostID, len(kept), p.maxIsolatesPerFleet10Min)
+			return false
+		}
+		p.isolateHistory = append(kept, now)
+		return true
+	default:
+		return true
+	}
 }
 
 func isValidPreventionMode(m string) bool {
@@ -366,26 +415,6 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		sha = strings.ToLower(strings.TrimSpace(alert.IOCValue))
 	}
 
-	// Respect allowlist and known-good baseline before any automatic action.
-	if sha != "" {
-		if allowed, _ := rs.responseMgr.IsAllowed("file_hash", sha); allowed {
-			return false
-		}
-		if rs.knownHashes != nil && rs.knownHashes.IsKnownGood(sha) {
-			return false
-		}
-	}
-	if filePath != "" {
-		if allowed, _ := rs.responseMgr.IsAllowed("path", filePath); allowed {
-			return false
-		}
-	}
-	if procName != "" {
-		if allowed, _ := rs.responseMgr.IsAllowed("process", procName); allowed {
-			return false
-		}
-	}
-
 	var domainVal, urlVal, actionTaken string
 	allowCtx := response.AllowContext{HostID: alert.HostID, ProcessName: procName, ProcessPath: filePath, SHA256: sha}
 	if alert.EventData != nil {
@@ -404,6 +433,26 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		}
 		if v, ok := alert.EventData["action_taken"]; ok {
 			actionTaken = strings.TrimSpace(fmt.Sprintf("%v", v))
+		}
+	}
+
+	// Respect allowlist and known-good baseline before any automatic action.
+	if sha != "" {
+		if allowed, _ := rs.responseMgr.IsAllowedCtx("file_hash", sha, allowCtx); allowed {
+			return false
+		}
+		if rs.knownHashes != nil && rs.knownHashes.IsKnownGood(sha) {
+			return false
+		}
+	}
+	if filePath != "" {
+		if allowed, _ := rs.responseMgr.IsAllowedCtx("path", filePath, allowCtx); allowed {
+			return false
+		}
+	}
+	if procName != "" {
+		if allowed, _ := rs.responseMgr.IsAllowedCtx("process_name", procName, allowCtx); allowed {
+			return false
 		}
 	}
 	if domainVal != "" {
@@ -602,7 +651,7 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		if score >= 85 || isCanary {
 			acted := false
 			if pidStr != "" && pidSafeToContain && !isProtectedAutoTerminateProcess(procName) && !isProtectedAutoTerminateProcess(filePath) {
-				if rs.prevention.reserveAutoTarget(alert.HostID, "beh_term:"+pidStr) {
+				if rs.prevention.allowAutoContainment(alert.HostID, "kill") && rs.prevention.reserveAutoTarget(alert.HostID, "beh_term:"+pidStr) {
 					quarImage := filePath != "" && !isProtectedAutoQuarantinePath(filePath)
 					if rs.dispatchAutoAction(alert, "terminate", pidStr, "process", filePath, quarImage) {
 						rs.prevention.autoTerminated.Add(1)
@@ -613,7 +662,7 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 					}
 				}
 			}
-			if mode == PreventionStrictContainment && rs.prevention.reserveAutoTarget(alert.HostID, "isolate:"+alert.HostID) {
+			if mode == PreventionStrictContainment && rs.prevention.allowAutoContainment(alert.HostID, "isolate") && rs.prevention.reserveAutoTarget(alert.HostID, "isolate:"+alert.HostID) {
 				if rs.dispatchAutoAction(alert, "isolate", alert.HostID, "host", "", false) {
 					acted = true
 				}
@@ -639,7 +688,7 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 		if isProtectedAutoTerminateProcess(procName) || isProtectedAutoTerminateProcess(filePath) || protectedBrowserBinaries[baseProc] {
 			return false
 		}
-		if !rs.prevention.reserveAutoTarget(alert.HostID, "pid:"+pidStr) {
+		if !rs.prevention.allowAutoContainment(alert.HostID, "kill") || !rs.prevention.reserveAutoTarget(alert.HostID, "pid:"+pidStr) {
 			return false
 		}
 		quarImage := filePath != "" && !isProtectedAutoQuarantinePath(filePath)

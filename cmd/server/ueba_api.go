@@ -52,6 +52,66 @@ func (s postgresUEBAStore) SaveKnownBinary(ctx context.Context, hostID string, b
 	})
 }
 
+func (s postgresUEBAStore) LoadHourlyBaselines(ctx context.Context) ([]pipeline.HourlyBaselineBucket, error) {
+	rows, err := s.pg.LoadHourlyBaselines(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]pipeline.HourlyBaselineBucket, 0, len(rows))
+	for _, r := range rows {
+		out = append(out, pipeline.HourlyBaselineBucket{
+			HostID:       r.HostID,
+			IsWeekend:    r.IsWeekend,
+			HourOfDay:    r.HourOfDay,
+			MetricName:   r.MetricName,
+			SampleCount:  r.SampleCount,
+			EWMAMean:     r.EWMAMean,
+			EWMAVariance: r.EWMAVariance,
+			P95Estimate:  r.P95Estimate,
+			UpdatedAt:    r.UpdatedAt,
+		})
+	}
+	return out, nil
+}
+
+func (s postgresUEBAStore) LoadProcessLineage(ctx context.Context) (map[string][]pipeline.LineageEntry, error) {
+	rows, err := s.pg.LoadProcessLineage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]pipeline.LineageEntry)
+	for _, r := range rows {
+		out[r.HostID] = append(out[r.HostID], pipeline.LineageEntry{
+			ParentImage: r.ParentImage,
+			ChildImage:  r.ChildImage,
+			SeenCount:   r.SeenCount,
+			FirstSeen:   r.FirstSeen,
+			LastSeen:    r.LastSeen,
+		})
+	}
+	return out, nil
+}
+
+func (s postgresUEBAStore) LoadKnownBinaries(ctx context.Context) (map[string][]pipeline.KnownBinaryEntry, error) {
+	rows, err := s.pg.LoadKnownBinaries(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string][]pipeline.KnownBinaryEntry)
+	for _, r := range rows {
+		out[r.HostID] = append(out[r.HostID], pipeline.KnownBinaryEntry{
+			SHA256:      r.SHA256,
+			FirstPath:   r.FirstPath,
+			Signer:      r.Signer,
+			SignedValid: r.SignedValid,
+			SeenCount:   r.SeenCount,
+			FirstSeen:   r.FirstSeen,
+			LastSeen:    r.LastSeen,
+		})
+	}
+	return out, nil
+}
+
 // UEBAServer exposes REST endpoints for host behavioral baselines and lineage.
 type UEBAServer struct {
 	engine *pipeline.UEBAEngine

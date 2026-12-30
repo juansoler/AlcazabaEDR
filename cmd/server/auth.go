@@ -9,7 +9,9 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
+	"time"
 
 	"github.com/gin-gonic/gin"
 )
@@ -49,15 +51,116 @@ func isAgentAllowedRoute(method, path string) bool {
 	return strings.HasPrefix(path, "/api/v1/deploy/") || path == "/api/v1/rules/yara/bundle"
 }
 
+const packageTokenPrefix = "pkt1."
+
+// extractPackageIDFromDownloadPath strictly parses /api/v1/fleet/packages/<id>/download.
+func extractPackageIDFromDownloadPath(path string) (string, bool) {
+	const prefix = "/api/v1/fleet/packages/"
+	const suffix = "/download"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, suffix) {
+		return "", false
+	}
+	pkgID := path[len(prefix) : len(path)-len(suffix)]
+	if pkgID == "" || strings.ContainsAny(pkgID, `/\`) || pkgID == "." || pkgID == ".." {
+		return "", false
+	}
+	return pkgID, true
+}
+
+// mintPackageDownloadToken creates an HMAC-signed, short-lived download token
+// scoped to a single package ID and host ID so agents never receive the master
+// admin API key during fleet software deployment jobs.
+func mintPackageDownloadToken(adminKey, pkgID, hostID string, ttl time.Duration) string {
+	if adminKey == "" || pkgID == "" || hostID == "" {
+		return ""
+	}
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	exp := time.Now().Add(ttl).Unix()
+	mac := hmac.New(sha256.New, []byte(adminKey))
+	_, _ = mac.Write([]byte("sentinel-pkg-dl-v1|" + pkgID + "|" + hostID + "|" + strconv.FormatInt(exp, 10)))
+	sig := hex.EncodeToString(mac.Sum(nil))
+	return packageTokenPrefix + pkgID + "." + hostID + "." + strconv.FormatInt(exp, 10) + "." + sig
+}
+
+// validatePackageDownloadToken verifies a pkt1.* token against the expected
+// package ID, expiration time, and server HMAC key.
+func validatePackageDownloadToken(adminKey, token, expectedPkgID string, now time.Time) bool {
+	if adminKey == "" || expectedPkgID == "" || !strings.HasPrefix(token, packageTokenPrefix) {
+		return false
+	}
+	rest := strings.TrimPrefix(token, packageTokenPrefix)
+	parts := strings.Split(rest, ".")
+	if len(parts) != 4 {
+		return false
+	}
+	pkgID, hostID, expStr, sigHex := parts[0], parts[1], parts[2], parts[3]
+	if pkgID != expectedPkgID || hostID == "" {
+		return false
+	}
+	exp, err := strconv.ParseInt(expStr, 10, 64)
+	if err != nil || now.Unix() > exp {
+		return false
+	}
+	gotSig, err := hex.DecodeString(sigHex)
+	if err != nil || len(gotSig) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, []byte(adminKey))
+	_, _ = mac.Write([]byte("sentinel-pkg-dl-v1|" + pkgID + "|" + hostID + "|" + expStr))
+	return hmac.Equal(gotSig, mac.Sum(nil))
+}
+
+func handlePackageDownloadTokenAuth(c *gin.Context, adminKey, token string) bool {
+	if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"error": "package download token is restricted to GET/HEAD package downloads",
+		})
+		return true
+	}
+	pkgID, ok := extractPackageIDFromDownloadPath(c.Request.URL.Path)
+	if !ok {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"error": "package download token is restricted to /api/v1/fleet/packages/:id/download",
+		})
+		return true
+	}
+	if !validatePackageDownloadToken(adminKey, token, pkgID, time.Now()) {
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+			"error": "invalid or expired package download token",
+		})
+		return true
+	}
+	c.Set("auth_role", "agent")
+	c.Set("auth_username", "pkg-token")
+	c.Set("auth_method", "package_token")
+	c.Next()
+	return true
+}
+
 // apiKeyAuth returns a middleware that validates the X-API-Key header
 // (or the "api_key" query parameter) against the admin API key, while allowing
-// the least-privilege agent key solely on agent bootstrap/update/rule routes.
+// the least-privilege agent key solely on agent bootstrap/update/rule routes
+// and ephemeral pkt1.* tokens solely on matching package download routes.
 func apiKeyAuth(apiKey string) gin.HandlerFunc {
 	agentKey := deriveAgentAPIKey(apiKey)
 	return func(c *gin.Context) {
+		pkgToken := c.GetHeader("X-Package-Token")
+		if pkgToken == "" {
+			pkgToken = c.Query("pkg_token")
+		}
 		key := c.GetHeader("X-API-Key")
 		if key == "" {
 			key = c.Query("api_key")
+		}
+		if pkgToken != "" {
+			handlePackageDownloadTokenAuth(c, apiKey, pkgToken)
+			return
+		}
+		if strings.HasPrefix(key, packageTokenPrefix) {
+			handlePackageDownloadTokenAuth(c, apiKey, key)
+			return
 		}
 
 		if constantTimeKeyEqual(key, apiKey) {
@@ -130,11 +233,23 @@ func isViewerAllowedMutation(method, path string) bool {
 func combinedAuth(apiKey string, userMgr *UserManager) gin.HandlerFunc {
 	agentKey := deriveAgentAPIKey(apiKey)
 	return func(c *gin.Context) {
+		pkgToken := c.GetHeader("X-Package-Token")
+		if pkgToken == "" {
+			pkgToken = c.Query("pkg_token")
+		}
+		if pkgToken != "" {
+			handlePackageDownloadTokenAuth(c, apiKey, pkgToken)
+			return
+		}
 		key := c.GetHeader("X-API-Key")
 		if key == "" {
 			key = c.Query("api_key")
 		}
 		if key != "" {
+			if strings.HasPrefix(key, packageTokenPrefix) {
+				handlePackageDownloadTokenAuth(c, apiKey, key)
+				return
+			}
 			if constantTimeKeyEqual(key, apiKey) {
 				c.Set("auth_role", RoleAdmin)
 				c.Set("auth_username", "api-key")

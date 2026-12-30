@@ -76,10 +76,10 @@ func (fs *FleetServer) SetupRoutes(api *gin.RouterGroup) {
 
 	// Software catalog
 	api.GET("/fleet/packages", fs.ListPackages)
-	api.POST("/fleet/packages", fs.CreatePackage)
-	api.POST("/fleet/packages/upload", fs.UploadPackage)
+	api.POST("/fleet/packages", requireAdmin(), fs.CreatePackage)
+	api.POST("/fleet/packages/upload", requireAdmin(), fs.UploadPackage)
 	api.GET("/fleet/packages/:id/download", fs.DownloadPackage)
-	api.DELETE("/fleet/packages/:id", fs.DeletePackage)
+	api.DELETE("/fleet/packages/:id", requireAdmin(), fs.DeletePackage)
 
 	// Fleet software inventory
 	api.GET("/fleet/inventory", fs.GetFleetInventory)
@@ -91,28 +91,28 @@ func (fs *FleetServer) SetupRoutes(api *gin.RouterGroup) {
 	api.PUT("/fleet/policies/:id", fs.UpdatePolicy)
 	api.DELETE("/fleet/policies/:id", fs.DeletePolicy)
 	api.GET("/fleet/compliance", fs.GetCompliance)
-	api.POST("/fleet/compliance/remediate", fs.RemediateCompliance)
+	api.POST("/fleet/compliance/remediate", requireAdmin(), fs.RemediateCompliance)
 
 	// Deployment jobs (rollouts)
 	api.GET("/fleet/jobs", fs.ListJobs)
-	api.POST("/fleet/jobs", fs.CreateJob)
+	api.POST("/fleet/jobs", requireAdmin(), fs.CreateJob)
 	api.GET("/fleet/jobs/:id", fs.GetJob)
-	api.POST("/fleet/jobs/:id/retry", fs.RetryJob)
+	api.POST("/fleet/jobs/:id/retry", requireAdmin(), fs.RetryJob)
 
 	// Single-host software management shortcuts
-	api.POST("/agents/:host_id/software/install", fs.SingleHostSoftwareAction("install"))
-	api.POST("/agents/:host_id/software/update", fs.SingleHostSoftwareAction("update"))
-	api.POST("/agents/:host_id/software/uninstall", fs.SingleHostSoftwareAction("uninstall"))
+	api.POST("/agents/:host_id/software/install", requireAdmin(), fs.SingleHostSoftwareAction("install"))
+	api.POST("/agents/:host_id/software/update", requireAdmin(), fs.SingleHostSoftwareAction("update"))
+	api.POST("/agents/:host_id/software/uninstall", requireAdmin(), fs.SingleHostSoftwareAction("uninstall"))
 
 	// System resources, services, OS updates, power control
 	api.GET("/agents/:host_id/resources", fs.GetAgentResources)
 	api.GET("/fleet/resources", fs.GetFleetResources)
 	api.GET("/agents/:host_id/services", fs.ListAgentServices)
-	api.POST("/agents/:host_id/services/control", fs.ControlAgentService)
+	api.POST("/agents/:host_id/services/control", requireAdmin(), fs.ControlAgentService)
 	api.GET("/agents/:host_id/updates", fs.CheckAgentOSUpdates)
-	api.POST("/agents/:host_id/updates/apply", fs.ApplyAgentOSUpdates)
+	api.POST("/agents/:host_id/updates/apply", requireAdmin(), fs.ApplyAgentOSUpdates)
 	api.GET("/agents/:host_id/updates/actions/:action_id", fs.GetAgentOSUpdateAction)
-	api.POST("/agents/:host_id/power", fs.ControlAgentPower)
+	api.POST("/agents/:host_id/power", requireAdmin(), fs.ControlAgentPower)
 
 	// STUI Trust Profiles
 	api.GET("/fleet/trust/profiles", func(c *gin.Context) {
@@ -754,12 +754,21 @@ func (fs *FleetServer) dispatchJobTarget(job fleet.DeploymentJob, hostID string,
 
 	actionType := "software_" + job.Operation
 	actionID := fmt.Sprintf("sw_%s_%d", hostID, time.Now().UnixNano())
+	dlToken := ""
+	if sw.DownloadURL != "" {
+		pathPart := strings.SplitN(sw.DownloadURL, "?", 2)[0]
+		if idx := strings.Index(pathPart, "/api/v1/fleet/packages/"); idx >= 0 {
+			if pkgID, ok := extractPackageIDFromDownloadPath(pathPart[idx:]); ok {
+				dlToken = mintPackageDownloadToken(fs.apiKey, pkgID, hostID, 15*time.Minute)
+			}
+		}
+	}
 	params := actionDispatchParams{
 		TargetID:   hostID,
 		TargetType: "host",
 		AlertID:    "fleet",
 		ServerURL:  serverURL,
-		APIKey:     fs.apiKey,
+		APIKey:     dlToken,
 		Software:   &sw,
 	}
 	rawParams, err := json.Marshal(params)

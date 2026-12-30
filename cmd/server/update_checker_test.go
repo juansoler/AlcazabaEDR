@@ -111,6 +111,10 @@ func TestUpdateManager_CheckAndSignaturesReload(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	router := gin.New()
 	api := router.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", RoleAdmin)
+		c.Next()
+	})
 	mgr.SetupRoutes(api)
 
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/system/update", nil)

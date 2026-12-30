@@ -59,3 +59,46 @@ func TestSMTPProxy_BlocksMaliciousAndAllowsClean(t *testing.T) {
 		t.Fatalf("expected 250 accept for clean email, got %q", resp)
 	}
 }
+
+func TestSMTPProxy_ResetsEnvelopeAfterData(t *testing.T) {
+	var seenFrom []string
+	proxy := NewSMTPProxy("", "", func(ctx context.Context, from string, to []string, raw []byte) (bool, string) {
+		seenFrom = append(seenFrom, from)
+		return false, ""
+	})
+
+	serverConn, clientConn := net.Pipe()
+	defer clientConn.Close()
+	go proxy.ServeConn(context.Background(), serverConn)
+
+	r := bufio.NewReader(clientConn)
+	w := bufio.NewWriter(clientConn)
+	send := func(cmd string) string {
+		_, _ = w.WriteString(cmd + "\r\n")
+		_ = w.Flush()
+		line, err := r.ReadString('\n')
+		if err != nil {
+			t.Fatalf("readResp: %v", err)
+		}
+		return line
+	}
+	_, _ = r.ReadString('\n') // 220 banner
+	_ = send("HELO test.local")
+	_ = send("MAIL FROM:<first@test.local>")
+	_ = send("RCPT TO:<b@test.local>")
+	_ = send("DATA")
+	_, _ = w.WriteString("Subject: 1\r\n\r\nhi\r\n.\r\n")
+	_ = w.Flush()
+	_, _ = r.ReadString('\n')
+
+	// Second DATA without new MAIL FROM must see empty envelope sender.
+	_ = send("DATA")
+	_, _ = w.WriteString("Subject: 2\r\n\r\nhi\r\n.\r\n")
+	_ = w.Flush()
+	_, _ = r.ReadString('\n')
+	_ = send("QUIT")
+
+	if len(seenFrom) != 2 || seenFrom[0] != "first@test.local" || seenFrom[1] != "" {
+		t.Fatalf("expected envelope reset after DATA, got seenFrom=%v", seenFrom)
+	}
+}

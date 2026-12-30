@@ -53,6 +53,12 @@ func (m *MasterEngine) Initialize() error {
 // EvaluateEvent evaluates the event against every engine. Errors from one
 // engine do not stop the others.
 func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]Alert, error) {
+	return m.EvaluateEventWithContext(ctx, event, agentOS, nil)
+}
+
+// EvaluateEventWithContext behaves like EvaluateEvent while forwarding optional
+// pipeline-enriched attributes (e.g. parent_command_line) to Sigma.
+func (m *MasterEngine) EvaluateEventWithContext(ctx context.Context, event *pb.Event, agentOS string, extra map[string]interface{}) ([]Alert, error) {
 	m.mu.RLock()
 	enabled := m.enabled
 	urlMatcher := m.urlMatcher
@@ -66,7 +72,7 @@ func (m *MasterEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agent
 		return nil, nil
 	}
 
-	alerts, err := m.sigmaEngine.EvaluateEvent(ctx, event, agentOS)
+	alerts, err := m.sigmaEngine.EvaluateEventWithContext(ctx, event, agentOS, extra)
 	if err != nil {
 		log.Printf("sigma engine: %v", err)
 	}
@@ -126,20 +132,21 @@ func evaluateAgentVPatchEvent(event *pb.Event) []Alert {
 		EventID:     event.EventId,
 		Timestamp:   time.Now(),
 		EventData: map[string]interface{}{
-			"rule_id":         payload.RuleID,
-			"cve_id":          payload.CVEID,
-			"rule_name":       payload.RuleName,
-			"layer":           payload.Layer,
-			"action_taken":    payload.ActionTaken,
-			"client_ip":       payload.ClientIP,
-			"method":          payload.Method,
-			"path":            payload.Path,
-			"pattern_id":      payload.PatternID,
-			"matched_snippet": payload.MatchedSnippet,
-			"upstream":        payload.Upstream,
-			"port":            payload.Port,
-			"process_name":    payload.ProcessName,
-			"pid":             payload.PID,
+			"rule_id":             payload.RuleID,
+			"cve_id":              payload.CVEID,
+			"rule_name":           payload.RuleName,
+			"layer":               payload.Layer,
+			"action_taken":        payload.ActionTaken,
+			"client_ip":           payload.ClientIP,
+			"method":              payload.Method,
+			"path":                payload.Path,
+			"pattern_id":          payload.PatternID,
+			"matched_snippet":     payload.MatchedSnippet,
+			"upstream":            payload.Upstream,
+			"port":                payload.Port,
+			"process_name":        payload.ProcessName,
+			"pid":                 payload.PID,
+			"auto_block_attacker": payload.AutoBlockAttacker,
 		},
 		Category:        "virtual_patch",
 		Tags:            []string{"virtual_patch", "cve_shield", "attack.initial_access", "attack.t1190"},

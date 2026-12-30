@@ -287,14 +287,25 @@ func builtinSigmaRules() []SigmaRule {
 			},
 			Detection: SigmaDetection{
 				Selectors: map[string]interface{}{
-					"amsi_bypass": []string{
-						"*amsiInitFailed*",
-						"*[Ref].Assembly.GetType*",
-						"*SecurityException*",
-						"*s%AmsiScanBuffer*",
+					"script_host": map[string]interface{}{
+						"Image|endswith": []string{
+							`\powershell.exe`,
+							`\pwsh.exe`,
+							`\wscript.exe`,
+							`\cscript.exe`,
+							`\mshta.exe`,
+						},
+					},
+					"amsi_bypass": map[string]interface{}{
+						"CommandLine|contains": []string{
+							"amsiInitFailed",
+							"[Ref].Assembly.GetType",
+							"s%AmsiScanBuffer",
+							"AmsiUtils",
+						},
 					},
 				},
-				Condition: "amsi_bypass",
+				Condition: "script_host and amsi_bypass",
 			},
 			Tags: []string{"attack.defense_evasion", "attack.t1562.001"},
 		},

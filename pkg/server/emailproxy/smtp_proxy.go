@@ -12,7 +12,10 @@ import (
 	"time"
 )
 
-const maxSMTPMessageBytes = 25 << 20 // 25 MiB
+const (
+	maxSMTPMessageBytes = 25 << 20 // 25 MiB
+	maxConcurrentConns  = 64
+)
 
 // InspectorFunc inspects an incoming SMTP message and returns (block, reason).
 type InspectorFunc func(ctx context.Context, from string, to []string, raw []byte) (block bool, reason string)
@@ -22,6 +25,7 @@ type SMTPProxy struct {
 	listenAddr   string
 	upstreamAddr string
 	inspector    InspectorFunc
+	sem          chan struct{}
 }
 
 // NewSMTPProxy creates an SMTP inspection proxy.
@@ -30,6 +34,7 @@ func NewSMTPProxy(listenAddr, upstreamAddr string, inspector InspectorFunc) *SMT
 		listenAddr:   strings.TrimSpace(listenAddr),
 		upstreamAddr: strings.TrimSpace(upstreamAddr),
 		inspector:    inspector,
+		sem:          make(chan struct{}, maxConcurrentConns),
 	}
 }
 
@@ -55,7 +60,16 @@ func (p *SMTPProxy) Start(ctx context.Context) error {
 			}
 			return err
 		}
-		go p.ServeConn(ctx, conn)
+		select {
+		case p.sem <- struct{}{}:
+			go func(c net.Conn) {
+				defer func() { <-p.sem }()
+				p.ServeConn(ctx, c)
+			}(conn)
+		default:
+			_, _ = conn.Write([]byte("421 4.7.0 Too many concurrent connections\r\n"))
+			_ = conn.Close()
+		}
 	}
 }
 
@@ -120,26 +134,39 @@ func (p *SMTPProxy) ServeConn(ctx context.Context, conn net.Conn) {
 			}
 			if p.inspector != nil {
 				if block, reason := p.inspector(ctx, mailFrom, rcptTo, rawMsg); block {
-					msg := strings.ReplaceAll(reason, "\r", " ")
-					msg = strings.ReplaceAll(msg, "\n", " ")
-					if len(msg) > 200 {
-						msg = msg[:200]
-					}
+					mailFrom = ""
+					rcptTo = nil
+					msg := sanitizeSMTPLine(reason)
 					_ = writeLine(fmt.Sprintf("550 5.7.1 Message rejected by Sentinel EDR: %s", msg))
 					continue
 				}
 			}
 			if p.upstreamAddr != "" {
-				if err := smtp.SendMail(p.upstreamAddr, nil, mailFrom, rcptTo, rawMsg); err != nil {
-					_ = writeLine(fmt.Sprintf("451 4.4.1 Upstream relay failed: %v", err))
+				err := smtp.SendMail(p.upstreamAddr, nil, mailFrom, rcptTo, rawMsg)
+				mailFrom = ""
+				rcptTo = nil
+				if err != nil {
+					_ = writeLine(fmt.Sprintf("451 4.4.1 Upstream relay failed: %s", sanitizeSMTPLine(err.Error())))
 					continue
 				}
+			} else {
+				mailFrom = ""
+				rcptTo = nil
 			}
 			_ = writeLine("250 2.0.0 Ok: message accepted")
 		default:
 			_ = writeLine("502 5.5.2 Command not implemented")
 		}
 	}
+}
+
+func sanitizeSMTPLine(s string) string {
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	if len(s) > 200 {
+		s = s[:200]
+	}
+	return s
 }
 
 func readSMTPData(r *bufio.Reader) ([]byte, error) {

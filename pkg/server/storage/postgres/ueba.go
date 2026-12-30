@@ -105,3 +105,41 @@ func (c *Client) LoadHourlyBaselines(ctx context.Context) ([]HourlyBaselineRow, 
 	}
 	return out, rows.Err()
 }
+
+func (c *Client) LoadProcessLineage(ctx context.Context) ([]ProcessLineageRow, error) {
+	rows, err := c.pool.Query(ctx, `
+		SELECT host_id, parent_image, child_image, seen_count, first_seen, last_seen
+		FROM host_process_lineage`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ProcessLineageRow
+	for rows.Next() {
+		var r ProcessLineageRow
+		if err := rows.Scan(&r.HostID, &r.ParentImage, &r.ChildImage, &r.SeenCount, &r.FirstSeen, &r.LastSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (c *Client) LoadKnownBinaries(ctx context.Context) ([]KnownBinaryRow, error) {
+	rows, err := c.pool.Query(ctx, `
+		SELECT host_id, sha256, first_path, signer, signed_valid, seen_count, first_seen, last_seen
+		FROM host_known_binaries`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []KnownBinaryRow
+	for rows.Next() {
+		var r KnownBinaryRow
+		if err := rows.Scan(&r.HostID, &r.SHA256, &r.FirstPath, &r.Signer, &r.SignedValid, &r.SeenCount, &r.FirstSeen, &r.LastSeen); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}

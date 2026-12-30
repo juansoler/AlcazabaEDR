@@ -4,8 +4,8 @@ package collectors
 
 import "context"
 
-func (c *ProcessCollector) startRealtimeProcessMonitor(context.Context, chan<- interface{}) bool {
-	return false
+func (c *ProcessCollector) startRealtimeProcessMonitor(context.Context, chan<- interface{}) (bool, func() bool) {
+	return false, nil
 }
 
 func (c *ProcessCollector) getProcessesLight() ([]ProcessEntry, error) {

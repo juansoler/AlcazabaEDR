@@ -11,15 +11,32 @@ import (
 // exclusively facts present in the event, separated from analytical Inferences
 // and operator RecommendedActions.
 type DecisionJEV struct {
-	Classification     string   `json:"classification"`       // "legitimate", "anomalous", "suspicious", "malicious"
-	Confidence         string   `json:"confidence"`           // "low", "medium", "high", "very_high"
-	ConfidenceBasis    string   `json:"confidence_basis"`     // deterministic calibration rationale
-	Summary            string   `json:"summary"`              // concise statement of observed event
-	Justification      string   `json:"justification"`        // why the event is risky
-	ObservedEvidence   []string `json:"observed_evidence"`    // verifiable telemetry facts only
-	Inferences         []string `json:"inferences,omitempty"` // analytical deductions (MITRE, correlation)
-	PotentialImpact    string   `json:"potential_impact"`     // operational risk if unmitigated
-	RecommendedActions []string `json:"recommended_actions"`  // actionable containment & triage steps
+	Classification        string             `json:"classification"`                   // "legitimate", "anomalous", "suspicious", "malicious"
+	Confidence            string             `json:"confidence"`                       // "low", "medium", "high", "very_high"
+	ConfidenceBasis       string             `json:"confidence_basis"`                 // deterministic calibration rationale
+	Summary               string             `json:"summary"`                          // concise statement of observed event
+	Justification         string             `json:"justification"`                    // why the event is risky
+	ObservedEvidence      []string           `json:"observed_evidence"`                // verifiable telemetry facts only
+	Inferences            []string           `json:"inferences,omitempty"`             // analytical deductions (MITRE, correlation)
+	PotentialImpact       string             `json:"potential_impact"`                 // operational risk if unmitigated
+	RecommendedActions    []string           `json:"recommended_actions"`              // actionable containment & triage steps
+	D3FENDCountermeasures []string           `json:"d3fend_countermeasures,omitempty"` // MITRE D3FEND countermeasures
+	PredictiveContext     *PredictiveContext `json:"predictive_context,omitempty"`     // optional predictive layer strictly separated from observed facts
+}
+
+// PredictiveContext extends JEV without mixing predictions with observed events.
+type PredictiveContext struct {
+	ConfirmedFacts       []string `json:"confirmed_facts,omitempty"`
+	SuspiciousIndicators []string `json:"suspicious_indicators,omitempty"`
+	Inferences           []string `json:"inferences,omitempty"`
+	Hypotheses           []string `json:"hypotheses,omitempty"`
+	Predictions          []string `json:"predictions,omitempty"`
+	AssetExposure        string   `json:"asset_exposure,omitempty"`
+	VulnerabilityContext string   `json:"vulnerability_context,omitempty"`
+	AttackPathRef        string   `json:"attack_path_ref,omitempty"`
+	CampaignContext      string   `json:"campaign_context,omitempty"`
+	EvidenceRefs         []string `json:"evidence_refs,omitempty"`
+	Confidence           string   `json:"confidence,omitempty"`
 }
 
 // EnsureAlertJEV populates ScoreBreakdown and JEV on an alert prior to persistence
@@ -62,15 +79,16 @@ func EnsureAlertJEV(a *Alert) {
 	}
 
 	a.JEV = &DecisionJEV{
-		Classification:     classification,
-		Confidence:         confidence,
-		ConfidenceBasis:    confBasis,
-		Summary:            summary,
-		Justification:      justification,
-		ObservedEvidence:   evidence,
-		Inferences:         inferences,
-		PotentialImpact:    derivePotentialImpact(a),
-		RecommendedActions: deriveRecommendedActions(a),
+		Classification:        classification,
+		Confidence:            confidence,
+		ConfidenceBasis:       confBasis,
+		Summary:               summary,
+		Justification:         justification,
+		ObservedEvidence:      evidence,
+		Inferences:            inferences,
+		PotentialImpact:       derivePotentialImpact(a),
+		RecommendedActions:    deriveRecommendedActions(a),
+		D3FENDCountermeasures: D3FENDCountermeasuresForTags(a.Tags),
 	}
 }
 
@@ -183,7 +201,7 @@ func collectObservedEvidence(a *Alert) []string {
 func classifyAlertActivity(a *Alert) string {
 	sev := strings.ToLower(strings.TrimSpace(a.Severity))
 	switch {
-	case sev == "critical" || a.Score >= 85:
+	case sev == "critical" || a.Score >= 80:
 		return "malicious"
 	case sev == "high" || a.Score >= 50:
 		return "suspicious"

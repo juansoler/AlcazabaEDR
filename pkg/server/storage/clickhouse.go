@@ -596,6 +596,61 @@ func (c *ClickHouseClient) UpdateAlertStatus(ctx context.Context, alertID, statu
 	return nil
 }
 
+// BulkUpdateAlertStatus updates multiple alerts using batched ClickHouse
+// mutations (max 200 IDs per ALTER TABLE) instead of one mutation per alert.
+func (c *ClickHouseClient) BulkUpdateAlertStatus(ctx context.Context, alertIDs []string, status, resolution string) (int, error) {
+	seen := make(map[string]struct{}, len(alertIDs))
+	ids := make([]string, 0, len(alertIDs))
+	for _, id := range alertIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+
+	var resolvedAt interface{}
+	if status == "mitigated" || status == "resolved" || status == "dismissed" {
+		now := time.Now().UTC()
+		resolvedAt = &now
+	}
+
+	const chunkSize = 200
+	updated := 0
+	for i := 0; i < len(ids); i += chunkSize {
+		end := i + chunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[i:end]
+		placeholders := make([]string, len(chunk))
+		args := make([]interface{}, 0, 3+len(chunk))
+		args = append(args, status, resolution, resolvedAt)
+		for j, id := range chunk {
+			placeholders[j] = "?"
+			args = append(args, id)
+		}
+		query := fmt.Sprintf(`
+			ALTER TABLE alerts
+			UPDATE status = ?, resolution = ?, resolved_at = ?
+			WHERE alert_id IN (%s)
+			SETTINGS mutations_sync = 1
+		`, strings.Join(placeholders, ", "))
+		if _, err := c.db.ExecContext(ctx, query, args...); err != nil {
+			return updated, fmt.Errorf("failed to bulk update %d alerts: %w", len(chunk), err)
+		}
+		updated += len(chunk)
+	}
+	return updated, nil
+}
+
 func (c *ClickHouseClient) GetAlertStats(ctx context.Context) (map[string]int64, error) {
 	query := `
 		SELECT 

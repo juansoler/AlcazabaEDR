@@ -1,18 +1,16 @@
 // ============================================
 // CLIENTE API
 // Centraliza las llamadas al backend e inyecta
-// la API key en todas las peticiones.
+// el token de sesión (RBAC) en cada petición.
 // ============================================
 
 export let API_URL = process.env.NEXT_PUBLIC_API_URL || 'http://localhost:8080/api/v1';
 export let WS_URL = process.env.NEXT_PUBLIC_WS_URL || 'ws://localhost:8080/api/v1/ws';
-export let API_KEY = process.env.NEXT_PUBLIC_API_KEY || '';
 export let UI_VERSION = process.env.NEXT_PUBLIC_UI_VERSION || '';
 
 export interface RuntimeConfig {
   apiUrl: string;
   wsUrl: string;
-  apiKey: string;
   version?: string;
 }
 
@@ -25,7 +23,7 @@ let runtimeConfigPromise: Promise<RuntimeConfig> | null = null;
  */
 export function loadRuntimeConfig(): Promise<RuntimeConfig> {
   if (typeof window === 'undefined') {
-    return Promise.resolve({ apiUrl: API_URL, wsUrl: WS_URL, apiKey: API_KEY, version: UI_VERSION });
+    return Promise.resolve({ apiUrl: API_URL, wsUrl: WS_URL, version: UI_VERSION });
   }
   if (!runtimeConfigPromise) {
     runtimeConfigPromise = fetch('/config', { cache: 'no-store' })
@@ -36,11 +34,10 @@ export function loadRuntimeConfig(): Promise<RuntimeConfig> {
         const cfg = (await res.json()) as Partial<RuntimeConfig>;
         if (cfg.apiUrl) API_URL = cfg.apiUrl;
         if (cfg.wsUrl) WS_URL = cfg.wsUrl;
-        if (typeof cfg.apiKey === 'string') API_KEY = cfg.apiKey;
         if (typeof cfg.version === 'string' && cfg.version) UI_VERSION = cfg.version;
-        return { apiUrl: API_URL, wsUrl: WS_URL, apiKey: API_KEY, version: UI_VERSION };
+        return { apiUrl: API_URL, wsUrl: WS_URL, version: UI_VERSION };
       })
-      .catch(() => ({ apiUrl: API_URL, wsUrl: WS_URL, apiKey: API_KEY, version: UI_VERSION }));
+      .catch(() => ({ apiUrl: API_URL, wsUrl: WS_URL, version: UI_VERSION }));
   }
   return runtimeConfigPromise;
 }
@@ -84,48 +81,37 @@ export function onUnauthorized(cb: (() => void) | null): void {
   unauthorizedHandler = cb;
 }
 
-export function getApiKey(): string {
-  return API_KEY;
-}
-
 export function getAlertsWebSocketUrl(): string {
   const base = WS_URL.replace(/\/$/, '');
   const path = base.endsWith('/alerts') ? base : `${base}/alerts`;
   const token = getAuthToken();
-  if (token) {
-    return `${path}?token=${encodeURIComponent(token)}`;
-  }
-  return API_KEY ? `${path}?api_key=${encodeURIComponent(API_KEY)}` : path;
+  return token ? `${path}?token=${encodeURIComponent(token)}` : path;
 }
 
-/** Fetch con autenticación: prioriza el token de sesión (RBAC) y usa X-API-Key como respaldo. */
+/** Fetch con autenticación basada exclusivamente en sesión de usuario (Bearer RBAC). */
 export async function apiFetch(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers);
   const token = getAuthToken();
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
-  } else if (API_KEY) {
-    headers.set('X-API-Key', API_KEY);
   }
   const res = await fetch(`${API_URL}${path}`, { ...options, headers });
-  if (res.status === 401 && token) {
+  if (res.status === 401) {
     clearAuthToken();
     unauthorizedHandler?.();
   }
   return res;
 }
 
-/** Fetch a rutas relativas /api/v1 (proxy de Next.js) con sesión o API key. */
+/** Fetch a rutas relativas /api/v1 (proxy de Next.js) con token de sesión (Bearer RBAC). */
 export async function apiFetchRelative(path: string, options: RequestInit = {}): Promise<Response> {
   const headers = new Headers(options.headers);
   const token = getAuthToken();
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
-  } else if (API_KEY) {
-    headers.set('X-API-Key', API_KEY);
   }
   const res = await fetch(`/api/v1${path}`, { ...options, headers });
-  if (res.status === 401 && token) {
+  if (res.status === 401) {
     clearAuthToken();
     unauthorizedHandler?.();
   }

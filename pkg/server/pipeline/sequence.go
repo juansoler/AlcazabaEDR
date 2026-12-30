@@ -557,7 +557,7 @@ func (s *SequenceCorrelator) checkUserWritableExecEgress(ev *NormalizedEvent, hi
 
 func isDescendantOrSelfPID(hist []*NormalizedEvent, rootPID, targetPID int) bool {
 	if rootPID <= 0 || targetPID <= 0 {
-		return true
+		return false
 	}
 	if rootPID == targetPID {
 		return true
@@ -580,7 +580,7 @@ func isDescendantOrSelfPID(hist []*NormalizedEvent, rootPID, targetPID int) bool
 
 func isSameAttackSubtree(hist []*NormalizedEvent, proc *ProcessInfo, netPID int) bool {
 	if proc == nil || proc.PID <= 0 || netPID <= 0 {
-		return true
+		return false
 	}
 	if isDescendantOrSelfPID(hist, proc.PID, netPID) {
 		return true
@@ -668,7 +668,19 @@ func isDiscoveryOrCredTool(name string) bool {
 
 func (s *SequenceCorrelator) checkRansomwarePrecursor(ev *NormalizedEvent, hist []*NormalizedEvent) (SequenceMatch, bool) {
 	isBehaviorRansom := func(e *NormalizedEvent) bool {
-		return e != nil && e.Type == EventTypeHash && e.Hash != nil && strings.HasPrefix(e.Hash.ProcessName, "beh:")
+		if e == nil || e.Type != EventTypeHash || e.Hash == nil {
+			return false
+		}
+		payload, ok := common.DecodeBehaviorPayload(e.Hash.ProcessName)
+		if !ok {
+			return false
+		}
+		switch payload.Kind {
+		case common.BehaviorCanaryHit, common.BehaviorEntropyBurst, common.BehaviorMassRename, common.BehaviorRansomNote:
+			return true
+		default:
+			return false
+		}
 	}
 	isPrecursorProc := func(e *NormalizedEvent) bool {
 		if e == nil || e.Type != EventTypeProcess || e.Process == nil {

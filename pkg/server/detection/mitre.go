@@ -27,33 +27,126 @@ type MitreTechniqueName struct {
 var mitreCatalog = map[string]MitreTechniqueName{
 	"T1003":     {"OS Credential Dumping", []string{"credential-access"}},
 	"T1003.001": {"LSASS Memory", []string{"credential-access"}},
+	"T1003.002": {"Security Account Manager", []string{"credential-access"}},
+	"T1003.008": {"/etc/passwd and /etc/shadow", []string{"credential-access"}},
+	"T1005":     {"Data from Local System", []string{"collection"}},
+	"T1016":     {"System Network Configuration Discovery", []string{"discovery"}},
+	"T1021.001": {"Remote Desktop Protocol", []string{"lateral-movement"}},
+	"T1021.002": {"SMB/Windows Admin Shares", []string{"lateral-movement"}},
 	"T1021.003": {"Distributed Component Object Model", []string{"lateral-movement"}},
+	"T1027":     {"Obfuscated Files or Information", []string{"defense-evasion"}},
 	"T1036":     {"Masquerading", []string{"defense-evasion"}},
+	"T1036.003": {"Rename System Utilities", []string{"defense-evasion"}},
 	"T1036.005": {"Match Legitimate Name or Location", []string{"defense-evasion"}},
 	"T1041":     {"Exfiltration Over C2 Channel", []string{"exfiltration"}},
 	"T1047":     {"Windows Management Instrumentation", []string{"execution"}},
+	"T1048":     {"Exfiltration Over Alternative Protocol", []string{"exfiltration"}},
 	"T1053":     {"Scheduled Task/Job", []string{"execution", "persistence", "privilege-escalation"}},
+	"T1053.003": {"Cron", []string{"execution", "persistence", "privilege-escalation"}},
 	"T1053.005": {"Scheduled Task", []string{"execution", "persistence", "privilege-escalation"}},
+	"T1055":     {"Process Injection", []string{"defense-evasion", "privilege-escalation"}},
+	"T1055.001": {"Dynamic-link Library Injection", []string{"defense-evasion", "privilege-escalation"}},
+	"T1055.012": {"Process Hollowing", []string{"defense-evasion", "privilege-escalation"}},
 	"T1059":     {"Command and Scripting Interpreter", []string{"execution"}},
 	"T1059.001": {"PowerShell", []string{"execution"}},
+	"T1059.003": {"Windows Command Shell", []string{"execution"}},
+	"T1059.004": {"Unix Shell", []string{"execution"}},
+	"T1068":     {"Exploitation for Privilege Escalation", []string{"privilege-escalation"}},
+	"T1070.001": {"Clear Windows Event Logs", []string{"defense-evasion"}},
 	"T1071":     {"Application Layer Protocol", []string{"command-and-control"}},
+	"T1071.001": {"Web Protocols", []string{"command-and-control"}},
 	"T1071.004": {"DNS", []string{"command-and-control"}},
+	"T1082":     {"System Information Discovery", []string{"discovery"}},
+	"T1087":     {"Account Discovery", []string{"discovery"}},
+	"T1087.002": {"Domain Account", []string{"discovery"}},
+	"T1098.004": {"SSH Authorized Keys", []string{"persistence", "privilege-escalation"}},
 	"T1112":     {"Modify Registry", []string{"defense-evasion"}},
+	"T1190":     {"Exploit Public-Facing Application", []string{"initial-access"}},
 	"T1204":     {"User Execution", []string{"execution"}},
 	"T1204.002": {"Malicious File", []string{"execution"}},
+	"T1218":     {"System Binary Proxy Execution", []string{"defense-evasion"}},
+	"T1218.005": {"Mshta", []string{"defense-evasion"}},
+	"T1218.010": {"Regsvr32", []string{"defense-evasion"}},
+	"T1218.011": {"Rundll32", []string{"defense-evasion"}},
 	"T1485":     {"Data Destruction", []string{"impact"}},
 	"T1486":     {"Data Encrypted for Impact", []string{"impact"}},
 	"T1490":     {"Inhibit System Recovery", []string{"impact"}},
 	"T1496":     {"Resource Hijacking", []string{"impact"}},
+	"T1505.003": {"Web Shell", []string{"persistence"}},
+	"T1543.003": {"Windows Service", []string{"persistence", "privilege-escalation"}},
 	"T1547.001": {"Registry Run Keys / Startup Folder", []string{"persistence", "privilege-escalation"}},
+	"T1548.001": {"Setuid and Setgid", []string{"privilege-escalation", "defense-evasion"}},
+	"T1548.002": {"Bypass User Account Control", []string{"privilege-escalation", "defense-evasion"}},
+	"T1552.001": {"Credentials In Files", []string{"credential-access"}},
 	"T1555":     {"Credentials from Password Stores", []string{"credential-access"}},
 	"T1555.003": {"Credentials from Web Browsers", []string{"credential-access"}},
+	"T1560.001": {"Archive via Utility", []string{"collection"}},
+	"T1562.001": {"Disable or Modify Tools", []string{"defense-evasion"}},
 	"T1565.001": {"Stored Data Manipulation", []string{"impact"}},
 	"T1566":     {"Phishing", []string{"initial-access"}},
 	"T1566.001": {"Spearphishing Attachment", []string{"initial-access"}},
 	"T1566.002": {"Spearphishing Link", []string{"initial-access"}},
-	"T1562.001": {"Disable or Modify Tools", []string{"defense-evasion"}},
+	"T1567.002": {"Exfiltration to Cloud Storage", []string{"exfiltration"}},
+	"T1569.002": {"Service Execution", []string{"execution"}},
 	"T1574.001": {"DLL Search Order Hijacking", []string{"persistence", "privilege-escalation", "defense-evasion"}},
+	"T1574.002": {"DLL Side-Loading", []string{"persistence", "privilege-escalation", "defense-evasion"}},
+	"T1574.006": {"Dynamic Linker Hijacking", []string{"persistence", "privilege-escalation", "defense-evasion"}},
+	"T1595":     {"Active Scanning", []string{"reconnaissance"}},
+}
+
+// d3fendByTechnique maps ATT&CK technique prefixes to official MITRE D3FEND
+// countermeasures for deterministic remediation guidance in JEV.
+var d3fendByTechnique = map[string][]string{
+	"T1003": {"D3-LMP - Local Account Monitoring", "D3-CR - Credential Rotation", "D3-PSA - Process Spawn Analysis"},
+	"T1021": {"D3-NTF - Network Traffic Filtering", "D3-MFA - Multi-Factor Authentication"},
+	"T1036": {"D3-PLA - Process Lineage Analysis", "D3-FAPA - File Analysis"},
+	"T1041": {"D3-NTF - Network Traffic Filtering", "D3-DNSTA - DNS Traffic Analysis"},
+	"T1047": {"D3-PSA - Process Spawn Analysis", "D3-EAL - Execution Isolation"},
+	"T1053": {"D3-PSA - Process Spawn Analysis", "D3-SFA - System File Analysis"},
+	"T1055": {"D3-PSA - Process Spawn Analysis", "D3-EAL - Execution Isolation"},
+	"T1059": {"D3-PSA - Process Spawn Analysis", "D3-CS - Command Scripting Control"},
+	"T1071": {"D3-DNSTA - DNS Traffic Analysis", "D3-NTF - Network Traffic Filtering"},
+	"T1098": {"D3-SFA - System File Analysis", "D3-CR - Credential Rotation"},
+	"T1190": {"D3-NTF - Network Traffic Filtering", "D3-EAL - Execution Isolation"},
+	"T1204": {"D3-FAPA - File Analysis", "D3-CS - Command Scripting Control"},
+	"T1218": {"D3-PSA - Process Spawn Analysis", "D3-PLA - Process Lineage Analysis"},
+	"T1486": {"D3-DF - Decoy Files", "D3-SFA - System File Analysis"},
+	"T1490": {"D3-PSA - Process Spawn Analysis", "D3-SFA - System File Analysis"},
+	"T1505": {"D3-PLA - Process Lineage Analysis", "D3-SFA - System File Analysis"},
+	"T1543": {"D3-SFA - System File Analysis", "D3-PLA - Process Lineage Analysis"},
+	"T1547": {"D3-SFA - System File Analysis", "D3-PSA - Process Spawn Analysis"},
+	"T1552": {"D3-CR - Credential Rotation", "D3-DF - Decoy Files"},
+	"T1555": {"D3-CR - Credential Rotation", "D3-SFA - System File Analysis"},
+	"T1562": {"D3-SFA - System File Analysis", "D3-PSA - Process Spawn Analysis"},
+	"T1566": {"D3-FAPA - File Analysis", "D3-NTF - Network Traffic Filtering"},
+	"T1567": {"D3-NTF - Network Traffic Filtering", "D3-DNSTA - DNS Traffic Analysis"},
+	"T1574": {"D3-SFA - System File Analysis", "D3-FAPA - File Analysis"},
+	"T1595": {"D3-NTF - Network Traffic Filtering", "D3-DF - Decoy Files"},
+}
+
+// D3FENDCountermeasuresForTags returns deduplicated MITRE D3FEND
+// countermeasures matching the ATT&CK tags on an alert.
+func D3FENDCountermeasuresForTags(tags []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, tag := range tags {
+		id, ok := mitreTechniqueID(tag)
+		if !ok {
+			continue
+		}
+		base := id
+		if dot := strings.IndexByte(id, '.'); dot >= 0 {
+			base = id[:dot]
+		}
+		for _, cm := range d3fendByTechnique[base] {
+			if !seen[cm] {
+				seen[cm] = true
+				out = append(out, cm)
+			}
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 // ExtractMitreTechniques collects the ATT&CK technique tags of an alert and

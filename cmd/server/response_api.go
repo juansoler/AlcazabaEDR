@@ -94,7 +94,7 @@ func (rs *ResponseServer) SetupRoutes(router *gin.RouterGroup) {
 
 	// Endpoint de test directo de acciones (solo si SENTINEL_ENABLE_TEST_API=true)
 	if os.Getenv("SENTINEL_ENABLE_TEST_API") == "true" {
-		router.POST("/test/action", rs.TestAction)
+		router.POST("/test/action", requireAdmin(), rs.TestAction)
 	}
 }
 
@@ -1087,14 +1087,10 @@ func (rs *ResponseServer) BulkUpdateAlertStatus(c *gin.Context) {
 		c.JSON(http.StatusServiceUnavailable, gin.H{"error": "ClickHouse unavailable"})
 		return
 	}
-	updated := 0
-	for _, id := range req.AlertIDs {
-		if id == "" {
-			continue
-		}
-		if err := rs.chClient.UpdateAlertStatus(c.Request.Context(), id, status, req.Resolution); err == nil {
-			updated++
-		}
+	updated, err := rs.chClient.BulkUpdateAlertStatus(c.Request.Context(), req.AlertIDs, status, req.Resolution)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error(), "updated": updated})
+		return
 	}
 	c.JSON(http.StatusOK, gin.H{
 		"updated": updated,

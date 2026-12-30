@@ -1072,6 +1072,11 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			server.vpatchServer.SetupRoutes(api)
 		}
 
+		// Predictive Defense, Attack Path Graph, Deception, AI SOC & Enterprise APIs
+		if server != nil && server.predictiveServer != nil {
+			server.predictiveServer.SetupRoutes(api)
+		}
+
 		// Admin panel threat intel API keys & enrichment settings (masked GET, hot-reload PUT)
 		registerThreatIntelSettingsRoutes(api, server)
 

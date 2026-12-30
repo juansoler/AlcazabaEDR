@@ -267,3 +267,55 @@ func TestComputeIPv4ComplementRanges_NeverBlocksServerOrLoopback(t *testing.T) {
 		t.Fatal("second immediate token should be denied")
 	}
 }
+
+func TestHTTPShield_BlocksPathTraversalAndOversizedBody(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	rule := common.VirtualPatchRule{
+		ID:       "vp-traversal-body",
+		Name:     "Traversal & Body Guard",
+		Severity: "high",
+		Category: "http_waf",
+		Enabled:  true,
+		Mode:     "enforce",
+		HTTPShield: &common.HTTPShieldConfig{
+			ListenAddr:     "127.0.0.1:0",
+			UpstreamAddr:   upstream.URL,
+			MaxBodyBytes:   64,
+			ProtectedPaths: []string{"/admin"},
+			AllowedCIDRs:   []string{"10.0.0.0/8"},
+			Patterns: []common.HTTPPatternRule{
+				{ID: "cmd", Name: "cmd", Target: "any", MatchType: "contains", Pattern: "jndi:ldap"},
+			},
+		},
+	}
+
+	// Path traversal /public/../admin must be caught by ProtectedPaths
+	res := EvaluateHTTPRequest(rule, HTTPInspectionInput{
+		ClientIP: "203.0.113.9",
+		Method:   "GET",
+		URI:      "/public/../admin/panel",
+	})
+	if !res.Matched || res.PatternID != "protected_path" {
+		t.Fatalf("expected protected_path block on traversal, got %+v", res)
+	}
+
+	proxy, err := StartHTTPShieldProxy(rule, nil)
+	if err != nil {
+		t.Fatalf("StartHTTPShieldProxy: %v", err)
+	}
+	defer proxy.Close(context.Background())
+
+	oversized := strings.Repeat("A", 128)
+	resp, err := http.Post("http://"+proxy.Addr()+"/public", "text/plain", strings.NewReader(oversized))
+	if err != nil {
+		t.Fatalf("POST oversized failed: %v", err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 on oversized body, got %d", resp.StatusCode)
+	}
+}

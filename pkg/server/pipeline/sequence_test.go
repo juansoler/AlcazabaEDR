@@ -34,6 +34,7 @@ func TestSequenceCorrelator_OfficeShellNetworkAndDropperExec(t *testing.T) {
 		Type:      EventTypeNetwork,
 		Timestamp: base.Add(20 * time.Second),
 		Network: &NetworkInfo{
+			PID:     101,
 			DstIP:   "203.0.113.50",
 			DstPort: 443,
 			DstAddr: netip.MustParseAddr("203.0.113.50"),

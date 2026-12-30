@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"path"
 	"regexp"
 	"strings"
 	"sync"
@@ -126,6 +127,29 @@ func ipAllowedByList(rawIP string, cidrs []string) bool {
 	return false
 }
 
+func canonicalRequestPath(rawURI string) string {
+	p := rawURI
+	if q := strings.IndexByte(p, '?'); q >= 0 {
+		p = p[:q]
+	}
+	p = normalizeForInspection(p)
+	p = strings.ReplaceAll(p, `\`, "/")
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return path.Clean(p)
+}
+
+func hasBodyPattern(patterns []common.HTTPPatternRule) bool {
+	for _, p := range patterns {
+		t := strings.ToLower(strings.TrimSpace(p.Target))
+		if t == "" || t == "any" || t == "body" {
+			return true
+		}
+	}
+	return false
+}
+
 // EvaluateHTTPRequest inspects an HTTP request against a virtual patch rule's
 // protected paths and exploit patterns without side effects.
 func EvaluateHTTPRequest(rule common.VirtualPatchRule, req HTTPInspectionInput) HTTPInspectionResult {
@@ -135,18 +159,19 @@ func EvaluateHTTPRequest(rule common.VirtualPatchRule, req HTTPInspectionInput) 
 	}
 
 	normURI := normalizeForInspection(req.URI)
+	canonPath := canonicalRequestPath(req.URI)
 	normQuery := normalizeForInspection(req.Query)
 	normBody := normalizeForInspection(req.Body)
 
 	// Protected path CIDR lockout (e.g., admin consoles, setup endpoints).
 	if len(cfg.ProtectedPaths) > 0 {
-		lowerURI := strings.ToLower(normURI)
+		lowerPath := strings.ToLower(canonPath)
 		for _, protected := range cfg.ProtectedPaths {
-			pp := strings.ToLower(normalizeForInspection(protected))
-			if pp == "" {
+			pp := strings.ToLower(canonicalRequestPath(protected))
+			if pp == "" || pp == "/" {
 				continue
 			}
-			if strings.HasPrefix(lowerURI, pp) {
+			if lowerPath == pp || strings.HasPrefix(lowerPath, pp+"/") {
 				if !ipAllowedByList(req.ClientIP, cfg.AllowedCIDRs) {
 					return HTTPInspectionResult{
 						Matched:     true,
@@ -393,6 +418,9 @@ func StartHTTPShieldProxy(rule common.VirtualPatchRule, onEvent func(common.Virt
 	p.server = &http.Server{
 		Handler:           p,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
 
 	go func() {
@@ -458,14 +486,45 @@ func (p *HTTPShieldProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 2. Peek body up to MaxBodyBytes without breaking upstream forwarding.
+	// 2. Peek body up to MaxBodyBytes+1 so oversized bodies cannot evade body inspection.
 	maxBody := cfg.MaxBodyBytes
 	if maxBody <= 0 {
 		maxBody = defaultMaxBodyBytes
 	}
 	var peek []byte
 	if r.Body != nil {
-		peek, _ = io.ReadAll(io.LimitReader(r.Body, int64(maxBody)))
+		peek, _ = io.ReadAll(io.LimitReader(r.Body, int64(maxBody)+1))
+		if len(peek) > maxBody && enforce && hasBodyPattern(cfg.Patterns) {
+			if p.onEvent != nil {
+				p.onEvent(common.VirtualPatchEventPayload{
+					RuleID:            p.rule.ID,
+					CVEID:             p.rule.CVEID,
+					RuleName:          p.rule.Name,
+					Layer:             p.rule.Category,
+					ActionTaken:       "blocked",
+					Severity:          p.rule.Severity,
+					ClientIP:          clientIP,
+					Method:            r.Method,
+					Path:              r.URL.Path,
+					PatternID:         "body_too_large",
+					MatchedSnippet:    fmt.Sprintf("body exceeds max_body_bytes=%d", maxBody),
+					Upstream:          cfg.UpstreamAddr,
+					AutoBlockAttacker: p.rule.AutoBlockAttacker,
+					Timestamp:         time.Now().Unix(),
+				})
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-Sentinel-Shield", p.rule.ID)
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "request body too large for virtual patch inspection",
+				"rule_id": p.rule.ID,
+			})
+			return
+		}
+		if len(peek) > maxBody {
+			peek = peek[:maxBody]
+		}
 		r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(peek), r.Body))
 	}
 
@@ -491,19 +550,20 @@ func (p *HTTPShieldProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		if p.onEvent != nil {
 			p.onEvent(common.VirtualPatchEventPayload{
-				RuleID:         p.rule.ID,
-				CVEID:          p.rule.CVEID,
-				RuleName:       p.rule.Name,
-				Layer:          p.rule.Category,
-				ActionTaken:    action,
-				Severity:       p.rule.Severity,
-				ClientIP:       clientIP,
-				Method:         r.Method,
-				Path:           r.URL.Path,
-				PatternID:      res.PatternID,
-				MatchedSnippet: res.Snippet,
-				Upstream:       cfg.UpstreamAddr,
-				Timestamp:      time.Now().Unix(),
+				RuleID:            p.rule.ID,
+				CVEID:             p.rule.CVEID,
+				RuleName:          p.rule.Name,
+				Layer:             p.rule.Category,
+				ActionTaken:       action,
+				Severity:          p.rule.Severity,
+				ClientIP:          clientIP,
+				Method:            r.Method,
+				Path:              r.URL.Path,
+				PatternID:         res.PatternID,
+				MatchedSnippet:    res.Snippet,
+				Upstream:          cfg.UpstreamAddr,
+				AutoBlockAttacker: p.rule.AutoBlockAttacker,
+				Timestamp:         time.Now().Unix(),
 			})
 		}
 		if enforce {

@@ -164,9 +164,10 @@ func (ps *ProtectionServer) SyncHost(hostID string) {
 	}
 	var allowedDomains, allowedURLs []string
 	if ps.responseServer != nil && ps.responseServer.responseMgr != nil {
+		now := time.Now()
 		if entries, err := ps.responseServer.responseMgr.LoadAllowlist(); err == nil {
 			for _, e := range entries {
-				if !e.Enabled {
+				if !e.Enabled || e.HasScope() || e.Expired(now) {
 					continue
 				}
 				switch e.EntryType {

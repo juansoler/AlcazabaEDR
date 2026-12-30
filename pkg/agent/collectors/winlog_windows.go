@@ -46,6 +46,7 @@ func NewWinlogCollector(stateDir string) *WinlogCollector {
 	channels := []string{
 		"Microsoft-Windows-Sysmon/Operational",
 		"Microsoft-Windows-PowerShell/Operational",
+		"PowerShellCore/Operational",
 		"Security",
 	}
 	if custom := strings.TrimSpace(os.Getenv("SENTINEL_WINLOG_CHANNELS")); custom != "" {

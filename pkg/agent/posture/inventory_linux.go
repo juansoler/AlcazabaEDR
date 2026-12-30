@@ -13,7 +13,11 @@ import (
 func CollectInventory() []PackageInfo {
 	var pkgs []PackageInfo
 	if raw, err := os.ReadFile("/var/lib/dpkg/status"); err == nil {
-		pkgs = ParseDPKGStatus(string(raw))
+		eco := "Debian"
+		if osRel, err := os.ReadFile("/etc/os-release"); err == nil {
+			eco = DetectLinuxDistroEcosystem(string(osRel))
+		}
+		pkgs = ParseDPKGStatusForEcosystem(string(raw), eco)
 	} else if raw, err := os.ReadFile("/lib/apk/db/installed"); err == nil {
 		pkgs = ParseAPKInstalled(string(raw))
 	} else if _, err := exec.LookPath("rpm"); err == nil {

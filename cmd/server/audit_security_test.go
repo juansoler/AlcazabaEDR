@@ -14,6 +14,8 @@ import (
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
+	"sentinel/pkg/server/fleet"
+	"sentinel/pkg/server/response"
 	"sentinel/pkg/server/storage"
 )
 
@@ -218,5 +220,206 @@ func TestBuildIncidentsFromAlerts_GroupsCorrelatedChain(t *testing.T) {
 	inc := incidents[0]
 	if inc.Severity != "critical" || inc.AlertCount != 2 || inc.MaxScore != 95 || len(inc.MitreTechniques) < 2 {
 		t.Fatalf("unexpected incident aggregation: %+v", inc)
+	}
+}
+
+func TestFleetDispatch_UsesEphemeralPackageTokenNeverAdminKey(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	adminKey := "master-admin-secret-key-999"
+	sm := NewAgentStreamManager()
+	stream := &fakeAgentStream{}
+	sm.RegisterStream("host-42", stream)
+
+	fm := fleet.NewManager(t.TempDir())
+	srv := &Server{streamManager: sm, agents: make(map[string]*AgentInfo)}
+	fs := NewFleetServer(fm, srv, nil, nil, adminKey)
+
+	job := fleet.DeploymentJob{
+		ID:          "job-1",
+		Operation:   "install",
+		PackageName: "agent-app",
+		PackageID:   "pkg-abc",
+		DownloadURL: "/api/v1/fleet/packages/pkg-abc/download",
+	}
+	sw := fs.softwareRequestFromJob(job)
+	fs.dispatchJobTarget(job, "host-42", sw, "http://edr.local:8080")
+
+	sent := stream.sentActions()
+	if len(sent) != 1 {
+		t.Fatalf("expected 1 dispatched action, got %d", len(sent))
+	}
+	var params actionDispatchParams
+	if err := json.Unmarshal(sent[0].Parameters, &params); err != nil {
+		t.Fatalf("unmarshal params: %v", err)
+	}
+	if params.APIKey == adminKey {
+		t.Fatal("SECURITY: fleet dispatch leaked master admin API key to agent!")
+	}
+	if !strings.HasPrefix(params.APIKey, "pkt1.") {
+		t.Fatalf("expected ephemeral pkt1.* token, got %q", params.APIKey)
+	}
+
+	r := gin.New()
+	api := r.Group("/api/v1")
+	api.Use(apiKeyAuth(adminKey))
+	api.GET("/fleet/packages/:id/download", func(c *gin.Context) { c.Status(http.StatusOK) })
+	api.GET("/alerts", func(c *gin.Context) { c.Status(http.StatusOK) })
+	api.DELETE("/data/clear", func(c *gin.Context) { c.Status(http.StatusOK) })
+
+	// Valid on exact package download
+	reqOK := httptest.NewRequest(http.MethodGet, "/api/v1/fleet/packages/pkg-abc/download", nil)
+	reqOK.Header.Set("X-API-Key", params.APIKey)
+	wOK := httptest.NewRecorder()
+	r.ServeHTTP(wOK, reqOK)
+	if wOK.Code != http.StatusOK {
+		t.Fatalf("valid pkt1 token on matching pkg returned %d, want 200", wOK.Code)
+	}
+
+	// Rejected on a different package ID
+	reqOther := httptest.NewRequest(http.MethodGet, "/api/v1/fleet/packages/pkg-other/download", nil)
+	reqOther.Header.Set("X-API-Key", params.APIKey)
+	wOther := httptest.NewRecorder()
+	r.ServeHTTP(wOther, reqOther)
+	if wOther.Code != http.StatusUnauthorized {
+		t.Fatalf("pkt1 token on different pkg returned %d, want 401", wOther.Code)
+	}
+
+	// Forbidden on admin routes
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodGet, "/api/v1/alerts"},
+		{http.MethodDelete, "/api/v1/data/clear?confirm=CLEAR_ALL_DATA"},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, nil)
+		req.Header.Set("X-API-Key", params.APIKey)
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("pkt1 token on %s %s returned %d, want 403", tc.method, tc.path, w.Code)
+		}
+	}
+}
+
+func TestRBAC_ViewerBlockedFromAgentKeyAndAnalystBlockedFromFleetRCE(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	role := RoleViewer
+	api := r.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", role)
+		c.Next()
+	})
+
+	deploySrv := NewDeployServer(t.TempDir(), t.TempDir(), "50051", true)
+	deploySrv.SetAgentAPIKey("agent-ro-key")
+	deploySrv.SetupRoutes(api)
+
+	fm := fleet.NewManager(t.TempDir())
+	fs := NewFleetServer(fm, &Server{streamManager: NewAgentStreamManager()}, nil, nil, "admin-key")
+	fs.SetupRoutes(api)
+
+	updMgr := NewUpdateManager(UpdateManagerConfig{CurrentVersion: "1.45.2"})
+	updMgr.SetupRoutes(api)
+
+	// Viewer must NOT see agent_api_key in /deploy/info
+	wInfo := httptest.NewRecorder()
+	r.ServeHTTP(wInfo, httptest.NewRequest(http.MethodGet, "/api/v1/deploy/info", nil))
+	if wInfo.Code != http.StatusOK {
+		t.Fatalf("viewer /deploy/info status = %d", wInfo.Code)
+	}
+	if strings.Contains(wInfo.Body.String(), "agent-ro-key") {
+		t.Fatal("SECURITY: viewer received agent_api_key from /deploy/info")
+	}
+
+	// Viewer must get 403 on /deploy/certs/agent.key
+	wKey := httptest.NewRecorder()
+	r.ServeHTTP(wKey, httptest.NewRequest(http.MethodGet, "/api/v1/deploy/certs/agent.key", nil))
+	if wKey.Code != http.StatusForbidden {
+		t.Fatalf("viewer /deploy/certs/agent.key status = %d, want 403", wKey.Code)
+	}
+
+	// Analyst must get 403 on RCE/admin routes
+	role = RoleAnalyst
+	for _, tc := range []struct{ method, path, body string }{
+		{http.MethodPost, "/api/v1/fleet/jobs", `{"operation":"install","package_name":"x"}`},
+		{http.MethodPost, "/api/v1/fleet/packages/upload", ``},
+		{http.MethodPost, "/api/v1/agents/h1/power", `{"action":"reboot","confirmed":true}`},
+		{http.MethodPost, "/api/v1/system/update", ``},
+	} {
+		req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		w := httptest.NewRecorder()
+		r.ServeHTTP(w, req)
+		if w.Code != http.StatusForbidden {
+			t.Fatalf("analyst %s %s status = %d, want 403", tc.method, tc.path, w.Code)
+		}
+	}
+
+	// Admin succeeds on /deploy/info (gets agent_api_key) and /system/update
+	role = RoleAdmin
+	wAdminInfo := httptest.NewRecorder()
+	r.ServeHTTP(wAdminInfo, httptest.NewRequest(http.MethodGet, "/api/v1/deploy/info", nil))
+	if wAdminInfo.Code != http.StatusOK || !strings.Contains(wAdminInfo.Body.String(), "agent-ro-key") {
+		t.Fatalf("admin /deploy/info expected agent_api_key, got %d %s", wAdminInfo.Code, wAdminInfo.Body.String())
+	}
+	wAdminUpd := httptest.NewRecorder()
+	r.ServeHTTP(wAdminUpd, httptest.NewRequest(http.MethodPost, "/api/v1/system/update", nil))
+	if wAdminUpd.Code != http.StatusOK {
+		t.Fatalf("admin /system/update status = %d, want 200", wAdminUpd.Code)
+	}
+}
+
+func TestAutoPrevention_RespectsProcessNameAllowlistAndCircuitBreaker(t *testing.T) {
+	sm := NewAgentStreamManager()
+	stream := &fakeAgentStream{}
+	sm.RegisterStream("host-p0", stream)
+	rs := NewResponseServer(nil, t.TempDir(), sm, actions.NewActionManager())
+	if err := rs.prevention.SetMode(PreventionStrictContainment); err != nil {
+		t.Fatal(err)
+	}
+
+	// Scoped allowlist for benign-tool.exe (normalized internally to "process_name")
+	if err := rs.responseMgr.AddToAllowlist(response.AllowlistEntry{
+		EntryType:   "process_name",
+		Value:       "benign-tool.exe",
+		HostID:      "host-p0",
+		Description: "approved",
+		AddedBy:     "admin",
+		Enabled:     true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	allowAlert := detection.Alert{
+		ID:       "al-allow-proc",
+		HostID:   "host-p0",
+		RuleID:   "sigma/test",
+		Severity: "critical",
+		Score:    95,
+		EventData: map[string]interface{}{
+			"pid":          "5555",
+			"process_name": "benign-tool.exe",
+			"path":         `C:\Tools\benign-tool.exe`,
+		},
+		Timestamp: time.Now(),
+	}
+	if rs.EvaluateAutoPrevention(allowAlert) || len(stream.sentActions()) != 0 {
+		t.Fatalf("expected process_name allowlist to suppress auto-kill, sent=%+v", stream.sentActions())
+	}
+
+	// Circuit breaker must cap auto-kills per host per minute at 5.
+	for i := 1; i <= 7; i++ {
+		if got := rs.prevention.allowAutoContainment("host-cb", "kill"); (i <= 5) != got {
+			t.Fatalf("allowAutoContainment(kill #%d) = %v, want %v", i, got, i <= 5)
+		}
+	}
+	for i := 1; i <= 4; i++ {
+		if got := rs.prevention.allowAutoContainment("host-cb", "isolate"); (i <= 3) != got {
+			t.Fatalf("allowAutoContainment(isolate #%d) = %v, want %v", i, got, i <= 3)
+		}
+	}
+}
+
+func TestVerifyAgentIdentity_RejectsEmptyHostID(t *testing.T) {
+	if err := verifyAgentIdentity(t.Context(), ""); err == nil {
+		t.Fatal("expected empty host_id to be rejected")
 	}
 }

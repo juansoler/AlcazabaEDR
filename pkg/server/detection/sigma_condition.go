@@ -116,7 +116,17 @@ func (n sigmaNot) eval(m *sigmaMatcher) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	return !ok, nil
+	if ok {
+		return false, nil
+	}
+	// Do not invert a negative filter whose entire selector depends solely on
+	// uncollected telemetry fields (e.g. ParentCommandLine/OriginalFileName).
+	if term, isTerm := n.child.(sigmaTerm); isTerm {
+		if sel, exists := m.selectors[term.name]; exists && m.selectorUsesOnlyUnpopulatedFields(sel) {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // --- parser ------------------------------------------------------------------

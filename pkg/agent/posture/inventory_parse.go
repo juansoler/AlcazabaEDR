@@ -7,8 +7,43 @@ import (
 
 const maxInventoryPackages = 1000
 
+// DetectLinuxDistroEcosystem inspects /etc/os-release content to distinguish
+// Ubuntu from Debian for accurate OSV/CVE vulnerability matching.
+func DetectLinuxDistroEcosystem(osReleaseContent string) string {
+	lower := strings.ToLower(osReleaseContent)
+	for _, line := range strings.Split(lower, "\n") {
+		line = strings.TrimSpace(line)
+		if strings.HasPrefix(line, "id=") {
+			val := strings.Trim(strings.TrimPrefix(line, "id="), `"'`)
+			switch val {
+			case "ubuntu":
+				return "Ubuntu"
+			case "debian":
+				return "Debian"
+			case "alpine":
+				return "Alpine"
+			case "rhel", "centos", "rocky", "almalinux", "fedora":
+				return "RPM"
+			}
+		}
+	}
+	if strings.Contains(lower, "ubuntu") {
+		return "Ubuntu"
+	}
+	return "Debian"
+}
+
 // ParseDPKGStatus parses Debian/Ubuntu /var/lib/dpkg/status into installed packages.
 func ParseDPKGStatus(content string) []PackageInfo {
+	return ParseDPKGStatusForEcosystem(content, "Debian")
+}
+
+// ParseDPKGStatusForEcosystem parses /var/lib/dpkg/status with an explicit ecosystem
+// label (e.g. "Ubuntu" vs "Debian") so downstream OSV/CVE lookups match the right branch.
+func ParseDPKGStatusForEcosystem(content, ecosystem string) []PackageInfo {
+	if strings.TrimSpace(ecosystem) == "" {
+		ecosystem = "Debian"
+	}
 	var pkgs []PackageInfo
 	var name, version, status, maintainer string
 	var sizeKB int64
@@ -18,7 +53,7 @@ func ParseDPKGStatus(content string) []PackageInfo {
 			pkgs = append(pkgs, PackageInfo{
 				Name:      name,
 				Version:   version,
-				Ecosystem: "Debian",
+				Ecosystem: ecosystem,
 				Source:    "dpkg",
 				Publisher: maintainer,
 				SizeKB:    sizeKB,

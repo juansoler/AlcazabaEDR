@@ -16,21 +16,26 @@ var sigmaRegexCache sync.Map
 // populate by default. Checking `Field: null` on them must not fabricate a
 // match on every event unless the key actually exists in eventData.
 var unpopulatedSchemaFields = map[string]bool{
-	"originalfilename":    true,
-	"currentdirectory":    true,
-	"integritylevel":      true,
-	"parentcommandline":   true,
-	"company":             true,
-	"product":             true,
-	"description":         true,
-	"fileversion":         true,
-	"logonid":             true,
-	"parentuser":          true,
-	"initiated":           true,
-	"destinationhostname": true,
-	"sourcehostname":      true,
-	"providername":        true,
-	"imphash":             true,
+	"originalfilename":     true,
+	"currentdirectory":     true,
+	"integritylevel":       true,
+	"parentintegritylevel": true,
+	"parentcommandline":    true,
+	"company":              true,
+	"product":              true,
+	"description":          true,
+	"fileversion":          true,
+	"logonid":              true,
+	"logonguid":            true,
+	"parentuser":           true,
+	"initiated":            true,
+	"destinationhostname":  true,
+	"sourcehostname":       true,
+	"providername":         true,
+	"imphash":              true,
+	"signed":               true,
+	"signature":            true,
+	"signaturestatus":      true,
 }
 
 // sigmaMatcher evaluates the selectors of one rule against one event.
@@ -38,6 +43,8 @@ type sigmaMatcher struct {
 	selectors map[string]interface{}
 	data      map[string]interface{}
 	text      string
+	textPtr   *string
+	textReady *bool
 }
 
 // sigmaFieldAliases maps the field names used by Sigma rules to the keys of
@@ -96,6 +103,48 @@ func newSigmaMatcher(selectors map[string]interface{}, data map[string]interface
 		data:      data,
 		text:      joinSigmaText(data),
 	}
+}
+
+func newSigmaMatcherLazy(selectors map[string]interface{}, data map[string]interface{}, sharedText *string, ready *bool) *sigmaMatcher {
+	return &sigmaMatcher{
+		selectors: selectors,
+		data:      data,
+		textPtr:   sharedText,
+		textReady: ready,
+	}
+}
+
+func (m *sigmaMatcher) joinedText() string {
+	if m.textPtr == nil {
+		return m.text
+	}
+	if !*m.textReady {
+		*m.textPtr = joinSigmaText(m.data)
+		*m.textReady = true
+	}
+	return *m.textPtr
+}
+
+// selectorUsesOnlyUnpopulatedFields reports whether every field referenced in a
+// selector map is missing from the current event and belongs to the schema's
+// unpopulated fields, preventing `and not filter_*` from inverting unknown
+// telemetry into false positives.
+func (m *sigmaMatcher) selectorUsesOnlyUnpopulatedFields(selector interface{}) bool {
+	mp, ok := widen(selector).(map[string]interface{})
+	if !ok || len(mp) == 0 {
+		return false
+	}
+	for fieldSpec := range mp {
+		field := strings.Split(fieldSpec, "|")[0]
+		norm := normalizeSigmaField(field)
+		if !unpopulatedSchemaFields[norm] {
+			return false
+		}
+		if _, present := m.fieldValues(field); present {
+			return false
+		}
+	}
+	return true
 }
 
 // normalizeSigmaField turns "winlog.event_data.CommandLine" and
@@ -160,7 +209,7 @@ func (m *sigmaMatcher) matchKeyword(pattern string) bool {
 		}
 		return false
 	}
-	return strings.Contains(m.text, pattern)
+	return strings.Contains(m.joinedText(), pattern)
 }
 
 // matchField evaluates one "Field|modifier: value" entry of a selector.

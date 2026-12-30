@@ -12,16 +12,19 @@ import (
 	"text/template"
 
 	"github.com/gin-gonic/gin"
+
+	"sentinel/pkg/common"
 )
 
 // DeployServer serves agent binaries, certificates and install scripts so
 // agents can be deployed with a one-liner (irm|iex / curl|bash).
 type DeployServer struct {
-	deployDir   string // directory with agent binaries
-	certsDir    string // mTLS certs dir (serves ca.crt, agent.crt, agent.key)
-	grpcPort    string // gRPC port agents should connect to
-	tlsEnabled  bool   // whether gRPC uses mTLS
-	agentAPIKey string // optional least-privilege key baked into installed agents
+	deployDir     string // directory with agent binaries
+	certsDir      string // mTLS certs dir (serves ca.crt, agent.crt, agent.key)
+	grpcPort      string // gRPC port agents should connect to
+	tlsEnabled    bool   // whether gRPC uses mTLS
+	agentAPIKey   string // optional least-privilege key baked into installed agents
+	signingKeyHex string // optional Ed25519 private key (hex) for binary/DLL signing
 }
 
 func NewDeployServer(deployDir, certsDir, grpcPort string, tlsEnabled bool) *DeployServer {
@@ -37,6 +40,12 @@ func NewDeployServer(deployDir, certsDir, grpcPort string, tlsEnabled bool) *Dep
 // installer scripts so endpoints never store the master administrator API key.
 func (d *DeployServer) SetAgentAPIKey(key string) {
 	d.agentAPIKey = strings.TrimSpace(key)
+}
+
+// SetSigningKey configures an optional hex-encoded Ed25519 private key used
+// to emit X-Binary-Signature / X-File-Signature headers on downloads.
+func (d *DeployServer) SetSigningKey(privHex string) {
+	d.signingKeyHex = strings.TrimSpace(privHex)
 }
 
 // agentBinaries maps platform -> binary file name inside deployDir.
@@ -166,14 +175,17 @@ func (d *DeployServer) GetDeployInfo(c *gin.Context) {
 		}
 	}
 
-	c.JSON(http.StatusOK, gin.H{
-		"available":     available,
-		"tls_enabled":   d.tlsEnabled,
-		"grpc_port":     d.grpcPort,
-		"version":       version,
-		"agent_api_key": d.agentAPIKey,
-		"checksums":     d.computeChecksums(),
-	})
+	resp := gin.H{
+		"available":   available,
+		"tls_enabled": d.tlsEnabled,
+		"grpc_port":   d.grpcPort,
+		"version":     version,
+		"checksums":   d.computeChecksums(),
+	}
+	if c.GetString("auth_role") != RoleViewer {
+		resp["agent_api_key"] = d.agentAPIKey
+	}
+	c.JSON(http.StatusOK, resp)
 }
 
 // DownloadBinary serves the agent binary for the requested platform.
@@ -193,6 +205,14 @@ func (d *DeployServer) DownloadBinary(c *gin.Context) {
 		return
 	}
 
+	if d.signingKeyHex != "" {
+		if data, err := os.ReadFile(path); err == nil {
+			if sig, sErr := common.SignEd25519(d.signingKeyHex, data); sErr == nil {
+				c.Header("X-Binary-Signature", sig)
+			}
+		}
+	}
+
 	log.Printf("DEPLOY: agent binary (%s) downloaded by %s", platform, c.ClientIP())
 	c.FileAttachment(path, file)
 }
@@ -210,6 +230,11 @@ func (d *DeployServer) DownloadYaraXLib(c *gin.Context) {
 	}
 	digest := sha256.Sum256(data)
 	c.Header("X-File-SHA256", hex.EncodeToString(digest[:]))
+	if d.signingKeyHex != "" {
+		if sig, sErr := common.SignEd25519(d.signingKeyHex, data); sErr == nil {
+			c.Header("X-File-Signature", sig)
+		}
+	}
 	log.Printf("DEPLOY: YARA-X runtime (%s) downloaded by %s", file, c.ClientIP())
 	c.FileAttachment(path, file)
 }
@@ -219,6 +244,10 @@ func (d *DeployServer) DownloadCert(c *gin.Context) {
 	name := filepath.Base(c.Param("name")) // prevent path traversal
 	if !deployableCerts[name] {
 		c.JSON(http.StatusForbidden, gin.H{"error": "certificate not available for deployment"})
+		return
+	}
+	if name == "agent.key" && c.GetString("auth_role") == RoleViewer {
+		c.JSON(http.StatusForbidden, gin.H{"error": "viewer role cannot download mTLS private keys"})
 		return
 	}
 

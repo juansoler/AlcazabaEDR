@@ -15,6 +15,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"sentinel/pkg/common"
 )
 
 type deployInfoResponse struct {
@@ -254,8 +256,21 @@ func downloadAndVerify(ctx context.Context, client *http.Client, url, apiKey, de
 	}
 
 	got := hex.EncodeToString(h.Sum(nil))
-	if got != expectedSHA {
+	if !strings.EqualFold(got, expectedSHA) {
 		return fmt.Errorf("checksum mismatch: got %s, want %s", got, expectedSHA)
+	}
+	if verifyPub := strings.TrimSpace(os.Getenv("SENTINEL_VERIFY_PUBKEY")); verifyPub != "" {
+		sig := strings.TrimSpace(resp.Header.Get("X-Binary-Signature"))
+		if sig == "" {
+			return fmt.Errorf("missing X-Binary-Signature header required by SENTINEL_VERIFY_PUBKEY")
+		}
+		data, err := os.ReadFile(destPath)
+		if err != nil {
+			return fmt.Errorf("failed reading downloaded binary for signature check: %w", err)
+		}
+		if !common.VerifyEd25519(verifyPub, data, sig) {
+			return fmt.Errorf("invalid Ed25519 binary signature")
+		}
 	}
 	return nil
 }

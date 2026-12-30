@@ -8,7 +8,7 @@ RUN go mod download
 COPY cmd/ ./cmd/
 COPY pkg/ ./pkg/
 
-ARG SENTINEL_VERSION=1.43.4
+ARG SENTINEL_VERSION=1.46.0
 
 # Server binary
 RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags "-s -w -X main.version=${SENTINEL_VERSION}" -o /server ./cmd/server
@@ -28,18 +28,24 @@ RUN if [ "$FETCH_YARAX_DLL" = "true" ]; then \
       rm -f /tmp/yarax.zip; \
     fi
 
-FROM alpine:3.18
+FROM alpine:3.21
 
-RUN apk add --no-cache ca-certificates
+RUN apk add --no-cache ca-certificates && \
+    addgroup -S sentinel && \
+    adduser -S -u 10001 -G sentinel sentinel
 
 COPY --from=builder /server /server
 COPY --from=builder /deploy /deploy
 COPY rules/ /rules/
 
-RUN mkdir -p /certs
+RUN mkdir -p /certs /data && chown -R sentinel:sentinel /certs /data /deploy
+
+USER sentinel
 
 ENV DEPLOY_DIR=/deploy
 
 EXPOSE 50051 8080
+
+HEALTHCHECK --interval=30s --timeout=5s --retries=3 CMD wget -qO- http://127.0.0.1:8080/health || exit 1
 
 CMD ["/server"]

@@ -351,8 +351,8 @@ func (m *UpdateManager) fetchLatestRulesCommit(ctx context.Context) (githubCommi
 func (m *UpdateManager) SetupRoutes(router *gin.RouterGroup) {
 	router.GET("/system/updates", m.handleGetStatus)
 	router.POST("/system/updates/check", m.handleCheckNow)
-	router.POST("/system/update", m.handleTriggerServerUpdate)
-	router.POST("/system/signatures/update", m.handleUpdateSignatures)
+	router.POST("/system/update", requireAdmin(), m.handleTriggerServerUpdate)
+	router.POST("/system/signatures/update", requireAdmin(), m.handleUpdateSignatures)
 }
 
 func (m *UpdateManager) handleGetStatus(c *gin.Context) {

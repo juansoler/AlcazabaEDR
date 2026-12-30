@@ -120,9 +120,11 @@ func evaluateProcessURLCandidate(ctx context.Context, matcher URLMatcher, repEng
 func evaluateURLCandidate(ctx context.Context, event *pb.Event, matcher URLMatcher, repEngine URLReputationEvaluator, candidate string, pid int, procName, cmdLine string) []Alert {
 	if repEngine != nil {
 		rep := repEngine.Evaluate(ctx, enrichment.URLRiskRequest{
+			HostID:      event.HostId,
 			URL:         candidate,
 			ProcessName: procName,
 			PID:         pid,
+			CommandLine: cmdLine,
 		})
 		if a := buildURLReputationAlert(event, rep, pid, procName, cmdLine); a != nil {
 			return []Alert{*a}
@@ -399,9 +401,16 @@ func EnrichEmailResult(res *common.EmailAnalysisResult, urlMatcher URLMatcher, h
 func BuildEmailAlert(hostID, eventID string, res *common.EmailAnalysisResult) *Alert {
 	ruleID := "email/malicious_email"
 	title := "Correo electrónico malicioso detectado"
-	if len(res.Attachments) > 0 && res.Attachments[0].RiskScore >= 70 {
+	malAttName := ""
+	for _, att := range res.Attachments {
+		if att.RiskScore >= 70 {
+			malAttName = att.Filename
+			break
+		}
+	}
+	if malAttName != "" {
 		ruleID = "email/malicious_attachment"
-		title = fmt.Sprintf("Adjunto malicioso en correo: %s", res.Attachments[0].Filename)
+		title = fmt.Sprintf("Adjunto malicioso en correo: %s", malAttName)
 	} else if len(res.MaliciousURLs) > 0 {
 		ruleID = "email/phishing_url"
 		title = "Correo con URL maliciosa / phishing"

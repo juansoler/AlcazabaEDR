@@ -3,7 +3,7 @@ import {
   Rocket, Copy, Check, Terminal as TerminalIcon, Server,
   ShieldCheck, AlertTriangle, RefreshCw, Monitor, HardDrive
 } from 'lucide-react';
-import { apiFetch, getApiKey } from '@/lib/api';
+import { apiFetch } from '@/lib/api';
 import type { Agent } from '@/lib/types';
 
 interface DeployInfo {
@@ -17,7 +17,7 @@ interface DeployInfo {
 export function DeployView({ agents }: { agents: Agent[] }) {
   const [info, setInfo] = useState<DeployInfo | null>(null);
   const [serverHost, setServerHost] = useState('');
-  const [apiKey, setApiKey] = useState(getApiKey());
+  const [apiKey, setApiKey] = useState('');
   const [copied, setCopied] = useState<string | null>(null);
 
   useEffect(() => {
@@ -35,7 +35,7 @@ export function DeployView({ agents }: { agents: Agent[] }) {
         const data: DeployInfo = await response.json();
         setInfo(data);
         if (data.agent_api_key) {
-          setApiKey((prev) => prev || data.agent_api_key || '');
+          setApiKey(data.agent_api_key);
         }
       }
     } catch (error) {
@@ -92,7 +92,7 @@ export function DeployView({ agents }: { agents: Agent[] }) {
             />
           </div>
           <div>
-            <label className="text-xs text-slate-400 block mb-1">API Key (SENTINEL_API_KEY del servidor)</label>
+            <label className="text-xs text-slate-400 block mb-1">Clave de agente de mínimos privilegios (SENTINEL_AGENT_KEY)</label>
             <input
               type="text"
               value={apiKey}

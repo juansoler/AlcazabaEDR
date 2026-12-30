@@ -21,15 +21,15 @@ const procCNMcastListen uint32 = 1
 // via NETLINK_CONNECTOR (CN_IDX_PROC) so short-lived processes are captured
 // immediately. Returns false if insufficient privileges (e.g. non-root),
 // in which case ProcessCollector falls back to /proc polling.
-func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, eventCh chan<- interface{}) bool {
+func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, eventCh chan<- interface{}) (bool, func() bool) {
 	if os.Getenv("SENTINEL_DISABLE_LINUX_REALTIME") == "true" {
-		return false
+		return false, nil
 	}
 
 	fd, err := unix.Socket(unix.AF_NETLINK, unix.SOCK_DGRAM|unix.SOCK_CLOEXEC, unix.NETLINK_CONNECTOR)
 	if err != nil {
 		log.Printf("process collector: netlink proc_connector unavailable (%v), using /proc polling", err)
-		return false
+		return false, nil
 	}
 
 	addr := &unix.SockaddrNetlink{
@@ -40,14 +40,14 @@ func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, even
 	if err := unix.Bind(fd, addr); err != nil {
 		_ = unix.Close(fd)
 		log.Printf("process collector: netlink bind failed (%v), using /proc polling", err)
-		return false
+		return false, nil
 	}
 
 	// Send PROC_CN_MCAST_LISTEN to subscribe to process events.
 	if err := sendProcConnectorOp(fd, procCNMcastListen); err != nil {
 		_ = unix.Close(fd)
 		log.Printf("process collector: netlink subscribe failed (%v), using /proc polling", err)
-		return false
+		return false, nil
 	}
 
 	log.Printf("process collector: real-time Linux proc_connector monitor active")
@@ -81,7 +81,7 @@ func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, even
 		}
 	}()
 
-	return true
+	return true, nil
 }
 
 func sendProcConnectorOp(fd int, op uint32) error {

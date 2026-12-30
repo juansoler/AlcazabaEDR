@@ -20,6 +20,14 @@ type UEBAStore interface {
 	SaveKnownBinary(ctx context.Context, hostID string, b KnownBinaryEntry) error
 }
 
+// UEBALoader is optionally implemented by UEBAStore backends (such as PostgreSQL)
+// to restore learned baselines, process lineages, and known binaries on startup.
+type UEBALoader interface {
+	LoadHourlyBaselines(ctx context.Context) ([]HourlyBaselineBucket, error)
+	LoadProcessLineage(ctx context.Context) (map[string][]LineageEntry, error)
+	LoadKnownBinaries(ctx context.Context) (map[string][]KnownBinaryEntry, error)
+}
+
 // UEBAConfig configures the hourly resource baseline and lineage learner.
 type UEBAConfig struct {
 	LearningMinSamples    int
@@ -129,9 +137,10 @@ type hostUEBAState struct {
 }
 
 type uebaDiskSnapshot struct {
-	Buckets  map[string][]HourlyBaselineBucket `json:"buckets"`
-	Lineages map[string][]LineageEntry         `json:"lineages"`
-	Binaries map[string][]KnownBinaryEntry     `json:"binaries"`
+	Buckets        map[string][]HourlyBaselineBucket `json:"buckets"`
+	Lineages       map[string][]LineageEntry         `json:"lineages"`
+	Binaries       map[string][]KnownBinaryEntry     `json:"binaries"`
+	ProcessSamples map[string]int                    `json:"process_samples,omitempty"`
 }
 
 // UEBAEngine learns normal hourly resource curves, parent->child lineage,
@@ -141,6 +150,7 @@ type UEBAEngine struct {
 	cfg          UEBAConfig
 	dataDir      string
 	store        UEBAStore
+	persistCh    chan func()
 	hosts        map[string]*hostUEBAState
 	lastSnapshot time.Time
 }
@@ -149,6 +159,7 @@ const (
 	maxUEBALineagesPerHost  = 4096
 	maxUEBABinariesPerHost  = 4096
 	uebaSnapshotMinInterval = 30 * time.Second
+	uebaPersistQueueSize    = 512
 )
 
 func NewUEBAEngine(cfg UEBAConfig, dataDir string, store UEBAStore) *UEBAEngine {
@@ -174,7 +185,65 @@ func NewUEBAEngine(cfg UEBAConfig, dataDir string, store UEBAStore) *UEBAEngine 
 		hosts:   make(map[string]*hostUEBAState),
 	}
 	e.loadSnapshot()
+	if loader, ok := store.(UEBALoader); ok {
+		e.loadFromStore(loader)
+	}
+	if store != nil {
+		e.persistCh = make(chan func(), uebaPersistQueueSize)
+		go func(ch chan func()) {
+			for fn := range ch {
+				fn()
+			}
+		}(e.persistCh)
+	}
 	return e
+}
+
+func (e *UEBAEngine) enqueuePersist(fn func()) {
+	if e.persistCh == nil {
+		return
+	}
+	select {
+	case e.persistCh <- fn:
+	default:
+	}
+}
+
+func (e *UEBAEngine) loadFromStore(loader UEBALoader) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if buckets, err := loader.LoadHourlyBaselines(ctx); err == nil {
+		for _, b := range buckets {
+			cp := b
+			st := e.hostStateLocked(cp.HostID)
+			key := fmt.Sprintf("%t|%d|%s", cp.IsWeekend, cp.HourOfDay, cp.MetricName)
+			st.buckets[key] = &cp
+		}
+	}
+	if lineages, err := loader.LoadProcessLineage(ctx); err == nil {
+		for hostID, list := range lineages {
+			st := e.hostStateLocked(hostID)
+			sum := 0
+			for _, l := range list {
+				cp := l
+				st.lineages[cp.ParentImage+"->"+cp.ChildImage] = &cp
+				sum += cp.SeenCount
+			}
+			if sum > st.processSamples {
+				st.processSamples = sum
+			}
+		}
+	}
+	if bins, err := loader.LoadKnownBinaries(ctx); err == nil {
+		for hostID, list := range bins {
+			st := e.hostStateLocked(hostID)
+			for _, b := range list {
+				cp := b
+				st.binaries[cp.SHA256] = &cp
+			}
+		}
+	}
 }
 
 func (e *UEBAEngine) hostStateLocked(hostID string) *hostUEBAState {
@@ -293,13 +362,14 @@ func (e *UEBAEngine) observeMetrics(hostID string, ts time.Time, metrics []uebaM
 
 	if e.store != nil && len(toSave) > 0 {
 		store := e.store
-		go func(rows []HourlyBaselineBucket) {
+		rows := toSave
+		e.enqueuePersist(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 			for _, r := range rows {
 				_ = store.SaveHourlyBaseline(ctx, r)
 			}
-		}(toSave)
+		})
 	}
 	e.saveSnapshotLocked()
 	return findings
@@ -351,11 +421,11 @@ func (e *UEBAEngine) ObserveProcess(hostID string, proc *ProcessInfo, ts time.Ti
 		if e.store != nil {
 			entry := *l
 			store := e.store
-			go func() {
+			e.enqueuePersist(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				_ = store.SaveProcessLineage(ctx, hostID, entry)
-			}()
+			})
 		}
 	}
 
@@ -383,14 +453,15 @@ func (e *UEBAEngine) ObserveProcess(hostID string, proc *ProcessInfo, ts time.Ti
 		if e.store != nil {
 			entry := *b
 			store := e.store
-			go func() {
+			e.enqueuePersist(func() {
 				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 				defer cancel()
 				_ = store.SaveKnownBinary(ctx, hostID, entry)
-			}()
+			})
 		}
 	}
 
+	e.saveSnapshotLocked()
 	return res
 }
 
@@ -498,9 +569,14 @@ func (e *UEBAEngine) loadSnapshot() {
 	}
 	for hostID, list := range snap.Lineages {
 		st := e.hostStateLocked(hostID)
+		sum := 0
 		for _, l := range list {
 			cp := l
 			st.lineages[cp.ParentImage+"->"+cp.ChildImage] = &cp
+			sum += cp.SeenCount
+		}
+		if sum > st.processSamples {
+			st.processSamples = sum
 		}
 	}
 	for hostID, list := range snap.Binaries {
@@ -508,6 +584,12 @@ func (e *UEBAEngine) loadSnapshot() {
 		for _, b := range list {
 			cp := b
 			st.binaries[cp.SHA256] = &cp
+		}
+	}
+	for hostID, n := range snap.ProcessSamples {
+		st := e.hostStateLocked(hostID)
+		if n > st.processSamples {
+			st.processSamples = n
 		}
 	}
 }
@@ -523,9 +605,10 @@ func (e *UEBAEngine) saveSnapshotLocked() {
 	}
 	e.lastSnapshot = now
 	snap := uebaDiskSnapshot{
-		Buckets:  make(map[string][]HourlyBaselineBucket),
-		Lineages: make(map[string][]LineageEntry),
-		Binaries: make(map[string][]KnownBinaryEntry),
+		Buckets:        make(map[string][]HourlyBaselineBucket),
+		Lineages:       make(map[string][]LineageEntry),
+		Binaries:       make(map[string][]KnownBinaryEntry),
+		ProcessSamples: make(map[string]int),
 	}
 	for hostID, st := range e.hosts {
 		for _, b := range st.buckets {
@@ -537,12 +620,25 @@ func (e *UEBAEngine) saveSnapshotLocked() {
 		for _, b := range st.binaries {
 			snap.Binaries[hostID] = append(snap.Binaries[hostID], *b)
 		}
+		snap.ProcessSamples[hostID] = st.processSamples
 	}
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return
+	writeSnap := func() {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return
+		}
+		raw, err := json.Marshal(snap)
+		if err != nil {
+			return
+		}
+		tmp := p + ".tmp"
+		if os.WriteFile(tmp, raw, 0o644) == nil {
+			_ = os.Rename(tmp, p)
+		}
 	}
-	if raw, err := json.Marshal(snap); err == nil {
-		_ = os.WriteFile(p, raw, 0o644)
+	if e.persistCh != nil {
+		e.enqueuePersist(writeSnap)
+	} else {
+		writeSnap()
 	}
 }
 

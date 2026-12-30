@@ -392,7 +392,7 @@ func isSafeLocalUIRoute(r *http.Request) bool {
 		return false
 	}
 	switch r.URL.Path {
-	case "/local/api/protection/resume", "/local/api/signatures/sync", "/local/api/scan":
+	case "/local/api/protection/resume", "/local/api/signatures/sync":
 		return true
 	case "/local/api/update/check":
 		if r.Body == nil {

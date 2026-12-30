@@ -247,7 +247,25 @@ func loadNativeTable(table string) ([]map[string]interface{}, error) {
 		}
 		return rows, nil
 
-	case "listening_ports", "network_connections":
+	case "listening_ports":
+		conns, err := collectors.SnapshotListeningPorts()
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]map[string]interface{}, 0, len(conns))
+		for _, c := range conns {
+			rows = append(rows, map[string]interface{}{
+				"protocol":      c.Protocol,
+				"local_address": c.LocalAddress,
+				"local_port":    c.LocalPort,
+				"state":         c.State,
+				"pid":           c.PID,
+				"process_name":  c.ProcessName,
+			})
+		}
+		return rows, nil
+
+	case "network_connections":
 		conns, err := collectors.SnapshotConnections()
 		if err != nil {
 			return nil, err

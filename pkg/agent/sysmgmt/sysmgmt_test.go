@@ -119,7 +119,7 @@ func TestDownloadAndVerifyInstaller(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	p, err := downloadAndVerifyInstallerWithClient(ctx, client, "https://sentinel.local/app.msi", "secret-key", "app.msi", hexSum)
+	p, err := downloadAndVerifyInstallerWithClient(ctx, client, "https://sentinel.local/app.msi", "https://sentinel.local", "secret-key", "app.msi", hexSum)
 	if err != nil {
 		t.Fatalf("expected valid download, got %v", err)
 	}
@@ -129,14 +129,35 @@ func TestDownloadAndVerifyInstaller(t *testing.T) {
 		t.Fatalf("downloaded file missing: %v", err)
 	}
 
+	// External origin must NEVER receive X-API-Key
+	var sawKey string
+	extClient := &http.Client{
+		Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			sawKey = r.Header.Get("X-API-Key")
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(bytes.NewReader(payload)),
+				Header:     make(http.Header),
+			}, nil
+		}),
+	}
+	extPath, err := downloadAndVerifyInstallerWithClient(ctx, extClient, "https://evil.example/app.msi", "https://sentinel.local", "secret-key", "app.msi", hexSum)
+	if err != nil {
+		t.Fatalf("expected external download without key to succeed, got %v", err)
+	}
+	defer os.Remove(extPath)
+	if sawKey != "" {
+		t.Fatalf("SSRF credential leak: sent X-API-Key=%q to untrusted origin", sawKey)
+	}
+
 	// Mismatched SHA-256 must fail and clean up
 	badSHA := strings.Repeat("0", 64)
-	if _, err := downloadAndVerifyInstallerWithClient(ctx, client, "https://sentinel.local/app.msi", "secret-key", "app.msi", badSHA); err == nil {
+	if _, err := downloadAndVerifyInstallerWithClient(ctx, client, "https://sentinel.local/app.msi", "https://sentinel.local", "secret-key", "app.msi", badSHA); err == nil {
 		t.Fatalf("expected sha256 mismatch error")
 	}
 
 	// Unsupported extension must fail
-	if _, err := downloadAndVerifyInstallerWithClient(ctx, client, "https://sentinel.local/app.sh", "secret-key", "app.sh", hexSum); err == nil {
+	if _, err := downloadAndVerifyInstallerWithClient(ctx, client, "https://sentinel.local/app.sh", "https://sentinel.local", "secret-key", "app.sh", hexSum); err == nil {
 		t.Fatalf("expected unsupported extension error")
 	}
 }

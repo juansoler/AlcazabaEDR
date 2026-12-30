@@ -26,3 +26,27 @@ func TestParseProcessStartUserData(t *testing.T) {
 		t.Fatalf("got image=%q", image)
 	}
 }
+
+func TestEventTraceLogfileW_X64ABILayout(t *testing.T) {
+	if unsafe.Sizeof(uintptr(0)) != 8 {
+		t.Skip("x64 ABI layout test")
+	}
+	if got := unsafe.Sizeof(eventTraceHeader{}); got != 48 {
+		t.Fatalf("sizeof(eventTraceHeader) = %d, want 48", got)
+	}
+	if got := unsafe.Sizeof(eventTrace{}); got != 88 {
+		t.Fatalf("sizeof(eventTrace) = %d, want 88", got)
+	}
+	if got := unsafe.Sizeof(timeZoneInformation{}); got != 172 {
+		t.Fatalf("sizeof(timeZoneInformation) = %d, want 172", got)
+	}
+	if got := unsafe.Sizeof(traceLogfileHeader{}); got != 280 {
+		t.Fatalf("sizeof(traceLogfileHeader) = %d, want 280", got)
+	}
+	if got := unsafe.Offsetof(eventTraceLogfileW{}.EventRecordCallback); got != 424 {
+		t.Fatalf("offsetof(eventTraceLogfileW.EventRecordCallback) = %d, want 424", got)
+	}
+	if got := unsafe.Sizeof(eventTraceLogfileW{}); got != 448 {
+		t.Fatalf("sizeof(eventTraceLogfileW) = %d, want 448", got)
+	}
+}

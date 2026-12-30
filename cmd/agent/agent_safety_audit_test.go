@@ -1,7 +1,13 @@
 package main
 
 import (
+	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -160,5 +166,75 @@ func TestUnblockDomain_ReversesRecordedFirewallIPs(t *testing.T) {
 	}
 	if len(unblockedIPs) != 1 || unblockedIPs[0] != "198.51.100.88" {
 		t.Fatalf("expected firewall IP 198.51.100.88 unblocked, got %v", unblockedIPs)
+	}
+}
+
+func TestQuarantine_RejectsOutsideQuarantineDir(t *testing.T) {
+	redirectState(t)
+	outside := filepath.Join(t.TempDir(), "victim.txt")
+	if err := os.WriteFile(outside, []byte("important"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if res := restoreQuarantineLocal("missing-id", outside, filepath.Join(t.TempDir(), "moved.txt")); res.Success {
+		t.Fatalf("restoreQuarantineLocal must reject qPath outside quarantine dir")
+	}
+	if res := deleteQuarantineLocal("missing-id", outside); res.Success {
+		t.Fatalf("deleteQuarantineLocal must reject qPath outside quarantine dir")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file was touched/deleted: %v", err)
+	}
+}
+
+func TestLocalSecurityMiddleware_ScanRequiresAuth(t *testing.T) {
+	h := localSecurityMiddleware("secret-local-token", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	req := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:18443/local/api/scan", nil)
+	req.Header.Set("X-Sentinel-Local-UI", "1")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("unauthenticated /local/api/scan status = %d, want 403", rec.Code)
+	}
+}
+
+func TestDownloadAndVerify_EnforcesEd25519WhenConfigured(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload := []byte("signed-agent-binary-bytes")
+	sum := sha256.Sum256(payload)
+	hexSum := hex.EncodeToString(sum[:])
+	goodSig := base64.StdEncoding.EncodeToString(ed25519.Sign(priv, payload))
+
+	var sendSig string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if sendSig != "" {
+			w.Header().Set("X-Binary-Signature", sendSig)
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+
+	t.Setenv("SENTINEL_VERIFY_PUBKEY", hex.EncodeToString(pub))
+	dest := filepath.Join(t.TempDir(), "agent.bin")
+
+	// Missing signature -> rejected
+	sendSig = ""
+	if err := downloadAndVerify(context.Background(), srv.Client(), srv.URL, "k", dest, hexSum); err == nil {
+		t.Fatal("expected missing X-Binary-Signature to fail")
+	}
+	// Invalid signature -> rejected
+	sendSig = base64.StdEncoding.EncodeToString(make([]byte, ed25519.SignatureSize))
+	if err := downloadAndVerify(context.Background(), srv.Client(), srv.URL, "k", dest, hexSum); err == nil {
+		t.Fatal("expected invalid X-Binary-Signature to fail")
+	}
+	// Valid signature -> accepted
+	sendSig = goodSig
+	if err := downloadAndVerify(context.Background(), srv.Client(), srv.URL, "k", dest, hexSum); err != nil {
+		t.Fatalf("expected valid Ed25519 signature to pass, got %v", err)
 	}
 }

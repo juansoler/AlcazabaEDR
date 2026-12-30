@@ -427,16 +427,14 @@ func (k *KEVClient) AssessFleetExposure(inventories []fleet.CachedInventory, rul
 				seen[key] = true
 
 				kevEntry, isKEV := k.Lookup(cveKey)
-				source := "product_match"
 				ransomLinked := false
-				desc := r.Description
 				if isKEV {
-					source = "cisa_kev"
 					ransomLinked = strings.EqualFold(kevEntry.KnownRansomwareCampaignUse, "Known")
-					desc = kevEntry.VulnerabilityName
 					report.KEVMatches++
 				}
 
+				// Unversioned product-name matches are inventory hints only;
+				// do not inflate high/critical exposed counts on patched packages.
 				status := shieldStatusForRule(r, inv.HostID)
 				report.Items = append(report.Items, ExposureItem{
 					HostID:            inv.HostID,
@@ -445,13 +443,13 @@ func (k *KEVClient) AssessFleetExposure(inventories []fleet.CachedInventory, rul
 					PackageName:       pkg.Name,
 					PackageVersion:    pkg.Version,
 					CVEID:             r.CVEID,
-					Source:            source,
+					Source:            "inventory_match",
 					RansomwareLinked:  ransomLinked,
-					Severity:          r.Severity,
+					Severity:          "low",
 					Status:            status,
 					RecommendedRuleID: r.ID,
 					ShieldRuleName:    r.Name,
-					Description:       desc,
+					Description:       fmt.Sprintf("Coincidencia de producto sin versión confirmada (%s %s) para %s; validar CVE/OSV", pkg.Name, pkg.Version, r.Name),
 				})
 			}
 		}

@@ -93,22 +93,23 @@ type VirtualPatchSyncPayload struct {
 // VirtualPatchEventPayload records a blocked, rate-limited, detected, or contained
 // exploit attempt reported by an agent's virtual patching layer.
 type VirtualPatchEventPayload struct {
-	RuleID         string `json:"rule_id"`
-	CVEID          string `json:"cve_id,omitempty"`
-	RuleName       string `json:"rule_name,omitempty"`
-	Layer          string `json:"layer"`        // "http_waf" | "network_port" | "runtime_guard" | "ddos_shield"
-	ActionTaken    string `json:"action_taken"` // "blocked" | "rate_limited" | "detected" | "contained"
-	Severity       string `json:"severity,omitempty"`
-	ClientIP       string `json:"client_ip,omitempty"`
-	Method         string `json:"method,omitempty"`
-	Path           string `json:"path,omitempty"`
-	PatternID      string `json:"pattern_id,omitempty"`
-	MatchedSnippet string `json:"matched_snippet,omitempty"`
-	Upstream       string `json:"upstream,omitempty"`
-	Port           int    `json:"port,omitempty"`
-	ProcessName    string `json:"process_name,omitempty"`
-	PID            uint32 `json:"pid,omitempty"`
-	Timestamp      int64  `json:"timestamp"`
+	RuleID            string `json:"rule_id"`
+	CVEID             string `json:"cve_id,omitempty"`
+	RuleName          string `json:"rule_name,omitempty"`
+	Layer             string `json:"layer"`        // "http_waf" | "network_port" | "runtime_guard" | "ddos_shield"
+	ActionTaken       string `json:"action_taken"` // "blocked" | "rate_limited" | "detected" | "contained"
+	Severity          string `json:"severity,omitempty"`
+	ClientIP          string `json:"client_ip,omitempty"`
+	Method            string `json:"method,omitempty"`
+	Path              string `json:"path,omitempty"`
+	PatternID         string `json:"pattern_id,omitempty"`
+	MatchedSnippet    string `json:"matched_snippet,omitempty"`
+	Upstream          string `json:"upstream,omitempty"`
+	Port              int    `json:"port,omitempty"`
+	ProcessName       string `json:"process_name,omitempty"`
+	PID               uint32 `json:"pid,omitempty"`
+	AutoBlockAttacker bool   `json:"auto_block_attacker,omitempty"`
+	Timestamp         int64  `json:"timestamp"`
 }
 
 // VirtualPatchStatusReport summarizes the active shield state on an endpoint.

@@ -67,3 +67,20 @@ func TestAssessFIM_InvalidSignatureNeverSuppressed(t *testing.T) {
 		t.Fatalf("expected suspicious for invalid signature, got %+v", res)
 	}
 }
+
+func TestAssessFIM_NilTaskWithValidSignatureDoesNotPanic(t *testing.T) {
+	ctx := &agenttrust.FIMTrustContext{
+		TargetPath: `C:\Windows\System32\Tasks\SomeTask`,
+		Signature: &agenttrust.SignatureInfo{
+			Valid:     true,
+			Publisher: "Microsoft Corporation",
+		},
+		Task:       nil,
+		TrustScore: 80,
+	}
+
+	res := AssessFIM(ctx.TargetPath, "modified", ctx)
+	if res.SuppressAlert {
+		t.Fatalf("must not suppress alert when Task is nil, got %+v", res)
+	}
+}

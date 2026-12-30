@@ -24,6 +24,7 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 	serverIP := resolveServerIP(e.serverAddr)
 	var inputRules []string
 	var outputRules []string
+	var errs []string
 	applied := 0
 
 	for _, rule := range active {
@@ -35,20 +36,15 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 		switch strings.ToLower(strings.TrimSpace(cfg.Action)) {
 		case "restrict_to_cidrs":
 			for _, c := range cfg.AllowedCIDRs {
-				c = strings.TrimSpace(c)
-				if c == "" {
+				canonical, fam, ok := validateNFTAddrOrCIDR(c)
+				if !ok {
+					errs = append(errs, fmt.Sprintf("invalid CIDR/IP %q in rule %s skipped", c, rule.ID))
 					continue
 				}
-				fam := "ip"
-				if ip := net.ParseIP(c); ip != nil && ip.To4() == nil {
-					fam = "ip6"
-				} else if strings.Contains(c, ":") {
-					fam = "ip6"
-				}
 				if cfg.Direction == "out" {
-					outputRules = append(outputRules, fmt.Sprintf("\t\t%s daddr %s %s dport %d accept", fam, c, proto, cfg.Port))
+					outputRules = append(outputRules, fmt.Sprintf("\t\t%s daddr %s %s dport %d accept", fam, canonical, proto, cfg.Port))
 				} else {
-					inputRules = append(inputRules, fmt.Sprintf("\t\t%s saddr %s %s dport %d accept", fam, c, proto, cfg.Port))
+					inputRules = append(inputRules, fmt.Sprintf("\t\t%s saddr %s %s dport %d accept", fam, canonical, proto, cfg.Port))
 				}
 			}
 			if cfg.Direction == "out" {
@@ -115,9 +111,31 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 	script.WriteString("\t}\n}\n")
 
 	if out, err := e.runStdin(script.String(), "nft", "-f", "-"); err != nil {
-		return 0, []string{fmt.Sprintf("nft vpatch apply failed: %v: %s", err, strings.TrimSpace(string(out)))}
+		errs = append(errs, fmt.Sprintf("nft vpatch apply failed: %v: %s", err, strings.TrimSpace(string(out))))
+		return 0, errs
 	}
-	return applied, nil
+	return applied, errs
+}
+
+func validateNFTAddrOrCIDR(raw string) (canonical, family string, ok bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", "", false
+	}
+	if ip := net.ParseIP(trimmed); ip != nil {
+		if ip.To4() != nil {
+			return ip.To4().String(), "ip", true
+		}
+		return ip.String(), "ip6", true
+	}
+	_, network, err := net.ParseCIDR(trimmed)
+	if err != nil {
+		return "", "", false
+	}
+	if network.IP.To4() != nil {
+		return network.String(), "ip", true
+	}
+	return network.String(), "ip6", true
 }
 
 // CleanupAll removes the dedicated sentinel_vpatch nftables table.

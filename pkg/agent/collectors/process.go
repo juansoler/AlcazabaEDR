@@ -120,12 +120,15 @@ func (c *ProcessCollector) Start(ctx context.Context, eventCh chan<- interface{}
 	// Take the initial baseline snapshot immediately.
 	c.collect(ctx, eventCh)
 
-	// Start real-time ETW monitoring when available (Windows admin/SYSTEM).
-	// Even with ETW active, keep a slower periodic snapshot to refresh
-	// LookupProcess for the network collector.
+	// Start real-time ETW / proc_connector monitoring when available.
+	// When a health callback is provided (Windows ETW), stay at the fast poll
+	// interval until real-time callbacks are verified flowing, and fall back
+	// to fast polling if the real-time session ever exits.
 	pollInterval := c.interval
-	if c.startRealtimeProcessMonitor(ctx, eventCh) {
-		pollInterval = 30 * time.Second
+	const slowPollInterval = 30 * time.Second
+	realtimeStarted, realtimeHealthy := c.startRealtimeProcessMonitor(ctx, eventCh)
+	if realtimeStarted && realtimeHealthy == nil {
+		pollInterval = slowPollInterval
 	}
 
 	ticker := time.NewTicker(pollInterval)
@@ -137,6 +140,16 @@ func (c *ProcessCollector) Start(ctx context.Context, eventCh chan<- interface{}
 			return
 		case <-ticker.C:
 			c.collect(ctx, eventCh)
+			if realtimeStarted && realtimeHealthy != nil {
+				want := c.interval
+				if realtimeHealthy() {
+					want = slowPollInterval
+				}
+				if want != pollInterval {
+					pollInterval = want
+					ticker.Reset(pollInterval)
+				}
+			}
 		}
 	}
 }

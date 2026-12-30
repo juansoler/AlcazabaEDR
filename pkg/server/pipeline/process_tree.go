@@ -180,10 +180,23 @@ func (t *ProcessTreeTracker) Observe(event *NormalizedEvent) string {
 }
 
 func (t *ProcessTreeTracker) ensureHostLocked(hostID string, now time.Time) *hostProcessTree {
-	if len(t.hosts) > maxTrackedHosts {
+	if len(t.hosts) >= maxTrackedHosts {
 		for h, tree := range t.hosts {
 			if now.Sub(tree.lastSeen) > processTreeNodeTTL {
 				delete(t.hosts, h)
+			}
+		}
+		if len(t.hosts) >= maxTrackedHosts {
+			var oldestHost string
+			var oldestTime time.Time
+			for h, tree := range t.hosts {
+				if oldestHost == "" || tree.lastSeen.Before(oldestTime) {
+					oldestHost = h
+					oldestTime = tree.lastSeen
+				}
+			}
+			if oldestHost != "" {
+				delete(t.hosts, oldestHost)
 			}
 		}
 	}

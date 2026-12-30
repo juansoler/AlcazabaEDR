@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -226,15 +227,40 @@ func ParseCommandLineArgs(cmdLine string) (string, []string, error) {
 	return tokens[0], tokens[1:], nil
 }
 
+// shouldAttachAPIKey reports whether downloadURL shares the exact scheme and
+// host origin with trustedServerURL. When trustedServerURL is empty, credentials
+// are attached only for callers using the legacy DownloadAndVerifyInstaller API.
+func shouldAttachAPIKey(downloadURL, trustedServerURL string) bool {
+	trustedServerURL = strings.TrimSpace(trustedServerURL)
+	if trustedServerURL == "" {
+		return true
+	}
+	dl, err := url.Parse(strings.TrimSpace(downloadURL))
+	if err != nil || dl.Scheme == "" || dl.Host == "" {
+		return false
+	}
+	tr, err := url.Parse(trustedServerURL)
+	if err != nil || tr.Scheme == "" || tr.Host == "" {
+		return false
+	}
+	return strings.EqualFold(dl.Scheme, tr.Scheme) && strings.EqualFold(dl.Host, tr.Host)
+}
+
 // DownloadAndVerifyInstaller downloads an installer from url into a temporary file,
 // enforces size and extension limits, and verifies its SHA-256 digest.
 func DownloadAndVerifyInstaller(ctx context.Context, url, apiKey, fileName, expectedSHA string) (string, error) {
-	return downloadAndVerifyInstallerWithClient(ctx, &http.Client{Timeout: 4 * time.Minute}, url, apiKey, fileName, expectedSHA)
+	return downloadAndVerifyInstallerWithClient(ctx, &http.Client{Timeout: 4 * time.Minute}, url, "", apiKey, fileName, expectedSHA)
 }
 
-func downloadAndVerifyInstallerWithClient(ctx context.Context, client *http.Client, url, apiKey, fileName, expectedSHA string) (string, error) {
-	url = strings.TrimSpace(url)
-	if url == "" {
+// DownloadAndVerifyInstallerForServer behaves like DownloadAndVerifyInstaller
+// but attaches apiKey only when rawURL matches trustedServerURL's origin.
+func DownloadAndVerifyInstallerForServer(ctx context.Context, rawURL, trustedServerURL, apiKey, fileName, expectedSHA string) (string, error) {
+	return downloadAndVerifyInstallerWithClient(ctx, &http.Client{Timeout: 4 * time.Minute}, rawURL, trustedServerURL, apiKey, fileName, expectedSHA)
+}
+
+func downloadAndVerifyInstallerWithClient(ctx context.Context, client *http.Client, rawURL, trustedServerURL, apiKey, fileName, expectedSHA string) (string, error) {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" {
 		return "", errors.New("download_url is required")
 	}
 	if err := ValidateSHA256(expectedSHA); err != nil {
@@ -243,7 +269,7 @@ func downloadAndVerifyInstallerWithClient(ctx context.Context, client *http.Clie
 
 	safeName := filepath.Base(strings.TrimSpace(fileName))
 	if safeName == "" || safeName == "." || safeName == ".." {
-		safeName = filepath.Base(strings.Split(url, "?")[0])
+		safeName = filepath.Base(strings.Split(rawURL, "?")[0])
 	}
 	ext := strings.ToLower(filepath.Ext(safeName))
 	switch ext {
@@ -252,11 +278,11 @@ func downloadAndVerifyInstallerWithClient(ctx context.Context, client *http.Clie
 		return "", fmt.Errorf("unsupported installer extension %q", ext)
 	}
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {
 		return "", fmt.Errorf("invalid download_url: %w", err)
 	}
-	if apiKey != "" {
+	if apiKey != "" && shouldAttachAPIKey(rawURL, trustedServerURL) {
 		req.Header.Set("X-API-Key", apiKey)
 	}
 

@@ -11,7 +11,8 @@ import (
 )
 
 const (
-	fimMaxTrackedFiles = 8192
+	fimMaxTrackedFiles = 5000
+	fimMaxDepth        = 4
 	fimMaxHashBytes    = 32 << 20 // 32 MiB
 )
 
@@ -138,26 +139,7 @@ func (f *FIMCollector) ScanOnce(ctx context.Context, eventCh chan<- interface{},
 			}
 			continue
 		}
-		entries, err := os.ReadDir(target)
-		if err != nil {
-			continue
-		}
-		for _, entry := range entries {
-			if len(current) >= fimMaxTrackedFiles {
-				break
-			}
-			if entry.IsDir() {
-				continue
-			}
-			full := filepath.Join(target, entry.Name())
-			eInfo, err := entry.Info()
-			if err != nil || !eInfo.Mode().IsRegular() || eInfo.Size() > fimMaxHashBytes {
-				continue
-			}
-			if sha := f.hasher.SHA256(full); sha != "" {
-				current[full] = fimEntry{SHA256: sha, Size: eInfo.Size(), ModTime: eInfo.ModTime()}
-			}
-		}
+		f.walkDirBounded(ctx, target, 0, current)
 	}
 
 	f.mu.Lock()
@@ -215,6 +197,39 @@ func (f *FIMCollector) ScanOnce(ctx context.Context, eventCh chan<- interface{},
 		case eventCh <- ev:
 		case <-ctx.Done():
 			return
+		}
+	}
+}
+
+func (f *FIMCollector) walkDirBounded(ctx context.Context, dir string, depth int, current map[string]fimEntry) {
+	if ctx.Err() != nil || depth > fimMaxDepth || len(current) >= fimMaxTrackedFiles {
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, entry := range entries {
+		if ctx.Err() != nil || len(current) >= fimMaxTrackedFiles {
+			return
+		}
+		name := entry.Name()
+		full := filepath.Join(dir, name)
+		if entry.IsDir() {
+			if name == ".git" || name == "node_modules" || name == "__pycache__" {
+				continue
+			}
+			if depth < fimMaxDepth {
+				f.walkDirBounded(ctx, full, depth+1, current)
+			}
+			continue
+		}
+		eInfo, err := entry.Info()
+		if err != nil || !eInfo.Mode().IsRegular() || eInfo.Size() > fimMaxHashBytes {
+			continue
+		}
+		if sha := f.hasher.SHA256(full); sha != "" {
+			current[full] = fimEntry{SHA256: sha, Size: eInfo.Size(), ModTime: eInfo.ModTime()}
 		}
 	}
 }

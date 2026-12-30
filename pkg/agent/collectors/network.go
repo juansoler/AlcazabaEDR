@@ -164,6 +164,24 @@ func isReportable(conn *NetworkData) bool {
 	return ip != nil && !ip.IsLoopback() && !ip.IsUnspecified()
 }
 
+// SnapshotListeningPorts returns all active LISTEN sockets (TCP) on the host
+// for attack-surface discovery and live_query's listening_ports table.
+func SnapshotListeningPorts() ([]*NetworkData, error) {
+	c := NewNetworkCollector()
+	conns, err := c.list()
+	if err != nil {
+		return nil, err
+	}
+	var out []*NetworkData
+	for _, conn := range conns {
+		conn.State = canonicalState(conn.State)
+		if conn.State == "LISTEN" && conn.LocalPort > 0 {
+			out = append(out, conn)
+		}
+	}
+	return out, nil
+}
+
 // canonicalState normalises the state names of the different tools
 // ("ESTAB", "TIME-WAIT") into one set ("ESTABLISHED", "TIME_WAIT").
 func canonicalState(state string) string {

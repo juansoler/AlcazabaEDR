@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -155,6 +156,7 @@ type Server struct {
 	pg                *postgres.Client
 	onActionRes       func(*pb.ActionResult)
 	onAlert           func(detection.Alert)
+	shouldExclude     func(detection.Alert) bool
 	onHeartbeat       func(hostID string, status map[string]string)
 	onStreamConnected func(hostID string)
 	sysStatus         *SystemStatusProvider
@@ -162,6 +164,7 @@ type Server struct {
 	uebaServer        *UEBAServer
 	protectionServer  *ProtectionServer
 	vpatchServer      *VPatchServer
+	predictiveServer  *PredictiveServer
 	updateManager     *UpdateManager
 	endpointAuth      *EndpointAuthManager
 	userManager       *UserManager
@@ -191,9 +194,14 @@ func extractPeerIP(ctx context.Context) string {
 	return host
 }
 
-// verifyAgentIdentity ensures that when an agent connects with a per-host mTLS
-// certificate (CN != "sentinel-agent"), the claimed hostID matches the cert CN.
+// verifyAgentIdentity ensures that hostID is non-empty and, when an agent
+// connects with a per-host mTLS certificate (CN != "sentinel-agent"), the
+// claimed hostID matches the certificate CN. When GRPC_REQUIRE_PER_HOST_CERT=true
+// is set, shared "sentinel-agent" certificates are rejected.
 func verifyAgentIdentity(ctx context.Context, hostID string) error {
+	if strings.TrimSpace(hostID) == "" {
+		return status.Error(codes.InvalidArgument, "host_id is required")
+	}
 	p, ok := peer.FromContext(ctx)
 	if !ok || p.AuthInfo == nil {
 		return nil
@@ -204,6 +212,9 @@ func verifyAgentIdentity(ctx context.Context, hostID string) error {
 	}
 	cn := tlsInfo.State.VerifiedChains[0][0].Subject.CommonName
 	if cn == "" || cn == "sentinel-agent" {
+		if os.Getenv("GRPC_REQUIRE_PER_HOST_CERT") == "true" {
+			return status.Errorf(codes.PermissionDenied, "shared agent certificate rejected under GRPC_REQUIRE_PER_HOST_CERT")
+		}
 		return nil
 	}
 	if cn != hostID {
@@ -309,8 +320,16 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 }
 
 // publishAlert sends an alert through the alert service: it is persisted
-// first and broadcast only if it was stored.
+// first and broadcast only if it was stored. Allowlists are enforced here as
+// well so out-of-band alerts (TI, hash reputation, UEBA, fleet, protection)
+// honor the same operator exclusions as ingested alerts.
 func (s *Server) publishAlert(ctx context.Context, alert *detection.Alert) {
+	if alert == nil {
+		return
+	}
+	if s.shouldExclude != nil && s.shouldExclude(*alert) {
+		return
+	}
 	published, err := s.alertService.Publish(ctx, alert)
 	if err != nil {
 		log.Printf("alert service: %v", err)
@@ -416,11 +435,21 @@ func (s *Server) agentOS(hostID string) string {
 
 func (s *Server) SendEvents(stream pb.AgentService_SendEventsServer) error {
 	eventCount := 0
+	var boundHostID string
 	for {
 		event, err := stream.Recv()
 		if err != nil {
 			log.Printf("SendEvents stream ended after %d events: %v", eventCount, err)
 			break
+		}
+		if boundHostID == "" {
+			if err := verifyAgentIdentity(stream.Context(), event.GetHostId()); err != nil {
+				return err
+			}
+			boundHostID = event.GetHostId()
+		} else if event.GetHostId() != boundHostID {
+			log.Printf("SECURITY: dropping spoofed SendEvents host_id=%q on stream bound to %q", event.GetHostId(), boundHostID)
+			continue
 		}
 
 		eventCount++
@@ -442,6 +471,9 @@ func (s *Server) GetActions(req *pb.AgentRegistration, stream pb.AgentService_Ge
 }
 
 func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.RegisterResponse, error) {
+	if err := verifyAgentIdentity(ctx, req.GetHostId()); err != nil {
+		return nil, err
+	}
 	log.Printf("Registering agent: %s (%s)", req.HostId, req.Hostname)
 
 	ip := extractPeerIP(ctx)
@@ -500,6 +532,9 @@ func (s *Server) Register(ctx context.Context, req *pb.AgentRegistration) (*pb.R
 const registryTimeout = 3 * time.Second
 
 func (s *Server) SendHeartbeat(ctx context.Context, req *pb.Heartbeat) (*pb.HeartbeatResponse, error) {
+	if err := verifyAgentIdentity(ctx, req.GetHostId()); err != nil {
+		return nil, err
+	}
 	s.agentsMu.Lock()
 	if agent, ok := s.agents[req.HostId]; ok {
 		agent.LastHeartbeat = time.Now().Unix()

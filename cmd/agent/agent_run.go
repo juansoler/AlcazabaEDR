@@ -6,6 +6,7 @@ import (
 	"log"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
@@ -16,6 +17,7 @@ import (
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
 
+	"sentinel/pkg/agent/spool"
 	pb "sentinel/pkg/common"
 )
 
@@ -195,10 +197,38 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 	var wg sync.WaitGroup
 
 	// Only this goroutine calls Send: gRPC streams allow one sender and one
-	// receiver at a time.
+	// receiver at a time. On connect it drains the encrypted disk spool so
+	// events captured offline survive restarts; send failures are re-spooled.
+	var eventSpool *spool.DiskSpool
+	if dir := defaultStateDirectory(); dir != "" {
+		if sp, spErr := spool.Open(filepath.Join(dir, "spool"), 16<<20); spErr == nil {
+			eventSpool = sp
+			defer sp.Close()
+		}
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		if eventSpool != nil {
+			for ctx.Err() == nil {
+				batch, err := eventSpool.DrainBatch(128)
+				if err != nil || len(batch) == 0 {
+					break
+				}
+				for i, ev := range batch {
+					if sendErr := stream.Send(ev); sendErr != nil {
+						for _, rem := range batch[i:] {
+							_ = eventSpool.Enqueue(rem)
+						}
+						fail(fmt.Errorf("draining spooled events: %w", sendErr))
+						return
+					}
+					eventCount.Add(1)
+					hooks.eventSent()
+				}
+			}
+		}
 		for {
 			select {
 			case <-ctx.Done():
@@ -206,6 +236,9 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 				return
 			case event := <-events:
 				if err := stream.Send(event); err != nil {
+					if eventSpool != nil {
+						_ = eventSpool.Enqueue(event)
+					}
 					fail(fmt.Errorf("sending events: %w", err))
 					return
 				}

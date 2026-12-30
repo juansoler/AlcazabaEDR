@@ -664,6 +664,43 @@ func main() {
 	if err != nil {
 		log.Fatalf("Failed to build the ingest service: %v", err)
 	}
+	server.shouldExclude = func(alert detection.Alert) bool {
+		if responseServer == nil || responseServer.responseMgr == nil {
+			return false
+		}
+		allowCtx := response.AllowContext{
+			HostID: alert.HostID,
+			RuleID: alert.RuleID,
+		}
+		if alert.EventData != nil {
+			fill := func(dst *string, key string) {
+				if *dst != "" {
+					return
+				}
+				if v, ok := alert.EventData[key].(string); ok && v != "" {
+					*dst = v
+				}
+			}
+			fill(&allowCtx.ProcessName, "process_name")
+			fill(&allowCtx.ProcessPath, "process_path")
+			fill(&allowCtx.ProcessPath, "path")
+			fill(&allowCtx.FilePath, "file_path")
+			fill(&allowCtx.RemoteIP, "remote_address")
+			fill(&allowCtx.ParentName, "parent_name")
+			fill(&allowCtx.ParentPath, "parent_path")
+			fill(&allowCtx.CommandLine, "command_line")
+			fill(&allowCtx.User, "user")
+			fill(&allowCtx.SHA256, "sha256")
+			fill(&allowCtx.RawURL, "url")
+			if allowCtx.RawURL == "" {
+				if d, ok := alert.EventData["domain"].(string); ok && d != "" {
+					allowCtx.RawURL = d
+				}
+			}
+		}
+		ok, _ := responseServer.responseMgr.ShouldSuppressAlert(alert.RuleID, alert.Severity, allowCtx)
+		return ok
+	}
 	server.alertService = alertService
 	server.ingest = ingestService
 
@@ -729,6 +766,7 @@ func main() {
 	// Agent deployment endpoints (install scripts, binaries, certs)
 	deployServer := NewDeployServer(cfg.DeployDir, cfg.MTLSCertDir, cfg.GRPCPort, tlsEnabled)
 	deployServer.SetAgentAPIKey(deriveAgentAPIKey(apiKey))
+	deployServer.SetSigningKey(os.Getenv("SENTINEL_SIGNING_KEY"))
 
 	// Fleet & RMM manager (groups, software catalog, jobs, policies, resource history)
 	fleetMgr := fleet.NewManager("data")
@@ -845,6 +883,7 @@ func main() {
 	kevClient := vpatch.NewKEVClient("data", "", nil)
 	vpatchServer := NewVPatchServer(vpatchMgr, kevClient, fleetMgr, streamManager, wsHub)
 	server.vpatchServer = vpatchServer
+	server.predictiveServer = NewPredictiveServer()
 	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
 
 	endpointAuthMgr := NewEndpointAuthManager(startupCtx, pgClient, "data", streamManager)

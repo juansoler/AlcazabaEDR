@@ -41,6 +41,10 @@ func newTestFleetRouter(t *testing.T) (*gin.Engine, *FleetServer, *Server, *Agen
 
 	router := gin.New()
 	api := router.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", RoleAdmin)
+		c.Next()
+	})
 	fs.SetupRoutes(api)
 	return router, fs, srv, sm
 }
@@ -309,6 +313,10 @@ func TestFleetAPI_SingleHostSoftwareUpdateWithoutOperationField(t *testing.T) {
 
 	router := gin.New()
 	api := router.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", RoleAdmin)
+		c.Next()
+	})
 	fs.SetupRoutes(api)
 
 	body := `{"package_name":"fail2ban","pkg_identifier":"fail2ban","provider":"apt","confirmed":true}`

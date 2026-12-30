@@ -74,18 +74,19 @@ type ProcessResource struct {
 
 // SoftwareRequest specifies an install, update, or uninstall operation.
 type SoftwareRequest struct {
-	Operation       string `json:"operation"`          // "install", "update", "uninstall"
-	Provider        string `json:"provider,omitempty"` // "auto", "winget", "choco", "apt", "dnf", "apk", "snap", "custom", "msi", "registry"
-	PackageName     string `json:"package_name,omitempty"`
-	PackageID       string `json:"package_id,omitempty"`
-	Version         string `json:"version,omitempty"`
-	DownloadURL     string `json:"download_url,omitempty"`
-	APIKey          string `json:"api_key,omitempty"`
-	SHA256          string `json:"sha256,omitempty"`
-	FileName        string `json:"file_name,omitempty"`
-	SilentArgs      string `json:"silent_args,omitempty"`
-	UninstallString string `json:"uninstall_string,omitempty"`
-	ProductCode     string `json:"product_code,omitempty"`
+	Operation        string `json:"operation"`          // "install", "update", "uninstall"
+	Provider         string `json:"provider,omitempty"` // "auto", "winget", "choco", "apt", "dnf", "apk", "snap", "custom", "msi", "registry"
+	PackageName      string `json:"package_name,omitempty"`
+	PackageID        string `json:"package_id,omitempty"`
+	Version          string `json:"version,omitempty"`
+	DownloadURL      string `json:"download_url,omitempty"`
+	TrustedServerURL string `json:"trusted_server_url,omitempty"`
+	APIKey           string `json:"api_key,omitempty"`
+	SHA256           string `json:"sha256,omitempty"`
+	FileName         string `json:"file_name,omitempty"`
+	SilentArgs       string `json:"silent_args,omitempty"`
+	UninstallString  string `json:"uninstall_string,omitempty"`
+	ProductCode      string `json:"product_code,omitempty"`
 }
 
 // SoftwareResult summarizes the outcome of a software management action.

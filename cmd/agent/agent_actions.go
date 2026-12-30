@@ -313,15 +313,15 @@ func executeAction(action *pb.Action) actionResult {
 		if req.APIKey == "" {
 			req.APIKey = params.APIKey
 		}
-		if req.APIKey == "" {
-			req.APIKey = os.Getenv("SENTINEL_API_KEY")
+		base := strings.TrimRight(params.ServerURL, "/")
+		if base == "" {
+			base = strings.TrimRight(resolvedHTTPURL(), "/")
+		}
+		if req.TrustedServerURL == "" {
+			req.TrustedServerURL = base
 		}
 		if req.DownloadURL != "" && strings.HasPrefix(req.DownloadURL, "/") {
-			base := params.ServerURL
-			if base == "" {
-				base = resolvedHTTPURL()
-			}
-			req.DownloadURL = strings.TrimRight(base, "/") + req.DownloadURL
+			req.DownloadURL = base + req.DownloadURL
 		}
 		sCtx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
@@ -473,6 +473,31 @@ func computeFileSHA256(path string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
+// isWithinQuarantineDir reports whether candidate resolves strictly inside
+// <stateDirectory>/quarantine (after symlink evaluation) so caller-supplied
+// quarantine paths can never move or delete arbitrary files on disk.
+func isWithinQuarantineDir(candidate string) bool {
+	cleaned := filepath.Clean(strings.TrimSpace(candidate))
+	if cleaned == "" || !filepath.IsAbs(cleaned) {
+		return false
+	}
+	qDir := filepath.Clean(filepath.Join(stateDirectory(), "quarantine"))
+	if resolvedQDir, err := filepath.EvalSymlinks(qDir); err == nil {
+		qDir = resolvedQDir
+	}
+	resolved := cleaned
+	if eval, err := filepath.EvalSymlinks(cleaned); err == nil {
+		resolved = eval
+	} else if parentEval, err := filepath.EvalSymlinks(filepath.Dir(cleaned)); err == nil {
+		resolved = filepath.Join(parentEval, filepath.Base(cleaned))
+	}
+	rel, err := filepath.Rel(qDir, resolved)
+	if err != nil {
+		return false
+	}
+	return rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
 func restoreQuarantineLocal(qid, qPath, targetPath string) actionResult {
 	item, found := globalState.FindAndRemoveQuarantine(qid, qPath)
 	src := qPath
@@ -481,6 +506,12 @@ func restoreQuarantineLocal(qid, qPath, targetPath string) actionResult {
 	}
 	if src == "" {
 		return actionFail("quarantine item %q not found on endpoint", qid)
+	}
+	if !isWithinQuarantineDir(src) {
+		if found {
+			globalState.AddQuarantine(item)
+		}
+		return actionFail("refusing quarantine operation outside quarantine directory: %q", src)
 	}
 	if targetPath == "" && found {
 		targetPath = item.OriginalPath
@@ -539,6 +570,12 @@ func deleteQuarantineLocal(qid, qPath string) actionResult {
 		src = item.QuarantinePath
 	}
 	if src != "" {
+		if !isWithinQuarantineDir(src) {
+			if found {
+				globalState.AddQuarantine(item)
+			}
+			return actionFail("refusing quarantine operation outside quarantine directory: %q", src)
+		}
 		_ = os.Chmod(src, 0o600)
 		if err := os.Remove(src); err != nil && !os.IsNotExist(err) {
 			return actionFail("failed to delete quarantined file: %v", err)

@@ -447,6 +447,11 @@ func (rm *ResponseManager) ShouldSuppressAlert(ruleID, severity string, ctx Allo
 				ok, m := rm.IsAllowedCtx("url", ctx.RawURL, ctx)
 				if ok && m != nil && m.EntryID == entry.EntryID {
 					primaryMatch = true
+				} else if nd := common.NormalizeDomain(ctx.RawURL); nd != "" {
+					ok2, m2 := rm.IsAllowedCtx("domain", nd, ctx)
+					if ok2 && m2 != nil && m2.EntryID == entry.EntryID {
+						primaryMatch = true
+					}
 				}
 			}
 		case "url":

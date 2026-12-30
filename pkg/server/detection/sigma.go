@@ -441,11 +441,35 @@ func (d *DetectionEngine) loadSigmaRuleFromFile(filePath string) (*SigmaRule, er
 // source. A rule that fails to evaluate is skipped silently: it was already
 // reported at load time.
 func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, agentOS string) ([]Alert, error) {
+	return d.EvaluateEventWithContext(ctx, event, agentOS, nil)
+}
+
+// EvaluateEventWithContext behaves like EvaluateEvent while merging optional
+// pipeline-enriched attributes (such as parent_command_line from ProcessTree).
+func (d *DetectionEngine) EvaluateEventWithContext(ctx context.Context, event *pb.Event, agentOS string, extra map[string]interface{}) ([]Alert, error) {
 	if !d.IsEnabled() || event == nil {
 		return nil, nil
 	}
 
 	eventData := d.eventToMap(event)
+	for _, key := range []string{
+		"parent_command_line",
+		"original_file_name",
+		"integrity_level",
+		"current_directory",
+		"initiated",
+		"destination_hostname",
+	} {
+		if _, exists := eventData[key]; exists {
+			continue
+		}
+		if v, ok := extra[key]; ok && v != nil {
+			if s, isStr := v.(string); isStr && strings.TrimSpace(s) == "" {
+				continue
+			}
+			eventData[key] = v
+		}
+	}
 	var alerts []Alert
 
 	d.mu.RLock()
@@ -463,13 +487,15 @@ func (d *DetectionEngine) EvaluateEvent(ctx context.Context, event *pb.Event, ag
 		d.mu.Unlock()
 	}
 
+	var sharedText string
+	var textReady bool
 	for _, idx := range candidateRuleIndicesFromMap(idxMap, event.EventType) {
 		rule := &rules[idx]
 		if !d.matchesLogSource(rule, event, agentOS) {
 			continue
 		}
 
-		matcher := newSigmaMatcher(rule.Detection.Selectors, eventData)
+		matcher := newSigmaMatcherLazy(rule.Detection.Selectors, eventData, &sharedText, &textReady)
 		matched, err := rule.condition.eval(matcher)
 		if err != nil || !matched {
 			continue
@@ -605,6 +631,7 @@ func isNonFileHashEnvelope(processName string) bool {
 		strings.HasPrefix(processName, pb.BehaviorEventPrefix) ||
 		strings.HasPrefix(processName, pb.URLEventPrefix) ||
 		strings.HasPrefix(processName, pb.EmailEventPrefix) ||
+		strings.HasPrefix(processName, pb.VirtualPatchPrefix) ||
 		strings.HasPrefix(processName, "fim:") ||
 		strings.HasPrefix(processName, "yara:")
 }
@@ -895,11 +922,16 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 			}
 		} else if meta, ok := pb.DecodeFileDropMetadata(h.ProcessName); ok {
 			data["process_name"] = meta.CreatorImage
+			if meta.CreatorImage != "" {
+				data["path"] = meta.CreatorImage
+			}
 			if meta.SigChecked {
 				data["sig_checked"] = true
 				data["signed_valid"] = meta.SignedValid
 				data["signer"] = meta.Signer
 			}
+		} else if !isNonFileHashEnvelope(h.ProcessName) && h.ProcessName != "" {
+			data["path"] = h.ProcessName
 		}
 	}
 
@@ -942,7 +974,7 @@ func (d *DetectionEngine) GetRuleStats() map[string]int {
 			"registry_event", "registry_set", "registry_add", "registry_delete":
 			evaluable++
 		case "":
-			if ruleTargetsEndpoint(rule) {
+			if ruleTargetsEndpoint(rule) && !ruleRequiresEventLogID(rule) {
 				evaluable++
 			}
 		}

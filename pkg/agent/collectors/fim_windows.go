@@ -49,7 +49,7 @@ func startFIMRealtimeWatch(ctx context.Context, dirs []string, triggerCh chan<- 
 				if ctx.Err() != nil {
 					return
 				}
-				err := windows.ReadDirectoryChanges(h, (*byte)(unsafe.Pointer(&buf[0])), uint32(len(buf)), false, filter, &bytesReturned, nil, 0)
+				err := windows.ReadDirectoryChanges(h, (*byte)(unsafe.Pointer(&buf[0])), uint32(len(buf)), true, filter, &bytesReturned, nil, 0)
 				if err != nil {
 					return
 				}

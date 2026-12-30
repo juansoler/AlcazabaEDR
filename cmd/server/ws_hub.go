@@ -6,13 +6,58 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/gorilla/websocket"
 )
 
-// WebSocketHub manages WebSocket client connections and broadcasts.
+const (
+	wsClientSendBuffer = 64
+	wsWriteTimeout     = 10 * time.Second
+)
+
+type wsClient struct {
+	conn *websocket.Conn
+	send chan []byte
+	done chan struct{}
+	once sync.Once
+}
+
+func (c *wsClient) close() {
+	c.once.Do(func() {
+		close(c.done)
+		_ = c.conn.Close()
+	})
+}
+
+func (c *wsClient) writePump(hub *WebSocketHub) {
+	defer func() {
+		c.close()
+		hub.mu.Lock()
+		if cur, ok := hub.clients[c.conn]; ok && cur == c {
+			delete(hub.clients, c.conn)
+		}
+		hub.mu.Unlock()
+	}()
+	for {
+		select {
+		case <-c.done:
+			return
+		case msg, ok := <-c.send:
+			if !ok {
+				return
+			}
+			_ = c.conn.SetWriteDeadline(time.Now().Add(wsWriteTimeout))
+			if err := c.conn.WriteMessage(websocket.TextMessage, msg); err != nil {
+				return
+			}
+		}
+	}
+}
+
+// WebSocketHub manages WebSocket client connections and non-blocking broadcasts.
 type WebSocketHub struct {
-	clients    map[*websocket.Conn]bool
+	clients    map[*websocket.Conn]*wsClient
 	broadcast  chan []byte
 	register   chan *websocket.Conn
 	unregister chan *websocket.Conn
@@ -21,7 +66,7 @@ type WebSocketHub struct {
 
 func NewWebSocketHub() *WebSocketHub {
 	return &WebSocketHub{
-		clients:    make(map[*websocket.Conn]bool),
+		clients:    make(map[*websocket.Conn]*wsClient),
 		broadcast:  make(chan []byte, 256),
 		register:   make(chan *websocket.Conn),
 		unregister: make(chan *websocket.Conn),
@@ -31,31 +76,47 @@ func NewWebSocketHub() *WebSocketHub {
 func (h *WebSocketHub) Run() {
 	for {
 		select {
-		case client := <-h.register:
-			h.mu.Lock()
-			h.clients[client] = true
-			h.mu.Unlock()
-			log.Printf("WebSocket client connected. Total clients: %d", len(h.clients))
-
-		case client := <-h.unregister:
-			h.mu.Lock()
-			if _, ok := h.clients[client]; ok {
-				delete(h.clients, client)
-				client.Close()
+		case conn := <-h.register:
+			client := &wsClient{
+				conn: conn,
+				send: make(chan []byte, wsClientSendBuffer),
+				done: make(chan struct{}),
 			}
+			h.mu.Lock()
+			h.clients[conn] = client
+			total := len(h.clients)
 			h.mu.Unlock()
-			log.Printf("WebSocket client disconnected. Total clients: %d", len(h.clients))
+			go client.writePump(h)
+			log.Printf("WebSocket client connected. Total clients: %d", total)
+
+		case conn := <-h.unregister:
+			h.mu.Lock()
+			client, ok := h.clients[conn]
+			if ok {
+				delete(h.clients, conn)
+			}
+			total := len(h.clients)
+			h.mu.Unlock()
+			if ok {
+				client.close()
+			}
+			log.Printf("WebSocket client disconnected. Total clients: %d", total)
 
 		case message := <-h.broadcast:
 			h.mu.Lock()
-			for client := range h.clients {
-				err := client.WriteMessage(websocket.TextMessage, message)
-				if err != nil {
-					client.Close()
-					delete(h.clients, client)
+			var slow []*wsClient
+			for conn, client := range h.clients {
+				select {
+				case client.send <- message:
+				default:
+					slow = append(slow, client)
+					delete(h.clients, conn)
 				}
 			}
 			h.mu.Unlock()
+			for _, client := range slow {
+				client.close()
+			}
 		}
 	}
 }

@@ -42,13 +42,17 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 			if len(ranges) == 0 {
 				continue
 			}
+			portArg := "localport=" + strconv.Itoa(cfg.Port)
+			if dir == "out" {
+				portArg = "remoteport=" + strconv.Itoa(cfg.Port)
+			}
 			args := []string{
 				"advfirewall", "firewall", "add", "rule",
 				"name=" + ruleName,
 				"dir=" + dir,
 				"action=block",
 				"protocol=" + proto,
-				"localport=" + strconv.Itoa(cfg.Port),
+				portArg,
 				"remoteip=" + strings.Join(ranges, ","),
 			}
 			if cfg.ProcessPath != "" {
@@ -59,21 +63,41 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 				continue
 			}
 			e.activeIDs = append(e.activeIDs, ruleName)
+			// Block IPv6 bypass when no IPv6 allowlist/server IP is present.
+			if (serverIP == nil || serverIP.To4() != nil) && !hasIPv6Entry(cfg.AllowedCIDRs) {
+				v6Name := ruleName + "-v6"
+				v6Args := []string{
+					"advfirewall", "firewall", "add", "rule",
+					"name=" + v6Name,
+					"dir=" + dir,
+					"action=block",
+					"protocol=" + proto,
+					portArg,
+					"remoteip=::/0",
+				}
+				if cfg.ProcessPath != "" {
+					v6Args = append(v6Args, "program="+cfg.ProcessPath)
+				}
+				if _, err := e.runCmd("netsh", v6Args...); err == nil {
+					e.activeIDs = append(e.activeIDs, v6Name)
+				}
+			}
 			applied++
 
 		case "block_all":
 			ranges := computeIPv4ComplementRanges(nil, serverIP)
+			portArg := "localport=" + strconv.Itoa(cfg.Port)
+			if dir == "out" {
+				portArg = "remoteport=" + strconv.Itoa(cfg.Port)
+			}
 			args := []string{
 				"advfirewall", "firewall", "add", "rule",
 				"name=" + ruleName,
 				"dir=" + dir,
 				"action=block",
 				"protocol=" + proto,
-				"localport=" + strconv.Itoa(cfg.Port),
+				portArg,
 				"remoteip=" + strings.Join(ranges, ","),
-			}
-			if dir == "out" {
-				args[len(args)-2] = "remoteport=" + strconv.Itoa(cfg.Port)
 			}
 			if cfg.ProcessPath != "" {
 				args = append(args, "program="+cfg.ProcessPath)
@@ -83,6 +107,24 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 				continue
 			}
 			e.activeIDs = append(e.activeIDs, ruleName)
+			if serverIP == nil || serverIP.To4() != nil {
+				v6Name := ruleName + "-v6"
+				v6Args := []string{
+					"advfirewall", "firewall", "add", "rule",
+					"name=" + v6Name,
+					"dir=" + dir,
+					"action=block",
+					"protocol=" + proto,
+					portArg,
+					"remoteip=::/0",
+				}
+				if cfg.ProcessPath != "" {
+					v6Args = append(v6Args, "program="+cfg.ProcessPath)
+				}
+				if _, err := e.runCmd("netsh", v6Args...); err == nil {
+					e.activeIDs = append(e.activeIDs, v6Name)
+				}
+			}
 			applied++
 
 		case "block_egress_ports":
@@ -119,10 +161,34 @@ func (e *NetShieldExecutor) Apply(rules []common.VirtualPatchRule) (int, []strin
 	return applied, errs
 }
 
-// CleanupAll removes previously created Windows Firewall virtual patch rules.
+func hasIPv6Entry(entries []string) bool {
+	for _, e := range entries {
+		if strings.Contains(e, ":") {
+			return true
+		}
+	}
+	return false
+}
+
+// CleanupAll removes previously created Windows Firewall virtual patch rules,
+// including orphaned "Sentinel VPatch *" rules surviving a restart/crash.
 func (e *NetShieldExecutor) CleanupAll() {
+	seen := make(map[string]bool)
 	for _, name := range e.activeIDs {
+		seen[name] = true
 		_, _ = e.runCmd("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name)
+	}
+	if out, err := e.runCmd("netsh", "advfirewall", "firewall", "show", "rule", "name=all"); err == nil {
+		for _, line := range strings.Split(string(out), "\n") {
+			line = strings.TrimSpace(line)
+			if strings.HasPrefix(line, "Rule Name:") {
+				name := strings.TrimSpace(strings.TrimPrefix(line, "Rule Name:"))
+				if strings.HasPrefix(name, winNetShieldPrefix) && !seen[name] {
+					seen[name] = true
+					_, _ = e.runCmd("netsh", "advfirewall", "firewall", "delete", "rule", "name="+name)
+				}
+			}
+		}
 	}
 	e.activeIDs = nil
 }

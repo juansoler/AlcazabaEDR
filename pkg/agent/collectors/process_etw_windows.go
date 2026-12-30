@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -52,16 +53,19 @@ const (
 	traceLevelInformational   = 4
 	kernelProcessKeywordStart = 0x10
 	dnsClientKeywordAll       = 0x8000000000000000
-	// Kernel-Registry keywords: CreateKey(0x1000) | DeleteValueKey(0x200) | SetValueKey(0x100)
-	kernelRegistryKeywordMods = 0x1300
+	// Kernel-Registry keywords: CreateKey(0x1000) | OpenKey(0x2000) | SetValueKey(0x100) | DeleteValueKey(0x200) | CloseKey(0x1)
+	kernelRegistryKeywordMods = 0x3301
 	eventIDProcessStart       = 1
 	eventIDDNSQuery           = 3006
 	eventIDDNSQueryComplete   = 3008
 	eventIDRegCreateKey       = 1
+	eventIDRegOpenKey         = 2
 	eventIDRegSetValueKey     = 5
 	eventIDRegDeleteValueKey  = 6
+	eventIDRegCloseKey        = 7
 	processTraceModeRealTime  = 0x00000100
 	processTraceModeEventRec  = 0x10000000
+	maxETWUserDataCopyBytes   = 4096
 )
 
 type eventTraceProperties struct {
@@ -130,14 +134,72 @@ type eventRecord struct {
 	UserContext       uintptr
 }
 
+// eventTraceHeader matches Windows SDK EVENT_TRACE_HEADER (48 bytes).
+type eventTraceHeader struct {
+	Size           uint16
+	FieldTypeFlags uint16
+	Class          uint32
+	ThreadId       uint32
+	ProcessId      uint32
+	TimeStamp      int64
+	Guid           windows.GUID
+	ClientContext  uint64
+}
+
+// eventTrace matches Windows SDK EVENT_TRACE (88 bytes on x64).
+type eventTrace struct {
+	Header           eventTraceHeader
+	InstanceId       uint32
+	ParentInstanceId uint32
+	ParentGuid       windows.GUID
+	MofData          uintptr
+	MofLength        uint32
+	ClientContext    uint32
+}
+
+// timeZoneInformation matches Windows SDK TIME_ZONE_INFORMATION (172 bytes).
+type timeZoneInformation struct {
+	Bias         int32
+	StandardName [32]uint16
+	StandardDate windows.Systemtime
+	StandardBias int32
+	DaylightName [32]uint16
+	DaylightDate windows.Systemtime
+	DaylightBias int32
+}
+
+// traceLogfileHeader matches Windows SDK TRACE_LOGFILE_HEADER (280 bytes on x64).
+type traceLogfileHeader struct {
+	BufferSize         uint32
+	Version            uint32
+	ProviderVersion    uint32
+	NumberOfProcessors uint32
+	EndTime            int64
+	TimerResolution    uint32
+	MaximumFileSize    uint32
+	LogFileMode        uint32
+	BuffersWritten     uint32
+	LogInstanceGuid    windows.GUID
+	LoggerName         uintptr
+	LogFileName        uintptr
+	TimeZone           timeZoneInformation
+	BootTime           int64
+	PerfFreq           int64
+	StartTime          int64
+	ReservedFlags      uint32
+	BuffersLost        uint32
+}
+
+// eventTraceLogfileW matches Windows SDK EVENT_TRACE_LOGFILEW (448 bytes on x64,
+// with EventRecordCallback at exact offset 424).
 type eventTraceLogfileW struct {
 	LogFileName         *uint16
 	LoggerName          *uint16
 	CurrentTime         int64
 	BuffersRead         uint32
 	ProcessTraceMode    uint32
-	CurrentEvent        [256]byte
-	LogfileHeader       [256]byte
+	CurrentEvent        eventTrace
+	LogfileHeader       traceLogfileHeader
 	BufferCallback      uintptr
 	BufferSize          uint32
 	Filled              uint32
@@ -147,22 +209,38 @@ type eventTraceLogfileW struct {
 	Context             uintptr
 }
 
+type etwRawEvent struct {
+	providerID windows.GUID
+	eventID    uint16
+	version    uint8
+	processID  uint32
+	data       []byte
+}
+
 // startRealtimeProcessMonitor subscribes to Microsoft-Windows-Kernel-Process
 // via ETW so short-lived processes are captured immediately. Returns false if
 // ETW cannot be started (e.g. insufficient privileges), in which case the
-// caller falls back to polling.
-func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, eventCh chan<- interface{}) bool {
+// caller falls back to polling. The second return value reports whether the
+// real-time callback is actively healthy and delivering events.
+func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, eventCh chan<- interface{}) (bool, func() bool) {
 	if os.Getenv("SENTINEL_DISABLE_ETW") == "true" {
-		return false
+		return false, nil
 	}
 
-	sessionHandle, traceHandle, propsBuf, err := openKernelProcessETW(c, ctx, eventCh)
+	sink, sessionHandle, traceHandle, propsBuf, err := openKernelProcessETW(c, ctx, eventCh)
 	if err != nil {
 		log.Printf("process collector: ETW unavailable (%v), falling back to polling", err)
-		return false
+		return false, nil
 	}
 
 	log.Printf("process collector: real-time ETW monitor active (%s)", etwSessionName)
+
+	// Start async workers so the ProcessTrace callback thread never performs
+	// ReadProcessMemory, SHA-256 hashing, or LSA SID lookups synchronously.
+	const workerCount = 2
+	for i := 0; i < workerCount; i++ {
+		go sink.runWorker(ctx)
+	}
 
 	go func() {
 		<-ctx.Done()
@@ -177,12 +255,16 @@ func (c *ProcessCollector) startRealtimeProcessMonitor(ctx context.Context, even
 			0,
 			0,
 		)
+		sink.exited.Store(true)
 		if r1 != 0 && ctx.Err() == nil {
 			log.Printf("process collector: ProcessTrace exited with code %d", r1)
 		}
 	}()
 
-	return true
+	healthy := func() bool {
+		return !sink.exited.Load() && sink.received.Load() > 0
+	}
+	return true, healthy
 }
 
 var (
@@ -196,6 +278,33 @@ type etwSink struct {
 	collector *ProcessCollector
 	ctx       context.Context
 	eventCh   chan<- interface{}
+	workCh    chan etwRawEvent
+	regKeys   *RegistryKeyTracker
+	received  atomic.Uint64
+	dropped   atomic.Uint64
+	exited    atomic.Bool
+}
+
+func (s *etwSink) runWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case ev := <-s.workCh:
+			switch ev.providerID {
+			case kernelProcessProviderID:
+				if ev.eventID == eventIDProcessStart {
+					s.handleProcessStart(ev)
+				}
+			case dnsClientProviderID:
+				if ev.eventID == eventIDDNSQuery || ev.eventID == eventIDDNSQueryComplete {
+					s.handleDNSQuery(ev)
+				}
+			case kernelRegistryProviderID:
+				s.handleRegistryEvent(ev)
+			}
+		}
+	}
 }
 
 func getETWCallback() uintptr {
@@ -207,20 +316,49 @@ func getETWCallback() uintptr {
 			if sink == nil || rec == nil {
 				return 0
 			}
+			sink.received.Add(1)
+
+			id := rec.EventHeader.EventDescriptor.Id
 			switch rec.EventHeader.ProviderId {
 			case kernelProcessProviderID:
-				if rec.EventHeader.EventDescriptor.Id == eventIDProcessStart {
-					sink.handleProcessStart(rec)
+				if id != eventIDProcessStart {
+					return 0
 				}
 			case dnsClientProviderID:
-				if rec.EventHeader.EventDescriptor.Id == eventIDDNSQuery || rec.EventHeader.EventDescriptor.Id == eventIDDNSQueryComplete {
-					sink.handleDNSQuery(rec)
+				if id != eventIDDNSQuery && id != eventIDDNSQueryComplete {
+					return 0
 				}
 			case kernelRegistryProviderID:
-				id := rec.EventHeader.EventDescriptor.Id
-				if id == eventIDRegCreateKey || id == eventIDRegSetValueKey || id == eventIDRegDeleteValueKey {
-					sink.handleRegistryEvent(rec)
+				if id != eventIDRegCreateKey && id != eventIDRegOpenKey &&
+					id != eventIDRegSetValueKey && id != eventIDRegDeleteValueKey &&
+					id != eventIDRegCloseKey {
+					return 0
 				}
+			default:
+				return 0
+			}
+
+			var dataCopy []byte
+			if rec.UserData != nil && rec.UserDataLength > 0 {
+				n := int(rec.UserDataLength)
+				if n > maxETWUserDataCopyBytes {
+					n = maxETWUserDataCopyBytes
+				}
+				src := unsafe.Slice((*byte)(rec.UserData), n)
+				dataCopy = make([]byte, n)
+				copy(dataCopy, src)
+			}
+
+			select {
+			case sink.workCh <- etwRawEvent{
+				providerID: rec.EventHeader.ProviderId,
+				eventID:    id,
+				version:    rec.EventHeader.EventDescriptor.Version,
+				processID:  rec.EventHeader.ProcessId,
+				data:       dataCopy,
+			}:
+			default:
+				sink.dropped.Add(1)
 			}
 			return 0
 		})
@@ -228,12 +366,11 @@ func getETWCallback() uintptr {
 	return etwCallbackPtr
 }
 
-func (s *etwSink) handleProcessStart(rec *eventRecord) {
-	if rec.UserData == nil || rec.UserDataLength == 0 {
+func (s *etwSink) handleProcessStart(ev etwRawEvent) {
+	if len(ev.data) == 0 {
 		return
 	}
-	raw := unsafe.Slice((*byte)(rec.UserData), rec.UserDataLength)
-	pid, ppid, imageName, ok := ParseKernelProcessStartUserData(rec.EventHeader.EventDescriptor.Version, raw)
+	pid, ppid, imageName, ok := ParseKernelProcessStartUserData(ev.version, ev.data)
 	if !ok || pid == 0 {
 		return
 	}
@@ -267,16 +404,15 @@ func (s *etwSink) handleProcessStart(rec *eventRecord) {
 	}
 }
 
-func (s *etwSink) handleDNSQuery(rec *eventRecord) {
-	if rec.UserData == nil || rec.UserDataLength == 0 {
+func (s *etwSink) handleDNSQuery(ev etwRawEvent) {
+	if len(ev.data) == 0 {
 		return
 	}
-	buf := unsafe.Slice((*byte)(rec.UserData), rec.UserDataLength)
-	qname, ok := ParseDNSClientUserData(buf)
+	qname, ok := ParseDNSClientUserData(ev.data)
 	if !ok {
 		return
 	}
-	pid := int(rec.EventHeader.ProcessId)
+	pid := int(ev.processID)
 	procName, procPath, _ := s.collector.LookupProcess(pid)
 	select {
 	case s.eventCh <- &DNSQueryData{
@@ -290,27 +426,19 @@ func (s *etwSink) handleDNSQuery(rec *eventRecord) {
 	}
 }
 
-func (s *etwSink) handleRegistryEvent(rec *eventRecord) {
-	if rec.UserData == nil || rec.UserDataLength == 0 {
+func (s *etwSink) handleRegistryEvent(ev etwRawEvent) {
+	if len(ev.data) == 0 {
 		return
 	}
-	buf := unsafe.Slice((*byte)(rec.UserData), rec.UserDataLength)
-	targetPath, ok := ParseKernelRegistryUserData(buf)
-	if !ok {
+	op, targetPath, emit := ParseKernelRegistryEvent(ev.eventID, int(unsafe.Sizeof(uintptr(0))), ev.data, s.regKeys)
+	if !emit {
 		return
 	}
 	interesting, sev := ClassifyRegistryPersistencePath(targetPath)
 	if !interesting {
 		return
 	}
-	op := "set"
-	switch rec.EventHeader.EventDescriptor.Id {
-	case eventIDRegCreateKey:
-		op = "create"
-	case eventIDRegDeleteValueKey:
-		op = "delete"
-	}
-	pid := int(rec.EventHeader.ProcessId)
+	pid := int(ev.processID)
 	procName, _, _ := s.collector.LookupProcess(pid)
 	select {
 	case s.eventCh <- &RegistryData{
@@ -335,10 +463,10 @@ func parseProcessStartUserData(ptr unsafe.Pointer, length uint16) (pid, ppid uin
 	return ParseKernelProcessStartUserData(0, buf)
 }
 
-func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan<- interface{}) (windows.Handle, windows.Handle, []byte, error) {
+func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan<- interface{}) (*etwSink, windows.Handle, windows.Handle, []byte, error) {
 	nameUTF16, err := windows.UTF16FromString(etwSessionName)
 	if err != nil {
-		return 0, 0, nil, err
+		return nil, 0, 0, nil, err
 	}
 	propSize := unsafe.Sizeof(eventTraceProperties{})
 	bufSize := int(propSize) + len(nameUTF16)*2 + 16
@@ -362,7 +490,7 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 		uintptr(unsafe.Pointer(&buf[0])),
 	)
 	if r1 != 0 {
-		return 0, 0, nil, fmt.Errorf("StartTraceW failed: error %d", r1)
+		return nil, 0, 0, nil, fmt.Errorf("StartTraceW failed: error %d", r1)
 	}
 
 	r1, _, _ = procEnableTraceEx2.Call(
@@ -377,7 +505,7 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 	)
 	if r1 != 0 {
 		stopETWSession(sessionHandle, buf)
-		return 0, 0, nil, fmt.Errorf("EnableTraceEx2 failed: error %d", r1)
+		return nil, 0, 0, nil, fmt.Errorf("EnableTraceEx2 failed: error %d", r1)
 	}
 
 	// Best-effort enable DNS-Client and Kernel-Registry providers on the same ETW session.
@@ -406,8 +534,15 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 		}
 	}
 
+	sink := &etwSink{
+		collector: c,
+		ctx:       ctx,
+		eventCh:   eventCh,
+		workCh:    make(chan etwRawEvent, 512),
+		regKeys:   NewRegistryKeyTracker(4096),
+	}
 	etwActiveMu.Lock()
-	etwActiveSink = &etwSink{collector: c, ctx: ctx, eventCh: eventCh}
+	etwActiveSink = sink
 	etwActiveMu.Unlock()
 
 	var logfile eventTraceLogfileW
@@ -418,10 +553,10 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 	traceHandle, _, _ := procOpenTraceW.Call(uintptr(unsafe.Pointer(&logfile)))
 	if traceHandle == ^uintptr(0) {
 		stopETWSession(sessionHandle, buf)
-		return 0, 0, nil, fmt.Errorf("OpenTraceW failed")
+		return nil, 0, 0, nil, fmt.Errorf("OpenTraceW failed")
 	}
 
-	return sessionHandle, windows.Handle(traceHandle), buf, nil
+	return sink, sessionHandle, windows.Handle(traceHandle), buf, nil
 }
 
 func stopETWSession(sessionHandle windows.Handle, buf []byte) {

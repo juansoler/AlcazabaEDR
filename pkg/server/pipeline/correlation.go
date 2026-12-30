@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
@@ -57,12 +58,17 @@ func (c *CorrelatorImpl) Correlate(ctx context.Context, event *NormalizedEvent) 
 		return hashEvent(event), nil
 	}
 
-	correlationKey := c.buildCorrelationKey(event, recentEvents)
-	if c.hasCorrelation(event, recentEvents) {
-		return correlationKey, nil
+	var matched []*NormalizedEvent
+	for _, e := range recentEvents {
+		if c.eventsMatch(event, e) {
+			matched = append(matched, e)
+		}
+	}
+	c.remember(hostID, event)
+	if len(matched) > 0 {
+		return c.buildCorrelationKey(event, matched), nil
 	}
 
-	c.remember(hostID, event)
 	return hashEvent(event), nil
 }
 
@@ -92,23 +98,31 @@ func (c *CorrelatorImpl) prune(hostID string, now time.Time) []*NormalizedEvent 
 }
 
 func (c *CorrelatorImpl) buildCorrelationKey(event *NormalizedEvent, events []*NormalizedEvent) string {
-	var elements []string
-
+	seen := make(map[string]bool)
+	add := func(s string) {
+		if s != "" && !seen[s] {
+			seen[s] = true
+		}
+	}
 	if event.Network != nil {
-		elements = append(elements, event.Network.DstIP)
+		add(event.Network.DstIP)
 	}
 	if event.Process != nil {
-		elements = append(elements, event.Process.Name)
+		add(event.Process.Name)
 	}
 	for _, e := range events {
 		if e.Network != nil {
-			elements = append(elements, e.Network.DstIP)
+			add(e.Network.DstIP)
 		}
 		if e.Process != nil {
-			elements = append(elements, e.Process.Name)
+			add(e.Process.Name)
 		}
 	}
-
+	elements := make([]string, 0, len(seen))
+	for k := range seen {
+		elements = append(elements, k)
+	}
+	sort.Strings(elements)
 	hash := sha256.Sum256([]byte(fmt.Sprintf("%v", elements)))
 	return hex.EncodeToString(hash[:])[:16]
 }
