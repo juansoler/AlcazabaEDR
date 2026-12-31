@@ -29,7 +29,17 @@ function update_script() {
   msg_info "Updating ${APP}"
   cd /opt/alcazaba-edr
   git pull --ff-only
-  docker compose up -d --build
+  if [[ -f .env ]] && ! grep -q '^SENTINEL_UPDATE_WEBHOOK_TOKEN=.\+' .env; then
+    echo "SENTINEL_UPDATE_WEBHOOK_TOKEN=$(openssl rand -hex 24)" >> .env
+  fi
+  if [[ -f docker-compose.ghcr.yml ]]; then
+    compose_args=(-f docker-compose.yml -f docker-compose.ghcr.yml)
+    [[ -f docker-compose.override.yml ]] && compose_args+=(-f docker-compose.override.yml)
+    docker compose "${compose_args[@]}" pull
+    docker compose "${compose_args[@]}" up -d
+  else
+    docker compose up -d --build
+  fi
   msg_ok "Updated ${APP}"
   exit
 }

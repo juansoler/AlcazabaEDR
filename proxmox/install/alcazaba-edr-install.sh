@@ -81,6 +81,7 @@ if [[ ! -f .env ]]; then
   API_KEY="$(openssl rand -hex 24)"
   CH_PASS="$(openssl rand -hex 16)"
   PG_PASS="$(openssl rand -hex 16)"
+  UPDATE_WEBHOOK_TOKEN="$(openssl rand -hex 24)"
 
   sed -i "s|^SENTINEL_API_KEY=.*|SENTINEL_API_KEY=${API_KEY}|" .env
   sed -i "s|^CLICKHOUSE_PASSWORD=.*|CLICKHOUSE_PASSWORD=${CH_PASS}|" .env
@@ -89,6 +90,11 @@ if [[ ! -f .env ]]; then
     sed -i "s|^POSTGRES_PASSWORD=.*|POSTGRES_PASSWORD=${PG_PASS}|" .env
   else
     echo "POSTGRES_PASSWORD=${PG_PASS}" >> .env
+  fi
+  if grep -q '^SENTINEL_UPDATE_WEBHOOK_TOKEN=' .env; then
+    sed -i "s|^SENTINEL_UPDATE_WEBHOOK_TOKEN=.*|SENTINEL_UPDATE_WEBHOOK_TOKEN=${UPDATE_WEBHOOK_TOKEN}|" .env
+  else
+    echo "SENTINEL_UPDATE_WEBHOOK_TOKEN=${UPDATE_WEBHOOK_TOKEN}" >> .env
   fi
   sed -i "s|^POSTGRES_DSN=.*|POSTGRES_DSN=postgresql://sentinel:${PG_PASS}@postgres:5432/sentinel|" .env
   sed -i "s|^CORS_ORIGINS=.*|CORS_ORIGINS=http://${CONTAINER_IP}:3002,http://localhost:3002,http://localhost:3000|" .env
@@ -104,6 +110,16 @@ if [[ ! -f certs/ca.crt || ! -f certs/server.crt ]]; then
   msg_ok "Certificados mTLS generados"
 fi
 
+# Ensure existing installations also have a webhook token for 1-click UI updates.
+if ! grep -q '^SENTINEL_UPDATE_WEBHOOK_TOKEN=.\+' .env; then
+  UPDATE_WEBHOOK_TOKEN="$(openssl rand -hex 24)"
+  if grep -q '^SENTINEL_UPDATE_WEBHOOK_TOKEN=' .env; then
+    sed -i "s|^SENTINEL_UPDATE_WEBHOOK_TOKEN=.*|SENTINEL_UPDATE_WEBHOOK_TOKEN=${UPDATE_WEBHOOK_TOKEN}|" .env
+  else
+    echo "SENTINEL_UPDATE_WEBHOOK_TOKEN=${UPDATE_WEBHOOK_TOKEN}" >> .env
+  fi
+fi
+
 # Unprivileged LXC containers cannot raise RLIMIT_NOFILE (rlimit type 7) via runc.
 if [[ ! -f docker-compose.override.yml ]]; then
   msg_info "Configurando compatibilidad de ulimits para LXC no privilegiado"
@@ -115,8 +131,13 @@ EOF
   msg_ok "Archivo docker-compose.override.yml creado"
 fi
 
-msg_info "Construyendo y arrancando stack AlcazabaEDR (puede tardar varios minutos)"
-docker compose up -d --build
+if [[ -f docker-compose.ghcr.yml ]]; then
+  msg_info "Descargando y arrancando stack AlcazabaEDR (GHCR + actualización 1-clic con Watchtower)"
+  docker compose -f docker-compose.yml -f docker-compose.ghcr.yml -f docker-compose.override.yml up -d
+else
+  msg_info "Construyendo y arrancando stack AlcazabaEDR (puede tardar varios minutos)"
+  docker compose up -d --build
+fi
 msg_ok "Stack AlcazabaEDR iniciado"
 
 if command -v motd_ssh >/dev/null 2>&1; then

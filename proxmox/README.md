@@ -94,6 +94,6 @@ pct exec <CTID> -- bash -c "cd /opt/alcazaba-edr && docker compose ps"
 # Ver logs del servidor
 pct exec <CTID> -- bash -c "cd /opt/alcazaba-edr && docker compose logs -f server"
 
-# Actualizar AlcazabaEDR
-pct exec <CTID> -- bash -c "cd /opt/alcazaba-edr && git pull --ff-only && docker compose up -d --build"
+# Actualizar AlcazabaEDR (con GHCR + actualización 1-clic desde la UI)
+pct exec <CTID> -- bash -c "cd /opt/alcazaba-edr && git pull --ff-only && docker compose -f docker-compose.yml -f docker-compose.ghcr.yml -f docker-compose.override.yml pull && docker compose -f docker-compose.yml -f docker-compose.ghcr.yml -f docker-compose.override.yml up -d"
 ```
