@@ -382,6 +382,7 @@ var protectedGlobalPlatformSuffixes = []string{
 	"google.co.kr", "google.com.tr", "google.ru", "google.ro", "google.cz",
 	"google.hu", "google.sk", "googleapis.com", "googleusercontent.com",
 	"gstatic.com", "youtube.com", "gmail.com", "googlemail.com", "doubleclick.net",
+	"googletagmanager.com", "google-analytics.com", "googlesyndication.com", "googleadservices.com",
 	// Microsoft
 	"microsoft.com", "microsoftonline.com", "live.com", "office.com",
 	"office365.com", "outlook.com", "sharepoint.com", "msn.com", "bing.com",
