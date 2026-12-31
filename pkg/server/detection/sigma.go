@@ -771,6 +771,39 @@ func isBenignLocalSigmaException(rule *SigmaRule, event *pb.Event, eventData map
 		}
 	}
 
+	// 5. Localhost-only curl healthchecks on Linux (ea34fb97-e2c4-4afb-810f-785e4459b194).
+	if rule.ID == "ea34fb97-e2c4-4afb-810f-785e4459b194" &&
+		(strings.Contains(cmd, "http://localhost") || strings.Contains(cmd, "http://127.0.0.1") || strings.Contains(cmd, "http://[::1]")) &&
+		!containsAnySubstring(cmd, " -o ", " --output", " -O", " -d ", " --data", " -F ", "|", ";", "&&") {
+		return true
+	}
+
+	// 6. Standard flock lock wrapper misclassified as Pnscan binary activity (97de11cd-4b67-4abf-9a8b-1020e670aa9e).
+	if rule.ID == "97de11cd-4b67-4abf-9a8b-1020e670aa9e" &&
+		(strings.HasSuffix(img, "/flock") || strings.EqualFold(strings.TrimSpace(p.Name), "flock")) {
+		return true
+	}
+
+	// 7. apt-key temporary keyring directory chmod (6419afd1-3742-47a5-a7e6-b50386cd15f8).
+	if rule.ID == "6419afd1-3742-47a5-a7e6-b50386cd15f8" &&
+		strings.Contains(cmd, "/tmp/apt-key-gpghome.") {
+		return true
+	}
+
+	// 8. Routine systemd journal rotation without deletion/vacuum (3fcc9b35-39e4-44c0-a2ad-9e82b6902b31).
+	if rule.ID == "3fcc9b35-39e4-44c0-a2ad-9e82b6902b31" &&
+		strings.Contains(cmd, "journalctl") && strings.Contains(cmd, "--rotate") &&
+		!containsAnySubstring(cmd, "--vacuum", "rm ", "unlink", "truncate") {
+		return true
+	}
+
+	// 9. PowerShell loading Microsoft's built-in MSFT_FileShare CDXML module (66a4d409-451b-4151-94f4-a55d559c49b0).
+	if rule.ID == "66a4d409-451b-4151-94f4-a55d559c49b0" &&
+		strings.Contains(cmd, "root/microsoft/windows/storage/msft_fileshare") &&
+		strings.Contains(cmd, "fileshare.cdxml-help.xml") {
+		return true
+	}
+
 	return false
 }
 
@@ -838,11 +871,11 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		p := e.Process
 		data["pid"] = p.Pid
 		data["name"] = p.Name
-		data["path"] = p.Path
+		data["path"] = normalizeWindowsDevicePath(p.Path)
 		data["command_line"] = p.CommandLine
 		data["parent_name"] = p.ParentName
 		if p.ParentPath != "" {
-			data["parent_path"] = p.ParentPath
+			data["parent_path"] = normalizeWindowsDevicePath(p.ParentPath)
 		}
 		data["parent_pid"] = p.ParentPid
 		data["user"] = p.User
@@ -1001,4 +1034,38 @@ func (d *DetectionEngine) IsEnabled() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
 	return d.enabled
+}
+
+// normalizeWindowsDevicePath rewrites NT kernel device paths such as
+// `\Device\HarddiskVolume2\Windows\System32\conhost.exe` to
+// `C:\Windows\System32\conhost.exe` so Sigma rules expecting drive-letter paths
+// do not trigger false "System File Execution Location Anomaly" alerts.
+func normalizeWindowsDevicePath(p string) string {
+	trimmed := strings.TrimSpace(p)
+	lower := strings.ToLower(trimmed)
+	const prefix = `\device\harddiskvolume`
+	if !strings.HasPrefix(lower, prefix) {
+		return p
+	}
+	rest := trimmed[len(prefix):]
+	idx := strings.IndexByte(rest, '\\')
+	if idx <= 0 {
+		return p
+	}
+	vol := rest[:idx]
+	for i := 0; i < len(vol); i++ {
+		if vol[i] < '0' || vol[i] > '9' {
+			return p
+		}
+	}
+	sub := rest[idx+1:]
+	subLower := strings.ToLower(sub)
+	if strings.HasPrefix(subLower, `windows\`) ||
+		strings.HasPrefix(subLower, `program files\`) ||
+		strings.HasPrefix(subLower, `program files (x86)\`) ||
+		strings.HasPrefix(subLower, `programdata\`) ||
+		strings.HasPrefix(subLower, `users\`) {
+		return `C:\` + sub
+	}
+	return p
 }

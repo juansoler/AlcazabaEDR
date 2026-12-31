@@ -347,15 +347,35 @@ func readUTF16LEStringWithLen(buf []byte, offset int) (s string, next int) {
 
 func joinRegistryPath(base, rel string) string {
 	base = strings.TrimRight(strings.TrimSpace(base), `\`)
-	rel = strings.TrimLeft(strings.TrimSpace(rel), `\`)
+	rel = strings.TrimSpace(rel)
+	relTrim := strings.TrimLeft(rel, `\`)
+	upperRel := strings.ToUpper(relTrim)
+	// ETW CreateKey/OpenKey can supply a full \REGISTRY\... path in relName even
+	// when baseName was resolved from a parent handle; never concatenate two roots.
+	if strings.HasPrefix(upperRel, `REGISTRY\`) ||
+		strings.HasPrefix(upperRel, `HKLM\`) ||
+		strings.HasPrefix(upperRel, `HKU\`) ||
+		strings.HasPrefix(upperRel, `HKCU\`) ||
+		strings.HasPrefix(upperRel, `HKCR\`) {
+		return collapseDuplicateRegistryPrefix(relTrim)
+	}
 	switch {
 	case base == "":
-		return rel
-	case rel == "":
-		return base
+		return collapseDuplicateRegistryPrefix(relTrim)
+	case relTrim == "":
+		return collapseDuplicateRegistryPrefix(base)
 	default:
-		return base + `\` + rel
+		return collapseDuplicateRegistryPrefix(base + `\` + relTrim)
 	}
+}
+
+func collapseDuplicateRegistryPrefix(p string) string {
+	for _, dup := range []string{`REGISTRY\MACHINE\REGISTRY\MACHINE\`, `REGISTRY\USER\REGISTRY\USER\`} {
+		for strings.HasPrefix(strings.ToUpper(p), dup) {
+			p = p[len(dup)/2:]
+		}
+	}
+	return p
 }
 
 // ParseKernelRegistryEvent parses Microsoft-Windows-Kernel-Registry events:

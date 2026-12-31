@@ -360,3 +360,16 @@ func TestRegistryEventDeduper(t *testing.T) {
 		t.Fatal("event after cooldown window should be allowed")
 	}
 }
+
+func TestJoinRegistryPath_NoDuplicateRoot(t *testing.T) {
+	got := joinRegistryPath(`REGISTRY\MACHINE`, `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\Tcpip\Parameters`)
+	want := `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\Tcpip\Parameters`
+	if got != want {
+		t.Fatalf("joinRegistryPath() = %q, want %q", got, want)
+	}
+	got2 := joinRegistryPath(`REGISTRY\MACHINE\SYSTEM`, `ControlSet001\Services\Tcpip`)
+	want2 := `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\Tcpip`
+	if got2 != want2 {
+		t.Fatalf("joinRegistryPath() = %q, want %q", got2, want2)
+	}
+}
