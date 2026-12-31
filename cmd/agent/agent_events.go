@@ -627,6 +627,9 @@ func pumpEvents(ctx context.Context, items <-chan interface{}, hostID string, bu
 			if !ok {
 				return
 			}
+			if globalState.IsProtectionPaused() {
+				continue
+			}
 			if proc, ok := item.(*collectors.ProcessData); ok && isControlledAgentChild(proc) {
 				continue
 			}

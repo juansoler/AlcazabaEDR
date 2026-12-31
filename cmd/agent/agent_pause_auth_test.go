@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 
 	"golang.org/x/crypto/bcrypt"
 
+	"sentinel/pkg/agent/collectors"
 	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 )
@@ -180,5 +182,48 @@ func TestTrayHelpers(t *testing.T) {
 	t.Setenv("SENTINEL_AGENT_UI_ADDR", "127.0.0.1:19999")
 	if got := localUIBaseURL(); got != "http://127.0.0.1:19999" {
 		t.Fatalf("localUIBaseURL = %q, want http://127.0.0.1:19999", got)
+	}
+}
+
+func TestPumpEvents_SkipsWhenProtectionPaused(t *testing.T) {
+	redirectState(t)
+	t.Cleanup(func() { globalState.ResumeProtection() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	items := make(chan interface{}, 4)
+	buffer := make(chan *pb.Event, 4)
+	go pumpEvents(ctx, items, "host-test", buffer)
+
+	globalState.PauseProtection(10*time.Minute, "Mantenimiento")
+	items <- &collectors.RegistryData{
+		Operation:    "create",
+		TargetObject: `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Test`,
+		Severity:     "high",
+		Timestamp:    time.Now().Unix(),
+	}
+
+	select {
+	case ev := <-buffer:
+		t.Fatalf("expected no event emitted while protection is paused, got %+v", ev)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	globalState.ResumeProtection()
+	items <- &collectors.RegistryData{
+		Operation:    "create",
+		TargetObject: `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Run\Test`,
+		Severity:     "high",
+		Timestamp:    time.Now().Unix(),
+	}
+
+	select {
+	case ev := <-buffer:
+		if ev.GetHash() == nil || !strings.HasPrefix(ev.GetHash().GetProcessName(), "reg:create") {
+			t.Fatalf("unexpected event after resume: %+v", ev)
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("expected event emitted after resuming protection")
 	}
 }

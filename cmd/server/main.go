@@ -541,6 +541,9 @@ func main() {
 			return ok
 		},
 		ShouldExclude: func(alert detection.Alert, ev *pipeline.NormalizedEvent) bool {
+			if server.isHostProtectionPaused(alert.HostID) {
+				return true
+			}
 			if responseServer == nil || responseServer.responseMgr == nil {
 				return false
 			}

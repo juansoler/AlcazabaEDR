@@ -6,6 +6,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -450,6 +451,27 @@ func (s *Server) agentOS(hostID string) string {
 		return agent.OS
 	}
 	return ""
+}
+
+// isHostProtectionPaused reports whether the agent's latest heartbeat
+// metadata indicates that protection is currently paused (and its pause
+// deadline has not elapsed).
+func (s *Server) isHostProtectionPaused(hostID string) bool {
+	s.agentsMu.RLock()
+	defer s.agentsMu.RUnlock()
+	agent, ok := s.agents[hostID]
+	if !ok || agent.Metadata == nil {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(agent.Metadata["protection_paused"]), "true") {
+		return false
+	}
+	if untilStr := strings.TrimSpace(agent.Metadata["paused_until"]); untilStr != "" {
+		if until, err := strconv.ParseInt(untilStr, 10, 64); err == nil && until > 0 && time.Now().Unix() >= until {
+			return false
+		}
+	}
+	return true
 }
 
 func (s *Server) SendEvents(stream pb.AgentService_SendEventsServer) error {
