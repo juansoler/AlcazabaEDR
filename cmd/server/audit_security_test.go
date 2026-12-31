@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/gin-gonic/gin"
+	"google.golang.org/grpc/metadata"
 
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/actions"
@@ -416,6 +418,56 @@ func TestAutoPrevention_RespectsProcessNameAllowlistAndCircuitBreaker(t *testing
 			t.Fatalf("allowAutoContainment(isolate #%d) = %v, want %v", i, got, i <= 3)
 		}
 	}
+}
+
+type mockMetadataStream struct {
+	pb.AgentService_StreamServer
+	ctx  context.Context
+	recv chan *pb.Event
+}
+
+func (m *mockMetadataStream) Context() context.Context { return m.ctx }
+func (m *mockMetadataStream) Recv() (*pb.Event, error) {
+	ev, ok := <-m.recv
+	if !ok {
+		return nil, context.Canceled
+	}
+	return ev, nil
+}
+func (m *mockMetadataStream) Send(*pb.Action) error { return nil }
+
+func TestStream_RegistersImmediatelyViaMetadata(t *testing.T) {
+	sm := NewAgentStreamManager()
+	srv := &Server{
+		streamManager: sm,
+		agents:        map[string]*AgentInfo{"debian13-test": {HostID: "debian13-test", Status: "offline"}},
+	}
+	ctx := metadata.NewIncomingContext(context.Background(), metadata.Pairs("x-host-id", "debian13-test"))
+	stream := &mockMetadataStream{ctx: ctx, recv: make(chan *pb.Event, 2)}
+
+	done := make(chan error, 1)
+	go func() {
+		done <- srv.Stream(stream)
+	}()
+
+	// Stream MUST register before any real event is sent.
+	deadline := time.Now().Add(2 * time.Second)
+	registered := false
+	for time.Now().Before(deadline) {
+		if _, ok := sm.GetStream("debian13-test"); ok {
+			registered = true
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !registered {
+		t.Fatal("expected stream to register immediately via x-host-id metadata before first event")
+	}
+
+	// Handshake event must be ignored without panicking even with nil ingest service.
+	stream.recv <- &pb.Event{EventId: "stream-hello-1", HostId: "debian13-test"}
+	close(stream.recv)
+	<-done
 }
 
 func TestVerifyAgentIdentity_RejectsEmptyHostID(t *testing.T) {

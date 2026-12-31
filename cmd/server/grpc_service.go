@@ -13,6 +13,7 @@ import (
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/peer"
 	"google.golang.org/grpc/status"
 
@@ -341,14 +342,27 @@ func (s *Server) publishAlert(ctx context.Context, alert *detection.Alert) {
 }
 
 func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
-	// Get host ID from first event
-	event, err := stream.Recv()
-	if err != nil {
-		log.Printf("Stream error (initial recv): %v", err)
-		return err
+	var hostID string
+	var initialEvent *pb.Event
+
+	// Prefer immediate host identification from gRPC metadata so idle agents
+	// can receive live actions (e.g. software_inventory) before their first event.
+	if md, ok := metadata.FromIncomingContext(stream.Context()); ok {
+		if vals := md.Get("x-host-id"); len(vals) > 0 {
+			hostID = strings.TrimSpace(vals[0])
+		}
 	}
 
-	hostID := event.HostId
+	if hostID == "" {
+		// Legacy fallback: wait for the first event to discover hostID.
+		event, err := stream.Recv()
+		if err != nil {
+			log.Printf("Stream error (initial recv): %v", err)
+			return err
+		}
+		hostID = event.HostId
+		initialEvent = event
+	}
 	log.Printf("Agent connected: %s", hostID)
 
 	// With per-host mTLS certificates the claimed host_id must match the
@@ -403,8 +417,10 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 		log.Printf("Agent disconnected: %s", hostID)
 	}()
 
-	// Process the first event
-	s.processEvent(stream.Context(), event)
+	// Process the first event if the legacy path received one (skip handshakes).
+	if initialEvent != nil && !strings.HasPrefix(initialEvent.GetEventId(), "stream-hello-") {
+		s.processEvent(stream.Context(), initialEvent)
+	}
 
 	// Continue processing events; reject cross-host spoofing on the bound stream.
 	for {
@@ -412,6 +428,9 @@ func (s *Server) Stream(stream pb.AgentService_StreamServer) error {
 		if err != nil {
 			log.Printf("Stream ended for %s: %v", hostID, err)
 			return err
+		}
+		if strings.HasPrefix(event.GetEventId(), "stream-hello-") {
+			continue
 		}
 		if event.GetHostId() != hostID {
 			log.Printf("SECURITY: dropping spoofed event host_id=%q on stream bound to %q", event.GetHostId(), hostID)

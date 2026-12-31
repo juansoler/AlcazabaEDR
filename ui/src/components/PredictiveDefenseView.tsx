@@ -50,6 +50,16 @@ interface DrillResult {
   duration_ms: number;
 }
 
+async function parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
+  const txt = await res.text();
+  if (!txt) return {};
+  try {
+    return JSON.parse(txt) as Record<string, unknown>;
+  } catch {
+    return { error: `HTTP ${res.status}: ${txt.slice(0, 160)}` };
+  }
+}
+
 export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
   const [section, setSection] = useState<Section>('posture');
   const [loading, setLoading] = useState(false);
@@ -96,21 +106,21 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
     setLoading(true);
     try {
       const [p, ex, dr, rd, mit, ap, ad, dc, ai, aicfg, aiinv, dsc, gc, gp, ssh] = await Promise.all([
-        apiFetch('/api/v1/predictive/posture').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/exposures').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/surface/drift').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/radar').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/mitigations').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/attack-paths').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/adversary').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/deception').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/aisoc/status').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/aisoc/config').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/aisoc/investigations').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/predictive/drill/scenarios').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/geoblock/countries').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/geoblock/policies').then(r => r.ok ? r.json() : null),
-        apiFetch('/api/v1/settings/ssh-alerts').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/posture').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/exposures').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/surface/drift').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/radar').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/mitigations').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/attack-paths').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/adversary').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/deception').then(r => r.ok ? r.json() : null),
+        apiFetch('/aisoc/status').then(r => r.ok ? r.json() : null),
+        apiFetch('/aisoc/config').then(r => r.ok ? r.json() : null),
+        apiFetch('/aisoc/investigations').then(r => r.ok ? r.json() : null),
+        apiFetch('/predictive/drill/scenarios').then(r => r.ok ? r.json() : null),
+        apiFetch('/geoblock/countries').then(r => r.ok ? r.json() : null),
+        apiFetch('/geoblock/policies').then(r => r.ok ? r.json() : null),
+        apiFetch('/settings/ssh-alerts').then(r => r.ok ? r.json() : null),
       ]);
       if (p) setPosture(p);
       setExposures(ex?.exposures || []);
@@ -147,7 +157,7 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
     setSavingLLM(true);
     setLlmMsg(null);
     try {
-      const res = await apiFetch('/api/v1/aisoc/config', {
+      const res = await apiFetch('/aisoc/config', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -158,13 +168,14 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
           timeout_sec: 15,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setLlmMsg(`Error: ${data?.error || res.statusText}`);
+        setLlmMsg(`Error: ${String(data?.error || res.statusText)}`);
       } else {
         setLlmApiKey('');
-        setLlmApiKeySet(Boolean(data?.config?.api_key_set));
-        setAisocStatus(data?.aisoc || null);
+        const cfg = (data?.config || {}) as Record<string, unknown>;
+        setLlmApiKeySet(Boolean(cfg.api_key_set));
+        setAisocStatus((data?.aisoc || null) as Record<string, unknown> | null);
         setLlmMsg('Configuración LLM guardada y aplicada.');
         await loadAll();
       }
@@ -179,17 +190,17 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
     setRunningDrill(scenario);
     setDrillSummary(null);
     try {
-      const res = await apiFetch('/api/v1/predictive/drill/run', {
+      const res = await apiFetch('/predictive/drill/run', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ scenario }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setDrillSummary(`Error: ${data?.error || res.statusText}`);
+        setDrillSummary(`Error: ${String(data?.error || res.statusText)}`);
       } else {
-        setDrillResults(data.results || []);
-        setDrillSummary(`Resultado: ${data.passed}/${data.total_scenarios} PASS • ${data.total_alerts} alerta(s) reales disparadas`);
+        setDrillResults((data.results || []) as DrillResult[]);
+        setDrillSummary(`Resultado: ${String(data.passed)}/${String(data.total_scenarios)} PASS • ${String(data.total_alerts)} alerta(s) reales disparadas`);
         await loadAll();
       }
     } finally {
@@ -198,12 +209,12 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
   };
 
   const handleMitigationAction = async (id: string, action: 'approve' | 'rollback') => {
-    await apiFetch(`/api/v1/predictive/mitigations/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
+    await apiFetch(`/predictive/mitigations/${encodeURIComponent(id)}/${action}`, { method: 'POST' });
     await loadAll();
   };
 
   const handleToggleSSHAlerts = async (enabled: boolean) => {
-    const res = await apiFetch('/api/v1/settings/ssh-alerts', {
+    const res = await apiFetch('/settings/ssh-alerts', {
       method: 'PUT',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ enabled }),
@@ -227,7 +238,7 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
     setSavingGeo(true);
     setGeoMsg(null);
     try {
-      const res = await apiFetch('/api/v1/geoblock/policies', {
+      const res = await apiFetch('/geoblock/policies', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -238,11 +249,12 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
           protocol: geoProto,
         }),
       });
-      const data = await res.json();
+      const data = await parseJsonSafe(res);
       if (!res.ok) {
-        setGeoMsg(`Error: ${data?.error || res.statusText}`);
+        setGeoMsg(`Error: ${String(data?.error || res.statusText)}`);
       } else {
-        setGeoMsg(`Política aplicada (${data.policy?.cidr_count || 0} bloques CIDR, ${data.hosts_synced || 0} equipo(s) sincronizados).`);
+        const pol = (data.policy || {}) as Record<string, unknown>;
+        setGeoMsg(`Política aplicada (${String(pol.cidr_count || 0)} bloques CIDR, ${String(data.hosts_synced || 0)} equipo(s) sincronizados).`);
         await loadAll();
       }
     } catch (err) {
@@ -253,7 +265,7 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
   };
 
   const handleDeleteGeoPolicy = async (id: string) => {
-    const res = await apiFetch(`/api/v1/geoblock/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const res = await apiFetch(`/geoblock/policies/${encodeURIComponent(id)}`, { method: 'DELETE' });
     if (res.ok) {
       setGeoMsg('Política eliminada y reglas de firewall actualizadas.');
       await loadAll();

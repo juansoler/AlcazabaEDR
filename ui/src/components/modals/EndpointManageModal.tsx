@@ -49,6 +49,7 @@ export function EndpointManageModal({
   const [appSearch, setAppSearch] = useState('');
   const [checkCVEs, setCheckCVEs] = useState(false);
   const [vulns, setVulns] = useState<PackageVulnerability[]>([]);
+  const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [onlyVulnerable, setOnlyVulnerable] = useState(false);
   const [shieldingCVEs, setShieldingCVEs] = useState(false);
   const [shieldSummary, setShieldSummary] = useState<AutoShieldResult | null>(null);
@@ -114,6 +115,7 @@ export function EndpointManageModal({
 
   const fetchInventory = useCallback(async (withCVEs = checkCVEs) => {
     setLoading(true);
+    setInventoryError(null);
     try {
       const [r] = await Promise.all([
         apiFetch(`/agents/${agent.hostId}/inventory${withCVEs ? '?check_cves=true' : ''}`),
@@ -123,9 +125,15 @@ export function EndpointManageModal({
       if (r.ok && Array.isArray(d.packages)) {
         setApps(d.packages);
         setVulns(Array.isArray(d.vulnerabilities) ? d.vulnerabilities : []);
-      } else if (d.error) {
-        onNotify(d.error, 'error');
+      } else {
+        const msg = d.error || `No se pudo obtener el inventario (HTTP ${r.status})`;
+        setInventoryError(msg);
+        onNotify(msg, 'error');
       }
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : 'Error de red consultando el inventario';
+      setInventoryError(msg);
+      onNotify(msg, 'error');
     } finally {
       setLoading(false);
     }
@@ -758,6 +766,13 @@ export function EndpointManageModal({
                   </button>
                 </div>
               </div>
+
+              {inventoryError && (
+                <div className="bg-red-950/40 border border-red-700/60 text-red-200 rounded-xl p-3.5 text-xs flex items-center gap-2">
+                  <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+                  <span>{inventoryError}</span>
+                </div>
+              )}
 
               {vulns.length > 0 && (
                 <div className={`border rounded-xl p-3.5 text-xs flex flex-wrap items-center justify-between gap-3 ${

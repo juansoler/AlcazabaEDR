@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/netip"
 	"os"
@@ -102,7 +103,7 @@ func (m *Manager) loadPolicies() {
 
 func (m *Manager) savePoliciesLocked() error {
 	if err := os.MkdirAll(m.dataDir, 0o700); err != nil {
-		return fmt.Errorf("geoblock mkdir: %w", err)
+		return m.fallbackSavePoliciesLocked(err)
 	}
 	list := make([]Policy, 0, len(m.policies))
 	for _, p := range m.policies {
@@ -116,7 +117,34 @@ func (m *Manager) savePoliciesLocked() error {
 		return fmt.Errorf("geoblock marshal: %w", err)
 	}
 	if err := os.WriteFile(m.policiesPath(), raw, 0o600); err != nil {
-		return fmt.Errorf("geoblock write: %w", err)
+		return m.fallbackSavePoliciesLocked(err)
+	}
+	return nil
+}
+
+func (m *Manager) fallbackSavePoliciesLocked(origErr error) error {
+	if !os.IsPermission(origErr) {
+		return fmt.Errorf("geoblock write: %w", origErr)
+	}
+	fallbackDir := filepath.Join(os.TempDir(), "sentinel-geoblock")
+	if err := os.MkdirAll(fallbackDir, 0o700); err != nil {
+		return fmt.Errorf("geoblock write: %w (fallback mkdir failed: %v)", origErr, err)
+	}
+	log.Printf("geoblock: %s is not writable (%v); falling back to %s", m.dataDir, origErr, fallbackDir)
+	m.dataDir = fallbackDir
+	list := make([]Policy, 0, len(m.policies))
+	for _, p := range m.policies {
+		list = append(list, *p)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].UpdatedAt > list[j].UpdatedAt
+	})
+	raw, err := json.MarshalIndent(list, "", "  ")
+	if err != nil {
+		return fmt.Errorf("geoblock marshal: %w", err)
+	}
+	if err := os.WriteFile(m.policiesPath(), raw, 0o600); err != nil {
+		return fmt.Errorf("geoblock fallback write: %w", err)
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/keepalive"
+	"google.golang.org/grpc/metadata"
 
 	"sentinel/pkg/agent/spool"
 	pb "sentinel/pkg/common"
@@ -174,7 +175,8 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 		return fmt.Errorf("registration failed: %w", err)
 	}
 
-	stream, err := client.Stream(ctx)
+	streamCtx := metadata.NewOutgoingContext(ctx, metadata.Pairs("x-host-id", hostID))
+	stream, err := client.Stream(streamCtx)
 	if err != nil {
 		return fmt.Errorf("opening the event stream: %w", err)
 	}
@@ -210,6 +212,17 @@ func runSession(ctx context.Context, hostID string, creds credentials.TransportC
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		// Register stream immediately with server even if no collector events are queued yet.
+		hello := &pb.Event{
+			EventId:   fmt.Sprintf("stream-hello-%d", time.Now().UnixNano()),
+			HostId:    hostID,
+			EventType: pb.EventType_EVENT_TYPE_UNSPECIFIED,
+			Timestamp: time.Now().Unix(),
+		}
+		if sendErr := stream.Send(hello); sendErr != nil {
+			fail(fmt.Errorf("sending stream handshake: %w", sendErr))
+			return
+		}
 		if eventSpool != nil {
 			for ctx.Err() == nil {
 				batch, err := eventSpool.DrainBatch(128)
