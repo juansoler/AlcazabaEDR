@@ -288,7 +288,7 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 						ID:          fmt.Sprintf("ueba_%s_%s_%d", f.MetricName, f.HostID, time.Now().UnixNano()),
 						RuleID:      "ueba/hourly_resource_anomaly",
 						RuleTitle:   fmt.Sprintf("UEBA: Anomalía horaria de %s", f.MetricName),
-						Severity:    "high",
+						Severity:    "low",
 						Description: fmt.Sprintf("Consumo anómalo de %s (%.1f vs media %.1f ± %.1f a las %02d:00h).", f.MetricName, f.Value, f.Mean, f.StdDev, f.HourOfDay),
 						HostID:      f.HostID,
 						EventID:     event.GetEventId(),
@@ -307,7 +307,7 @@ func (s *Service) Process(parent context.Context, event *pb.Event) Result {
 						Category:        "ueba",
 						Tags:            []string{"ueba", "baseline_anomaly"},
 						Status:          "new",
-						Score:           75,
+						Score:           40,
 						DetectionMethod: "ueba",
 						DetectionType:   "behavioral_baseline",
 						Engine:          "ueba_engine",
@@ -635,12 +635,22 @@ func isTrustedInstalledLineageChild(p *pipeline.ProcessInfo) bool {
 		"sh", "bash", "dash", "zsh", "python", "python3", "perl", "nc", "ncat", "curl", "wget":
 		return false
 	}
+	// Self-spawning service workers (e.g. nginx -> nginx worker, postgres -> postgres checkpointer).
+	lowerParent := strings.ToLower(strings.TrimSpace(p.ParentName))
+	if idx := strings.LastIndexAny(lowerParent, `/\`); idx >= 0 {
+		lowerParent = lowerParent[idx+1:]
+	}
+	if lowerName != "" && lowerName == lowerParent {
+		return true
+	}
 	normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.Path), "/", `\`))
 	for _, prefix := range []string{
 		`c:\program files\`,
 		`c:\program files (x86)\`,
 		`c:\windows\microsoft.net\`,
 		`\usr\bin\`,
+		`\usr\sbin\`,
+		`\usr\local\bin\`,
 		`\usr\lib\`,
 		`\usr\libexec\`,
 	} {

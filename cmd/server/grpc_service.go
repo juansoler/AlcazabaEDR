@@ -255,10 +255,15 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 			pid = result.Normalized.Network.PID
 		} else if result.Normalized.Process != nil {
 			pid = result.Normalized.Process.PID
+		} else if result.Normalized.Hash != nil {
+			pid = result.Normalized.Hash.PID
 		}
 		for _, alert := range result.Alerts {
 			if s.alertEnrichment != nil {
 				s.alertEnrichment.Ensure(alert.ID, event.EventId, alert.RuleID, remoteIP, remotePort, int(alert.Score))
+				if cls, ok := alert.EventData["activity_class"].(string); ok && cls != "" {
+					s.alertEnrichment.SetActivityClass(alert.ID, cls)
+				}
 				if pid > 0 {
 					if snap, ok := s.alertEnrichment.LookupProcess(event.HostId, pid); ok {
 						s.alertEnrichment.AttachProcessContext(alert.ID, snap)

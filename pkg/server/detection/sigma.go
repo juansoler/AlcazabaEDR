@@ -491,6 +491,9 @@ func (d *DetectionEngine) EvaluateEventWithContext(ctx context.Context, event *p
 	var textReady bool
 	for _, idx := range candidateRuleIndicesFromMap(idxMap, event.EventType) {
 		rule := &rules[idx]
+		if shouldSkipLocalRuleByProfile(rule) {
+			continue
+		}
 		if !d.matchesLogSource(rule, event, agentOS) {
 			continue
 		}
@@ -711,6 +714,30 @@ func ruleRequiresEventLogID(rule *SigmaRule) bool {
 		walk(selector)
 	}
 	return found
+}
+
+// shouldSkipLocalRuleByProfile enforces SENTINEL_SIGMA_PROFILE (default: "balanced").
+// In "balanced" mode, noisy SigmaHQ hunting rules (local informational/low, or
+// experimental rules at medium or lower) are skipped while preserving all built-in
+// EDR rules and all high/critical or stable detections. Set SENTINEL_SIGMA_PROFILE=all
+// to evaluate every local Sigma rule.
+func shouldSkipLocalRuleByProfile(rule *SigmaRule) bool {
+	if rule == nil || rule.Source != RuleSourceLocal {
+		return false
+	}
+	profile := strings.ToLower(strings.TrimSpace(os.Getenv("SENTINEL_SIGMA_PROFILE")))
+	if profile == "all" || profile == "hunting" {
+		return false
+	}
+	level := strings.ToLower(strings.TrimSpace(rule.Level))
+	status := strings.ToLower(strings.TrimSpace(rule.Status))
+	switch level {
+	case "informational", "low":
+		return true
+	case "medium":
+		return status == "experimental"
+	}
+	return false
 }
 
 // isBenignLocalSigmaException suppresses well-known Windows OS, Chromium

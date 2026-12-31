@@ -153,6 +153,14 @@ func TestAlertEnrichment_RescoresLikelyFPAndLikelyTP(t *testing.T) {
 	if sfm.VerdictHint != "likely_tp" {
 		t.Fatalf("expected likely_tp, got %q (score=%d)", sfm.VerdictHint, sfm.AdjustedScore)
 	}
+
+	// Case 7: activity_class=legitimate without corroborating indicators drops 80 -> 60 (needs_review).
+	store.Ensure("a-legit", "e-7", "registry/create", "", 0, 80)
+	store.SetActivityClass("a-legit", "legitimate")
+	legit := store.Get("a-legit")
+	if legit == nil || legit.AdjustedScore != 60 || legit.VerdictHint != "needs_review" {
+		t.Fatalf("expected activity_class=legitimate to drop score 80->60 (needs_review), got %+v", legit)
+	}
 }
 
 func TestThreatIntelSettings_MasksKeysAndHotReloads(t *testing.T) {

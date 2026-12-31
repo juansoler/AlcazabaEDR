@@ -95,3 +95,26 @@ func TestIsBenignLocalSigmaException_DumpFalsePositives(t *testing.T) {
 		})
 	}
 }
+
+func TestShouldSkipLocalRuleByProfile(t *testing.T) {
+	t.Setenv("SENTINEL_SIGMA_PROFILE", "")
+	if !shouldSkipLocalRuleByProfile(&SigmaRule{Source: RuleSourceLocal, Level: "low", Status: "stable"}) {
+		t.Fatal("balanced profile should skip local low rules")
+	}
+	if !shouldSkipLocalRuleByProfile(&SigmaRule{Source: RuleSourceLocal, Level: "informational", Status: "stable"}) {
+		t.Fatal("balanced profile should skip local informational rules")
+	}
+	if !shouldSkipLocalRuleByProfile(&SigmaRule{Source: RuleSourceLocal, Level: "medium", Status: "experimental"}) {
+		t.Fatal("balanced profile should skip local experimental medium rules")
+	}
+	if shouldSkipLocalRuleByProfile(&SigmaRule{Source: RuleSourceLocal, Level: "high", Status: "experimental"}) {
+		t.Fatal("balanced profile must keep high rules")
+	}
+	if shouldSkipLocalRuleByProfile(&SigmaRule{Source: RuleSourceBuiltin, Level: "low", Status: "experimental"}) {
+		t.Fatal("balanced profile must never skip builtin rules")
+	}
+	t.Setenv("SENTINEL_SIGMA_PROFILE", "all")
+	if shouldSkipLocalRuleByProfile(&SigmaRule{Source: RuleSourceLocal, Level: "low", Status: "experimental"}) {
+		t.Fatal("all profile must evaluate every local rule")
+	}
+}

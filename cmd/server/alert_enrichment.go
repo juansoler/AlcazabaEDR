@@ -86,6 +86,7 @@ type AlertEnrichment struct {
 	RemotePort     int                      `json:"remote_port,omitempty"`
 	OriginalScore  int                      `json:"original_score,omitempty"`
 	AdjustedScore  int                      `json:"adjusted_score,omitempty"`
+	ActivityClass  string                   `json:"activity_class,omitempty"`
 	VerdictHint    string                   `json:"verdict_hint,omitempty"` // "likely_fp" | "needs_review" | "likely_tp"
 	Factors        []ContextScoreFactor     `json:"factors,omitempty"`
 	IPReputation   *enrichment.IPReputation `json:"ip_reputation,omitempty"`
@@ -448,6 +449,19 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 		})
 	}
 
+	// Pipeline classified the underlying event as legitimate activity and no
+	// strong compromise indicator corroborated it -> avoid auto-labeling likely_tp.
+	invalidSig := e.ProcessInspect != nil && e.ProcessInspect.SignedChecked && !e.ProcessInspect.SignedValid
+	if strings.EqualFold(e.ActivityClass, "legitimate") &&
+		!suspiciousCmd && !ipMalicious && !deletedExe && !stdioSocket && !invalidSig {
+		score -= 20
+		factors = append(factors, ContextScoreFactor{
+			Name:   "activity_class_legitimate",
+			Delta:  -20,
+			Detail: "El pipeline clasificó el evento base como actividad legítima sin indicadores corroborantes de compromiso",
+		})
+	}
+
 	if score < 0 {
 		score = 0
 	}
@@ -465,6 +479,24 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 	default:
 		e.VerdictHint = "needs_review"
 	}
+}
+
+// SetActivityClass records the pipeline's activity classification (e.g. "legitimate")
+// on the alert enrichment record and recomputes the adjusted triage score.
+func (s *AlertEnrichmentStore) SetActivityClass(alertID, cls string) {
+	cls = strings.TrimSpace(cls)
+	if alertID == "" || cls == "" {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.enrichments[alertID]
+	if !ok {
+		return
+	}
+	e.ActivityClass = cls
+	e.UpdatedAt = time.Now()
+	rescoreAlertEnrichment(e)
 }
 
 // queueAutoInspect dispatches a read-only inspect_pid action to a connected agent

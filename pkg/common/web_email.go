@@ -397,8 +397,12 @@ var protectedGlobalPlatformSuffixes = []string{
 	"whatsapp.net", "meta.com", "messenger.com", "threads.net", "twitter.com",
 	"x.com", "twimg.com", "tiktok.com", "reddit.com", "wikipedia.org",
 	"wikimedia.org", "telegram.org", "t.me",
-	// Cloud / Dev / Major SaaS
-	"cloudflare.com", "github.com", "githubusercontent.com", "gitlab.com",
+	// Cloud / Dev / Major SaaS / CDN / Analytics
+	"cloudflare.com", "amazonaws.com", "cloudfront.net", "azureedge.net",
+	"akamaiedge.net", "akamaihd.net", "fastly.net", "jsdelivr.net", "unpkg.com",
+	"yandex.ru", "yandex.net", "yastatic.net",
+	"sentry.io", "datadoghq.com", "segment.io", "hotjar.com", "hubspot.com",
+	"github.com", "githubusercontent.com", "gitlab.com",
 	"bitbucket.org", "npmjs.org", "pypi.org", "docker.com", "docker.io",
 	"paypal.com", "stripe.com", "adobe.com", "zoom.us", "slack.com",
 	"discord.com", "discordapp.com", "dropbox.com", "box.com",
@@ -480,7 +484,7 @@ func EvaluateURLHeuristics(rawURL string) (int, []string) {
 
 	pathLower := strings.ToLower(u.Path)
 	ext := filepath.Ext(pathLower)
-	if net.ParseIP(host) != nil && dangerousDownloadExts[ext] {
+	if ip := net.ParseIP(host); ip != nil && !ip.IsLoopback() && !ip.IsPrivate() && !ip.IsLinkLocalUnicast() && dangerousDownloadExts[ext] {
 		score += 50
 		reasons = append(reasons, "Descarga de ejecutable/script/archivo directamente desde IP literal")
 	}

@@ -530,7 +530,13 @@ func (s *SequenceCorrelator) checkUserWritableExecEgress(ev *NormalizedEvent, hi
 		if prev.Type != EventTypeProcess || prev.Process == nil || prev.Process.Path == "" {
 			continue
 		}
-		if userWritableDir(strings.ToLower(prev.Process.Path)) == "" {
+		lowerPath := strings.ToLower(prev.Process.Path)
+		if userWritableDir(lowerPath) == "" {
+			continue
+		}
+		// Skip ephemeral `go test` binaries compiled by the Go toolchain under Temp/go-build*.
+		if (strings.Contains(lowerPath, `\go-build`) && strings.HasSuffix(lowerPath, ".test.exe")) ||
+			(strings.Contains(lowerPath, "/go-build") && strings.HasSuffix(lowerPath, ".test")) {
 			continue
 		}
 		if !isDescendantOrSelfPID(hist, prev.Process.PID, ev.Network.PID) {
