@@ -138,6 +138,8 @@ else
   msg_info "Construyendo y arrancando stack AlcazabaEDR (puede tardar varios minutos)"
   docker compose up -d --build
 fi
+# Ensure the persistent /data volume is writable by the non-root sentinel user (uid 10001).
+docker compose exec -T -u root server chown -R 10001:10001 /data >/dev/null 2>&1 || true
 msg_ok "Stack AlcazabaEDR iniciado"
 
 if command -v motd_ssh >/dev/null 2>&1; then

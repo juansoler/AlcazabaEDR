@@ -40,6 +40,8 @@ function update_script() {
   else
     docker compose up -d --build
   fi
+  # Ensure the persistent /data volume is writable by the non-root sentinel user (uid 10001).
+  docker compose exec -T -u root server chown -R 10001:10001 /data >/dev/null 2>&1 || true
   msg_ok "Updated ${APP}"
   exit
 }
