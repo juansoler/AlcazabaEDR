@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -667,6 +668,100 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 				"alerts": resp,
 				"count":  len(resp),
 			})
+		})
+
+		api.GET("/alerts/export", func(c *gin.Context) {
+			ctx := c.Request.Context()
+			hostID := strings.TrimSpace(c.Query("host_id"))
+			severityFilter := strings.ToLower(strings.TrimSpace(c.Query("severity")))
+			statusFilter := strings.ToLower(strings.TrimSpace(c.Query("status")))
+			format := strings.ToLower(strings.TrimSpace(c.Query("format")))
+			if format == "" {
+				format = "json"
+			}
+
+			limit := 10000
+			if lStr := c.Query("limit"); lStr != "" {
+				if parsed, err := strconv.Atoi(lStr); err == nil && parsed > 0 {
+					if parsed > 50000 {
+						parsed = 50000
+					}
+					limit = parsed
+				}
+			}
+
+			alerts, err := chClient.GetRecentAlerts(ctx, hostID, limit)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
+
+			resp := make([]AlertResponse, 0, len(alerts))
+			for _, a := range alerts {
+				if severityFilter != "" && !strings.EqualFold(a.Severity, severityFilter) {
+					continue
+				}
+				if statusFilter != "" && !strings.EqualFold(a.Status, statusFilter) {
+					continue
+				}
+				r := toAlertResponse(a)
+				if server != nil && server.alertEnrichment != nil {
+					r.Enrichment = server.alertEnrichment.Get(a.AlertID)
+				}
+				resp = append(resp, r)
+			}
+
+			dateStamp := time.Now().UTC().Format("2006-01-02")
+			switch format {
+			case "csv":
+				c.Header("Content-Type", "text/csv; charset=utf-8")
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="sentinel-alerts-%s.csv"`, dateStamp))
+				w := csv.NewWriter(c.Writer)
+				_ = w.Write([]string{
+					"id", "timestamp", "severity", "status", "hostId", "ruleId", "ruleTitle",
+					"source", "engine", "detectionType", "score", "verdictHint",
+					"targetObject", "processName", "commandLine",
+				})
+				for _, a := range resp {
+					verdict := ""
+					if a.Enrichment != nil {
+						verdict = a.Enrichment.VerdictHint
+					}
+					_ = w.Write([]string{
+						a.ID,
+						time.UnixMilli(a.Timestamp).UTC().Format(time.RFC3339),
+						a.Severity,
+						a.Status,
+						a.HostID,
+						a.RuleID,
+						a.RuleTitle,
+						a.Source,
+						a.Engine,
+						a.DetectionType,
+						strconv.Itoa(a.Score),
+						verdict,
+						alertEventDataString(a.EventData, "target_object", "targetObject"),
+						alertEventDataString(a.EventData, "process_name", "processName", "image", "name"),
+						alertEventDataString(a.EventData, "command_line", "commandLine"),
+					})
+				}
+				w.Flush()
+
+			case "summary":
+				c.Header("Content-Type", "application/json; charset=utf-8")
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="sentinel-alerts-summary-%s.json"`, dateStamp))
+				c.JSON(http.StatusOK, buildAlertsExportSummary(resp))
+
+			default:
+				c.Header("Content-Type", "application/json; charset=utf-8")
+				c.Header("Content-Disposition", fmt.Sprintf(`attachment; filename="sentinel-alerts-%s.json"`, dateStamp))
+				c.JSON(http.StatusOK, gin.H{
+					"exported_at": time.Now().UTC().Format(time.RFC3339),
+					"count":       len(resp),
+					"limit":       limit,
+					"alerts":      resp,
+				})
+			}
 		})
 
 		registerIncidentRoutes(api, chClient)

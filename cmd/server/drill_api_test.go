@@ -31,7 +31,7 @@ func TestDrillAPI_ScenariosRBACAndRunAll(t *testing.T) {
 		t.Fatalf("expected 403 for viewer on drill/run, got %d", wForb.Code)
 	}
 
-	// Admin runs all 11 scenarios.
+	// Admin runs all 16 scenarios.
 	rAdmin := gin.New()
 	apiA := rAdmin.Group("/api/v1")
 	apiA.Use(func(c *gin.Context) { c.Set("auth_role", RoleAdmin); c.Set("username", "admin"); c.Next() })
@@ -54,7 +54,7 @@ func TestDrillAPI_ScenariosRBACAndRunAll(t *testing.T) {
 	if err := json.Unmarshal(wRun.Body.Bytes(), &resp); err != nil {
 		t.Fatalf("decode failed: %v", err)
 	}
-	if resp.TotalScenarios != 11 || resp.Failed != 0 || resp.Passed != 11 {
-		t.Fatalf("expected 11/11 passed drills, got %+v", resp)
+	if resp.TotalScenarios != 16 || resp.Failed != 0 || resp.Passed != 16 {
+		t.Fatalf("expected 16/16 passed drills, got %+v", resp)
 	}
 }

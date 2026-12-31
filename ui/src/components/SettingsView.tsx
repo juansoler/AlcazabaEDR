@@ -1,8 +1,10 @@
+import { useState } from 'react';
 import {
   Info, RefreshCw, Download, ShieldAlert, ShieldCheck, Database, FileCheck2, KeyRound, CheckCircle2, XCircle, Eye
 } from 'lucide-react';
 import { ThreatIntelSettingsPanel } from '@/components/ThreatIntelSettingsPanel';
 import { EndpointPasswordPanel } from '@/components/EndpointPasswordPanel';
+import { API_URL, getAuthToken } from '@/lib/api';
 import type { Alert, DashboardStats, PreventionMode, SystemStatus } from '@/lib/types';
 
 export function SettingsView({
@@ -20,7 +22,50 @@ export function SettingsView({
   onUpdatePreventionMode?: (mode: PreventionMode) => void;
   actionInProgress?: string | null;
 }) {
-  const exportAlertsJSON = () => {
+  const [exporting, setExporting] = useState<string | null>(null);
+  const [exportError, setExportError] = useState<string | null>(null);
+
+  const downloadFromServer = async (format: 'json' | 'csv' | 'summary') => {
+    setExporting(format);
+    setExportError(null);
+    const date = new Date().toISOString().slice(0, 10);
+    const filename =
+      format === 'summary'
+        ? `sentinel-alerts-summary-${date}.json`
+        : `sentinel-alerts-${date}.${format}`;
+    try {
+      const token = getAuthToken();
+      const headers: Record<string, string> = {};
+      if (token) {
+        headers['Authorization'] = `Bearer ${token}`;
+      }
+      const res = await fetch(`${API_URL}/alerts/export?format=${format}&limit=50000`, {
+        headers,
+      });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      a.click();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      if (format === 'summary') {
+        setExportError(`No se pudo exportar el resumen desde el servidor: ${err instanceof Error ? err.message : String(err)}`);
+      } else if (format === 'json') {
+        exportAlertsJSONFallback();
+      } else {
+        exportAlertsCSVFallback();
+      }
+    } finally {
+      setExporting(null);
+    }
+  };
+
+  const exportAlertsJSONFallback = () => {
     const blob = new Blob([JSON.stringify(alerts, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -30,7 +75,7 @@ export function SettingsView({
     URL.revokeObjectURL(url);
   };
 
-  const exportAlertsCSV = () => {
+  const exportAlertsCSVFallback = () => {
     const header = ['id', 'timestamp', 'severity', 'status', 'hostId', 'ruleId', 'ruleTitle', 'source', 'score'].join(',');
     const rows = alerts.map(a =>
       [
@@ -265,19 +310,32 @@ export function SettingsView({
           </div>
           <div className="space-y-2.5">
             <button
-              onClick={exportAlertsJSON}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-slate-800 border border-slate-600 rounded-lg hover:bg-slate-700 transition-colors text-sm"
+              onClick={() => downloadFromServer('summary')}
+              disabled={exporting !== null}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-cyan-500/15 border border-cyan-500/40 text-cyan-200 rounded-lg hover:bg-cyan-500/25 transition-colors text-sm disabled:opacity-50"
             >
               <Download className="w-4 h-4" />
-              Exportar Alertas (JSON)
+              {exporting === 'summary' ? 'Generando resumen...' : 'Exportar Resumen de Triaje (JSON)'}
             </button>
             <button
-              onClick={exportAlertsCSV}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-slate-800 border border-slate-600 rounded-lg hover:bg-slate-700 transition-colors text-sm"
+              onClick={() => downloadFromServer('json')}
+              disabled={exporting !== null}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-slate-800 border border-slate-600 rounded-lg hover:bg-slate-700 transition-colors text-sm disabled:opacity-50"
             >
               <Download className="w-4 h-4" />
-              Exportar Alertas (CSV)
+              {exporting === 'json' ? 'Exportando...' : 'Exportar Todas las Alertas (JSON)'}
             </button>
+            <button
+              onClick={() => downloadFromServer('csv')}
+              disabled={exporting !== null}
+              className="w-full flex items-center justify-center gap-2 px-4 py-2 bg-slate-800 border border-slate-600 rounded-lg hover:bg-slate-700 transition-colors text-sm disabled:opacity-50"
+            >
+              <Download className="w-4 h-4" />
+              {exporting === 'csv' ? 'Exportando...' : 'Exportar Todas las Alertas (CSV)'}
+            </button>
+            {exportError && (
+              <p className="text-xs text-red-400">{exportError}</p>
+            )}
           </div>
         </div>
       </div>
