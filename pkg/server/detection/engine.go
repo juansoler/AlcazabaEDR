@@ -522,7 +522,7 @@ func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
 	if h == nil || !strings.HasPrefix(h.ProcessName, "reg:") {
 		return nil
 	}
-	parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "reg:"), "|", 3)
+	parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "reg:"), "|", 4)
 	op := strings.TrimSpace(parts[0])
 	if op == "" {
 		op = "set"
@@ -538,21 +538,35 @@ func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
 	if len(parts) >= 3 {
 		details = strings.TrimSpace(parts[2])
 	}
+	processName := ""
+	if len(parts) >= 4 {
+		processName = strings.TrimSpace(parts[3])
+	}
+
+	desc := fmt.Sprintf("High-signal registry key %q was %s on host %q.", h.FilePath, op, event.HostId)
+	if processName != "" {
+		desc = fmt.Sprintf("High-signal registry key %q was %s by %q (PID %d) on host %q.", h.FilePath, op, processName, h.Pid, event.HostId)
+	}
+	eventData := map[string]interface{}{
+		"target_object": h.FilePath,
+		"operation":     op,
+		"details":       details,
+		"pid":           h.Pid,
+	}
+	if processName != "" {
+		eventData["process_name"] = processName
+	}
+
 	return []Alert{{
-		ID:          fmt.Sprintf("reg_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
-		RuleID:      "registry/" + op,
-		RuleTitle:   fmt.Sprintf("Registry Persistence Modification (%s)", op),
-		Severity:    sev,
-		Description: fmt.Sprintf("High-signal registry key %q was %s on host %q.", h.FilePath, op, event.HostId),
-		HostID:      event.HostId,
-		EventID:     event.EventId,
-		Timestamp:   time.Now(),
-		EventData: map[string]interface{}{
-			"target_object": h.FilePath,
-			"operation":     op,
-			"details":       details,
-			"pid":           h.Pid,
-		},
+		ID:              fmt.Sprintf("reg_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
+		RuleID:          "registry/" + op,
+		RuleTitle:       fmt.Sprintf("Registry Persistence Modification (%s)", op),
+		Severity:        sev,
+		Description:     desc,
+		HostID:          event.HostId,
+		EventID:         event.EventId,
+		Timestamp:       time.Now(),
+		EventData:       eventData,
 		Category:        "registry",
 		Tags:            []string{"registry", "persistence", "attack.persistence", "attack.defense_evasion", "attack.t1112"},
 		Status:          "new",

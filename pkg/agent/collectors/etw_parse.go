@@ -356,7 +356,9 @@ func joinRegistryPath(base, rel string) string {
 		strings.HasPrefix(upperRel, `HKLM\`) ||
 		strings.HasPrefix(upperRel, `HKU\`) ||
 		strings.HasPrefix(upperRel, `HKCU\`) ||
-		strings.HasPrefix(upperRel, `HKCR\`) {
+		strings.HasPrefix(upperRel, `HKCR\`) ||
+		strings.HasPrefix(upperRel, `SOFTWARE\`) ||
+		strings.HasPrefix(upperRel, `SYSTEM\`) {
 		return collapseDuplicateRegistryPrefix(relTrim)
 	}
 	switch {

@@ -945,13 +945,16 @@ func (d *DetectionEngine) eventToMap(event *pb.Event) map[string]interface{} {
 		data["process_name"] = h.ProcessName
 		data["pid"] = h.Pid
 		if strings.HasPrefix(h.ProcessName, "reg:") {
-			parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "reg:"), "|", 3)
+			parts := strings.SplitN(strings.TrimPrefix(h.ProcessName, "reg:"), "|", 4)
 			data["target_object"] = h.FilePath
 			if len(parts) >= 1 {
 				data["event_type"] = parts[0]
 			}
 			if len(parts) >= 3 {
 				data["details"] = parts[2]
+			}
+			if len(parts) >= 4 && strings.TrimSpace(parts[3]) != "" {
+				data["process_name"] = strings.TrimSpace(parts[3])
 			}
 		} else if meta, ok := pb.DecodeFileDropMetadata(h.ProcessName); ok {
 			data["process_name"] = meta.CreatorImage

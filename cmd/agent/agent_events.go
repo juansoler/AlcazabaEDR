@@ -285,6 +285,14 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 		if len(details) > 256 {
 			details = details[:256]
 		}
+		procName := strings.ReplaceAll(strings.TrimSpace(d.ProcessName), "|", " ")
+		if len(procName) > 256 {
+			procName = procName[:256]
+		}
+		procField := fmt.Sprintf("reg:%s|%s|%s", d.Operation, d.Severity, details)
+		if procName != "" {
+			procField += "|" + procName
+		}
 		return &pb.Event{
 			EventId:   eventID("reg"),
 			HostId:    hostID,
@@ -292,7 +300,7 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			Timestamp: now,
 			EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
 				FilePath:    d.TargetObject,
-				ProcessName: fmt.Sprintf("reg:%s|%s|%s", d.Operation, d.Severity, details),
+				ProcessName: procField,
 				Pid:         int32(d.PID),
 				Timestamp:   d.Timestamp,
 			}},
