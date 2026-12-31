@@ -2,8 +2,10 @@ package collectors
 
 import (
 	"encoding/binary"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf16"
 )
 
@@ -58,9 +60,21 @@ func ParseKernelRegistryUserData(buf []byte) (string, bool) {
 	return "", false
 }
 
+// regCreatedNewKey is Windows NT's REG_CREATED_NEW_KEY disposition value for
+// NtCreateKey / Microsoft-Windows-Kernel-Registry Event ID 1 (CreateKey).
+// Value 2 (REG_OPENED_EXISTING_KEY) means the key already existed.
+const regCreatedNewKey uint32 = 1
+
 // ClassifyRegistryPersistencePath returns whether a registry path is a
 // high-signal persistence or defense-evasion location, along with its severity.
 func ClassifyRegistryPersistencePath(path string) (bool, string) {
+	return ShouldEmitRegistryEvent("", path)
+}
+
+// ShouldEmitRegistryEvent classifies a registry operation and path, filtering
+// out high-volume internal Windows service state/counter keys while keeping
+// real persistence and defense-evasion locations.
+func ShouldEmitRegistryEvent(op, path string) (bool, string) {
 	norm := strings.ToLower(strings.TrimSpace(path))
 	if norm == "" {
 		return false, ""
@@ -86,7 +100,6 @@ func ClassifyRegistryPersistencePath(path string) (bool, string) {
 		`\currentversion\runservices`,
 		`\winlogon`,
 		`\safeboot\`,
-		`\services\`,
 	}
 	for _, m := range highMarkers {
 		if strings.Contains(norm, m) {
@@ -94,7 +107,107 @@ func ClassifyRegistryPersistencePath(path string) (bool, string) {
 		}
 	}
 
+	if idx := strings.Index(norm, `\services\`); idx >= 0 {
+		return classifyServiceRegistryPath(op, norm[idx+len(`\services\`):])
+	}
+
 	return false, ""
+}
+
+func classifyServiceRegistryPath(op, rest string) (bool, string) {
+	rest = strings.Trim(rest, `\`)
+	if rest == "" {
+		return false, ""
+	}
+
+	// Exclude noisy internal Windows service state/counter subtrees.
+	if rest == `sharedaccess\epoch` || strings.HasPrefix(rest, `sharedaccess\epoch\`) {
+		return false, ""
+	}
+	for _, noise := range []string{`\performance`, `\counters`, `\statistics`, `\state`, `\enum`, `\wmi`} {
+		if strings.HasSuffix(rest, noise) || strings.Contains(rest, noise+`\`) {
+			return false, ""
+		}
+	}
+
+	// Firewall policy changes under SharedAccess are security-relevant.
+	if strings.Contains(rest, `\parameters\firewallpolicy\`) || strings.HasSuffix(rest, `\parameters\firewallpolicy`) {
+		return true, "high"
+	}
+
+	// Classic service persistence / hijacking values.
+	for _, value := range []string{`\imagepath`, `\servicedll`, `\start`, `\type`, `\failurecommand`, `\errorcontrol`, `\objectname`} {
+		if strings.HasSuffix(rest, value) {
+			return true, "high"
+		}
+	}
+
+	// Direct creation of a new service key: Services\<ServiceName>.
+	if strings.EqualFold(strings.TrimSpace(op), "create") && !strings.Contains(rest, `\`) {
+		return true, "high"
+	}
+
+	return false, ""
+}
+
+// RegistryEventDeduper suppresses repeated identical registry events from the
+// same PID within a cooldown window so noisy processes cannot flood the server.
+type RegistryEventDeduper struct {
+	mu         sync.Mutex
+	window     time.Duration
+	maxEntries int
+	seen       map[string]time.Time
+}
+
+// NewRegistryEventDeduper creates a bounded deduplication cache.
+func NewRegistryEventDeduper(window time.Duration, maxEntries int) *RegistryEventDeduper {
+	if window <= 0 {
+		window = 60 * time.Second
+	}
+	if maxEntries <= 0 {
+		maxEntries = 4096
+	}
+	return &RegistryEventDeduper{
+		window:     window,
+		maxEntries: maxEntries,
+		seen:       make(map[string]time.Time, min(maxEntries, 256)),
+	}
+}
+
+// Allow reports whether (op, pid, targetPath) should be emitted at now.
+func (d *RegistryEventDeduper) Allow(op string, pid int, targetPath string, now time.Time) bool {
+	if d == nil {
+		return true
+	}
+	key := strings.ToLower(op) + "|" + strconv.Itoa(pid) + "|" + strings.ToLower(targetPath)
+
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	if last, ok := d.seen[key]; ok && now.Sub(last) < d.window {
+		return false
+	}
+	if len(d.seen) >= d.maxEntries {
+		for k, ts := range d.seen {
+			if now.Sub(ts) >= d.window {
+				delete(d.seen, k)
+			}
+		}
+		if len(d.seen) >= d.maxEntries {
+			// Still full within the active window: clear half arbitrarily to stay bounded.
+			target := d.maxEntries / 2
+			removed := 0
+			for k := range d.seen {
+				delete(d.seen, k)
+				removed++
+				if removed >= target {
+					break
+				}
+			}
+		}
+	}
+	d.seen[key] = now
+	return true
 }
 
 func decodeUTF16LEPrefix(buf []byte) string {
@@ -246,9 +359,10 @@ func joinRegistryPath(base, rel string) string {
 }
 
 // ParseKernelRegistryEvent parses Microsoft-Windows-Kernel-Registry events:
-//   - ID 1 (CreateKey) / ID 2 (OpenKey): updates tracker; only ID 1 emits "create"
-//   - ID 5 (SetValueKey): resolves KeyObject via tracker and appends ValueName
-//   - ID 6 (DeleteValueKey): resolves KeyObject via tracker and appends ValueName
+//   - ID 1 (CreateKey) / ID 2 (OpenKey): updates tracker on success; only ID 1
+//     with STATUS_SUCCESS (0) and REG_CREATED_NEW_KEY (1) emits "create"
+//   - ID 5 (SetValueKey): resolves KeyObject via tracker and appends ValueName (STATUS_SUCCESS only)
+//   - ID 6 (DeleteValueKey): resolves KeyObject via tracker and appends ValueName (STATUS_SUCCESS only)
 //   - ID 7 (CloseKey): removes KeyObject from tracker
 func ParseKernelRegistryEvent(eventID uint16, ptrSize int, buf []byte, tracker *RegistryKeyTracker) (op, targetPath string, emit bool) {
 	if ptrSize != 4 && ptrSize != 8 {
@@ -258,10 +372,11 @@ func ParseKernelRegistryEvent(eventID uint16, ptrSize int, buf []byte, tracker *
 	case 1, 2: // CreateKey / OpenKey
 		baseObj, ok1 := readPtrUint64(buf, 0, ptrSize)
 		keyObj, ok2 := readPtrUint64(buf, ptrSize, ptrSize)
-		if !ok1 || !ok2 {
+		if !ok1 || !ok2 || len(buf) < ptrSize*2+8 {
 			return "", "", false
 		}
-		// Status(4) + Disposition(4)
+		status := binary.LittleEndian.Uint32(buf[ptrSize*2 : ptrSize*2+4])
+		disposition := binary.LittleEndian.Uint32(buf[ptrSize*2+4 : ptrSize*2+8])
 		off := ptrSize*2 + 8
 		baseName, next := readUTF16LEStringWithLen(buf, off)
 		relName, _ := readUTF16LEStringWithLen(buf, next)
@@ -276,17 +391,20 @@ func ParseKernelRegistryEvent(eventID uint16, ptrSize int, buf []byte, tracker *
 				full = scanned
 			}
 		}
-		if keyObj != 0 && full != "" && tracker != nil {
+		if status == 0 && keyObj != 0 && full != "" && tracker != nil {
 			tracker.Set(keyObj, full)
 		}
-		if eventID == 1 && full != "" {
+		if eventID == 1 && status == 0 && disposition == regCreatedNewKey && full != "" {
 			return "create", full, true
 		}
 		return "", "", false
 
 	case 5: // SetValueKey: KeyObject(ptr), Status(4), Type(4), DataSize(4), ValueName(UTF16Z)
 		keyObj, ok := readPtrUint64(buf, 0, ptrSize)
-		if !ok {
+		if !ok || len(buf) < ptrSize+12 {
+			return "", "", false
+		}
+		if status := binary.LittleEndian.Uint32(buf[ptrSize : ptrSize+4]); status != 0 {
 			return "", "", false
 		}
 		valName, _ := readUTF16LEStringWithLen(buf, ptrSize+12)
@@ -300,7 +418,10 @@ func ParseKernelRegistryEvent(eventID uint16, ptrSize int, buf []byte, tracker *
 
 	case 6: // DeleteValueKey: KeyObject(ptr), Status(4), ValueName(UTF16Z)
 		keyObj, ok := readPtrUint64(buf, 0, ptrSize)
-		if !ok {
+		if !ok || len(buf) < ptrSize+4 {
+			return "", "", false
+		}
+		if status := binary.LittleEndian.Uint32(buf[ptrSize : ptrSize+4]); status != 0 {
 			return "", "", false
 		}
 		valName, _ := readUTF16LEStringWithLen(buf, ptrSize+4)

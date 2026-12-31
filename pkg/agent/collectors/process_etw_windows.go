@@ -275,14 +275,15 @@ var (
 )
 
 type etwSink struct {
-	collector *ProcessCollector
-	ctx       context.Context
-	eventCh   chan<- interface{}
-	workCh    chan etwRawEvent
-	regKeys   *RegistryKeyTracker
-	received  atomic.Uint64
-	dropped   atomic.Uint64
-	exited    atomic.Bool
+	collector  *ProcessCollector
+	ctx        context.Context
+	eventCh    chan<- interface{}
+	workCh     chan etwRawEvent
+	regKeys    *RegistryKeyTracker
+	regDeduper *RegistryEventDeduper
+	received   atomic.Uint64
+	dropped    atomic.Uint64
+	exited     atomic.Bool
 }
 
 func (s *etwSink) runWorker(ctx context.Context) {
@@ -437,11 +438,15 @@ func (s *etwSink) handleRegistryEvent(ev etwRawEvent) {
 	if !emit {
 		return
 	}
-	interesting, sev := ClassifyRegistryPersistencePath(targetPath)
+	interesting, sev := ShouldEmitRegistryEvent(op, targetPath)
 	if !interesting {
 		return
 	}
 	pid := int(ev.processID)
+	now := time.Now()
+	if s.regDeduper != nil && !s.regDeduper.Allow(op, pid, targetPath, now) {
+		return
+	}
 	procName, _, _ := s.collector.LookupProcess(pid)
 	select {
 	case s.eventCh <- &RegistryData{
@@ -450,7 +455,7 @@ func (s *etwSink) handleRegistryEvent(ev etwRawEvent) {
 		PID:          pid,
 		ProcessName:  procName,
 		Severity:     sev,
-		Timestamp:    time.Now().Unix(),
+		Timestamp:    now.Unix(),
 	}:
 	default:
 	}
@@ -538,11 +543,12 @@ func openKernelProcessETW(c *ProcessCollector, ctx context.Context, eventCh chan
 	}
 
 	sink := &etwSink{
-		collector: c,
-		ctx:       ctx,
-		eventCh:   eventCh,
-		workCh:    make(chan etwRawEvent, 512),
-		regKeys:   NewRegistryKeyTracker(4096),
+		collector:  c,
+		ctx:        ctx,
+		eventCh:    eventCh,
+		workCh:     make(chan etwRawEvent, 512),
+		regKeys:    NewRegistryKeyTracker(4096),
+		regDeduper: NewRegistryEventDeduper(60*time.Second, 4096),
 	}
 	etwActiveMu.Lock()
 	etwActiveSink = sink

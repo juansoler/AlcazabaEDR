@@ -3,6 +3,7 @@ package collectors
 import (
 	"encoding/binary"
 	"testing"
+	"time"
 	"unicode/utf16"
 )
 
@@ -194,5 +195,168 @@ func TestRegistryKeyTracker_OpenSetDeleteClose(t *testing.T) {
 	}
 	if _, _, emit := ParseKernelRegistryEvent(5, 8, setBuf, tracker); emit {
 		t.Fatal("SetValueKey after CloseKey should not resolve stale handle")
+	}
+}
+
+func TestParseKernelRegistryEvent_StatusAndDisposition(t *testing.T) {
+	tracker := NewRegistryKeyTracker(16)
+	const existingObj uint64 = 0xffffc18000000010
+	const newObj uint64 = 0xffffc18000000020
+	const deniedObj uint64 = 0xffffc18000000030
+	keyPath := `\REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EvilSvc`
+
+	makeCreate := func(obj uint64, status, disposition uint32) []byte {
+		buf := make([]byte, 24)
+		binary.LittleEndian.PutUint64(buf[0:8], 0)
+		binary.LittleEndian.PutUint64(buf[8:16], obj)
+		binary.LittleEndian.PutUint32(buf[16:20], status)
+		binary.LittleEndian.PutUint32(buf[20:24], disposition)
+		buf = append(buf, encodeUTF16LE(keyPath)...)
+		buf = append(buf, encodeUTF16LE("")...)
+		return buf
+	}
+
+	// Disposition = 2 (REG_OPENED_EXISTING_KEY): must NOT emit, but MUST track handle.
+	if _, _, emit := ParseKernelRegistryEvent(1, 8, makeCreate(existingObj, 0, 2), tracker); emit {
+		t.Fatal("CreateKey with REG_OPENED_EXISTING_KEY must not emit")
+	}
+	if got, ok := tracker.Get(existingObj); !ok || got != keyPath {
+		t.Fatalf("expected existingObj to be tracked, got (%q, %v)", got, ok)
+	}
+
+	// Status != 0 (ACCESS_DENIED): must NOT emit and must NOT track.
+	if _, _, emit := ParseKernelRegistryEvent(1, 8, makeCreate(deniedObj, 0xC0000022, 1), tracker); emit {
+		t.Fatal("CreateKey with non-zero Status must not emit")
+	}
+	if _, ok := tracker.Get(deniedObj); ok {
+		t.Fatal("failed CreateKey must not be tracked")
+	}
+
+	// Status = 0, Disposition = 1 (REG_CREATED_NEW_KEY): MUST emit.
+	op, target, emit := ParseKernelRegistryEvent(1, 8, makeCreate(newObj, 0, 1), tracker)
+	if !emit || op != "create" || target != keyPath {
+		t.Fatalf("CreateKey(new) got (%q, %q, %v), want (create, %q, true)", op, target, emit, keyPath)
+	}
+
+	// SetValueKey with non-zero Status must NOT emit.
+	setDenied := make([]byte, 20)
+	binary.LittleEndian.PutUint64(setDenied[0:8], newObj)
+	binary.LittleEndian.PutUint32(setDenied[8:12], 0xC0000022)
+	setDenied = append(setDenied, encodeUTF16LE("ImagePath")...)
+	if _, _, emit := ParseKernelRegistryEvent(5, 8, setDenied, tracker); emit {
+		t.Fatal("SetValueKey with non-zero Status must not emit")
+	}
+
+	// DeleteValueKey with non-zero Status must NOT emit.
+	delDenied := make([]byte, 12)
+	binary.LittleEndian.PutUint64(delDenied[0:8], newObj)
+	binary.LittleEndian.PutUint32(delDenied[8:12], 0xC0000022)
+	delDenied = append(delDenied, encodeUTF16LE("ImagePath")...)
+	if _, _, emit := ParseKernelRegistryEvent(6, 8, delDenied, tracker); emit {
+		t.Fatal("DeleteValueKey with non-zero Status must not emit")
+	}
+}
+
+func TestShouldEmitRegistryEvent_FiltersServiceNoise(t *testing.T) {
+	tests := []struct {
+		name    string
+		op      string
+		path    string
+		want    bool
+		wantSev string
+	}{
+		{
+			name: "SharedAccess Epoch noise ignored",
+			op:   "create",
+			path: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SharedAccess\Epoch`,
+			want: false,
+		},
+		{
+			name: "SharedAccess Epoch set ignored",
+			op:   "set",
+			path: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SharedAccess\Epoch\Epoch`,
+			want: false,
+		},
+		{
+			name: "Service Performance counter ignored",
+			op:   "set",
+			path: `REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\Tcpip\Performance\Last Counter`,
+			want: false,
+		},
+		{
+			name: "Service State key ignored",
+			op:   "set",
+			path: `REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\EventLog\State\Status`,
+			want: false,
+		},
+		{
+			name:    "Firewall policy change kept",
+			op:      "set",
+			path:    `REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile\EnableFirewall`,
+			want:    true,
+			wantSev: "high",
+		},
+		{
+			name:    "Service ImagePath modification kept",
+			op:      "set",
+			path:    `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EvilSvc\ImagePath`,
+			want:    true,
+			wantSev: "high",
+		},
+		{
+			name:    "ServiceDll modification kept",
+			op:      "set",
+			path:    `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EvilSvc\Parameters\ServiceDll`,
+			want:    true,
+			wantSev: "high",
+		},
+		{
+			name:    "Direct new service creation kept",
+			op:      "create",
+			path:    `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EvilSvc`,
+			want:    true,
+			wantSev: "high",
+		},
+		{
+			name: "Random nested service subkey create ignored",
+			op:   "create",
+			path: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\WinDefend\Arbitrary\Subkey`,
+			want: false,
+		},
+		{
+			name:    "IFEO remains critical",
+			op:      "set",
+			path:    `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\sethc.exe\Debugger`,
+			want:    true,
+			wantSev: "critical",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, sev := ShouldEmitRegistryEvent(tt.op, tt.path)
+			if got != tt.want || sev != tt.wantSev {
+				t.Fatalf("ShouldEmitRegistryEvent(%q, %q) = (%v, %q), want (%v, %q)", tt.op, tt.path, got, sev, tt.want, tt.wantSev)
+			}
+		})
+	}
+}
+
+func TestRegistryEventDeduper(t *testing.T) {
+	d := NewRegistryEventDeduper(60*time.Second, 2)
+	base := time.Unix(1000, 0)
+	path := `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\EvilSvc\ImagePath`
+
+	if !d.Allow("set", 1234, path, base) {
+		t.Fatal("first event should be allowed")
+	}
+	if d.Allow("set", 1234, path, base.Add(10*time.Second)) {
+		t.Fatal("duplicate event within window should be suppressed")
+	}
+	if !d.Allow("delete", 1234, path, base.Add(10*time.Second)) {
+		t.Fatal("different operation should be allowed")
+	}
+	if !d.Allow("set", 1234, path, base.Add(61*time.Second)) {
+		t.Fatal("event after cooldown window should be allowed")
 	}
 }
