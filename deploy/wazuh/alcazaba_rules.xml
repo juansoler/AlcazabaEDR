@@ -1,0 +1,86 @@
+<!--
+  AlcazabaEDR custom rules for Wazuh (IDs 100500-100599, group alcazaba_edr).
+  IMPORTANT: This exact ID range and group are automatically ignored on
+  AlcazabaEDR ingestion to guarantee zero feedback loops.
+  Install in: /var/ossec/etc/rules/alcazaba_rules.xml
+-->
+<group name="alcazaba_edr,">
+
+  <rule id="100500" level="3">
+    <decoded_as>json</decoded_as>
+    <field name="integration">^alcazaba_edr$</field>
+    <description>AlcazabaEDR event received: $(rule_title)</description>
+    <options>no_full_log</options>
+  </rule>
+
+  <rule id="100501" level="5">
+    <if_sid>100500</if_sid>
+    <field name="severity">^medium$</field>
+    <description>AlcazabaEDR [MEDIUM]: $(rule_title) on $(host_id)</description>
+  </rule>
+
+  <rule id="100502" level="10">
+    <if_sid>100500</if_sid>
+    <field name="severity">^high$</field>
+    <description>AlcazabaEDR [HIGH]: $(rule_title) on $(host_id)</description>
+  </rule>
+
+  <rule id="100503" level="13">
+    <if_sid>100500</if_sid>
+    <field name="severity">^critical$</field>
+    <description>AlcazabaEDR [CRITICAL]: $(rule_title) on $(host_id)</description>
+  </rule>
+
+  <rule id="100510" level="12">
+    <if_sid>100500</if_sid>
+    <field name="detection_method">^yara$</field>
+    <description>AlcazabaEDR YARA detection: $(rule_title) on $(host_id)</description>
+    <group>malware,yara,</group>
+  </rule>
+
+  <rule id="100511" level="8">
+    <if_sid>100500</if_sid>
+    <field name="detection_method">^sigma$</field>
+    <description>AlcazabaEDR Sigma detection: $(rule_title) on $(host_id)</description>
+    <group>sigma,</group>
+  </rule>
+
+  <rule id="100512" level="8">
+    <if_sid>100500</if_sid>
+    <field name="detection_method">^ueba$</field>
+    <description>AlcazabaEDR UEBA behavioral anomaly: $(rule_title) on $(host_id)</description>
+    <group>ueba,</group>
+  </rule>
+
+  <rule id="100513" level="14">
+    <if_sid>100500</if_sid>
+    <field name="rule_id">ransom|behavior/canary_hit|behavior/entropy_burst</field>
+    <description>AlcazabaEDR RANSOMWARE detection: $(rule_title) on $(host_id)</description>
+    <mitre>
+      <id>T1486</id>
+    </mitre>
+    <group>ransomware,</group>
+  </rule>
+
+  <rule id="100514" level="10">
+    <if_sid>100500</if_sid>
+    <field name="detection_method">^ioc$|^file_reputation$|^threat_intel$</field>
+    <description>AlcazabaEDR Threat Intelligence / IOC match: $(rule_title) ($(ioc_value)) on $(host_id)</description>
+    <group>threat_intel,</group>
+  </rule>
+
+  <rule id="100520" level="12">
+    <if_sid>100500</if_sid>
+    <field name="event_kind">^incident$</field>
+    <description>AlcazabaEDR + Wazuh Correlated Incident: $(rule_title) on $(host_id)</description>
+    <group>xdr_correlation,</group>
+  </rule>
+
+  <rule id="100530" level="5">
+    <if_sid>100500</if_sid>
+    <field name="event_kind">^response_action$</field>
+    <description>AlcazabaEDR Coordinated Response Audit: $(rule_title) on $(host_id)</description>
+    <group>active_response_audit,</group>
+  </rule>
+
+</group>

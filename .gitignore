@@ -71,7 +71,8 @@ build/
 /attack_simulator
 
 # Agent binaries served by the deploy API (built locally or by CI)
-deploy/
+deploy/*
+!deploy/wazuh/
 third_party/yarax/
 
 # Node.js

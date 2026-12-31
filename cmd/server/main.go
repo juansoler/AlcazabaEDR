@@ -39,6 +39,7 @@ import (
 	"sentinel/pkg/server/storage"
 	"sentinel/pkg/server/storage/postgres"
 	"sentinel/pkg/server/vpatch"
+	"sentinel/pkg/server/wazuh"
 )
 
 func loadServerTLSConfig(certsDir string) (*tls.Config, error) {
@@ -361,6 +362,16 @@ func main() {
 		}
 		if server.predictiveServer != nil {
 			server.predictiveServer.IngestAlert(alert)
+		}
+		if server.wazuhManager != nil {
+			var hostname, hostIP string
+			server.agentsMu.RLock()
+			if ag, ok := server.agents[alert.HostID]; ok && ag != nil {
+				hostname = ag.Hostname
+				hostIP = ag.IP
+			}
+			server.agentsMu.RUnlock()
+			server.wazuhManager.HandleAlcazabaAlert(alert, hostname, hostIP)
 		}
 		autoContained := responseServer.EvaluateAutoPrevention(alert)
 		if notifier != nil && (strings.EqualFold(alert.Severity, "high") || strings.EqualFold(alert.Severity, "critical")) {
@@ -901,6 +912,23 @@ func main() {
 	userMgr := NewUserManager(startupCtx, pgClient, "data")
 	server.userManager = userMgr
 
+	var wazuhSettingsStore wazuh.SettingsStore
+	if pgClient != nil {
+		wazuhSettingsStore = pgClient
+	}
+	wazuhMgr := wazuh.NewManager(startupCtx, wazuhSettingsStore, "data", apiKey, func() []wazuh.EndpointRef {
+		server.agentsMu.RLock()
+		defer server.agentsMu.RUnlock()
+		refs := make([]wazuh.EndpointRef, 0, len(server.agents))
+		for _, a := range server.agents {
+			refs = append(refs, wazuh.EndpointRef{HostID: a.HostID, Hostname: a.Hostname, IP: a.IP})
+		}
+		return refs
+	})
+	wazuhMgr.Start()
+	server.wazuhManager = wazuhMgr
+	log.Println("Wazuh integration manager initialized (bidirectional SIEM/XDR 4.x & 5.x)")
+
 	server.onStreamConnected = func(hostID string) {
 		fleetServer.DispatchQueuedJobsForHost(hostID)
 		maintenanceServer.SyncHost(hostID)
@@ -920,6 +948,7 @@ func main() {
 		emailQuarantineCount:  protectionServer.EmailQuarantineCount,
 		vpatchMgr:             vpatchMgr,
 		kevClient:             kevClient,
+		wazuhManager:          wazuhMgr,
 		endpointAuth:          endpointAuthMgr,
 		threatIntelCfg:        threatIntelCfg,
 		smtpEnabled:           notifier != nil,
@@ -981,6 +1010,7 @@ func main() {
 	stopWriter()
 	<-eventWriter.Done()
 	// Stop the async threat intel worker and update checker.
+	wazuhMgr.Stop()
 	cancelUpdate()
 	cancelThreatIntel()
 	log.Println("Server stopped")

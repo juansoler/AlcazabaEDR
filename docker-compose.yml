@@ -89,6 +89,24 @@ services:
       # Without it the server runs in development mode.
       POSTGRES_DSN: ${POSTGRES_DSN:-postgresql://${POSTGRES_USER:-sentinel}:${POSTGRES_PASSWORD:-sentinel}@postgres:5432/${POSTGRES_DB:-sentinel}}
       POSTGRES_MAX_CONNS: ${POSTGRES_MAX_CONNS:-10}
+      # Optional bidirectional Wazuh SIEM/XDR integration (4.x & 5.x).
+      # Disabled by default; secrets should be managed from the Admin UI or .env.
+      WAZUH_ENABLED: ${WAZUH_ENABLED:-false}
+      WAZUH_GENERATION: ${WAZUH_GENERATION:-auto}
+      WAZUH_MANAGER_URL: ${WAZUH_MANAGER_URL:-}
+      WAZUH_MANAGER_USER: ${WAZUH_MANAGER_USER:-}
+      WAZUH_MANAGER_PASSWORD: ${WAZUH_MANAGER_PASSWORD:-}
+      WAZUH_INDEXER_URL: ${WAZUH_INDEXER_URL:-}
+      WAZUH_INDEXER_USER: ${WAZUH_INDEXER_USER:-}
+      WAZUH_INDEXER_PASSWORD: ${WAZUH_INDEXER_PASSWORD:-}
+      WAZUH_ALERTS_INDEX_PATTERN: ${WAZUH_ALERTS_INDEX_PATTERN:-wazuh-alerts-*}
+      WAZUH_EVENTS_V5_INDEX_PATTERN: ${WAZUH_EVENTS_V5_INDEX_PATTERN:-wazuh-events-v5-*}
+      WAZUH_VULNS_INDEX_PATTERN: ${WAZUH_VULNS_INDEX_PATTERN:-wazuh-states-vulnerabilities-*}
+      WAZUH_INGEST_TOKEN: ${WAZUH_INGEST_TOKEN:-}
+      WAZUH_INGEST_HMAC_SECRET: ${WAZUH_INGEST_HMAC_SECRET:-}
+      WAZUH_REQUIRE_HMAC: ${WAZUH_REQUIRE_HMAC:-false}
+      WAZUH_EXPORT_JSONL_PATH: ${WAZUH_EXPORT_JSONL_PATH:-/data/wazuh/alcazaba-alerts.jsonl}
+      WAZUH_SETTINGS_SECRET: ${WAZUH_SETTINGS_SECRET:-}
     ports:
       - "50051:50051"
       - "8080:8080"

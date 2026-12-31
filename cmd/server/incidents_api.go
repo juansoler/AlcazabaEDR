@@ -34,23 +34,63 @@ type IncidentRecord struct {
 	MitreTechniques    []string        `json:"mitre_techniques"`
 	AffectedProcesses  []string        `json:"affected_processes,omitempty"`
 	RecommendedActions []string        `json:"recommended_actions,omitempty"`
+	Platforms          []string        `json:"platforms,omitempty"`
+	CorrelationRule    string          `json:"correlation_rule,omitempty"`
+	Explanation        string          `json:"explanation,omitempty"`
+	SharedEntities     []string        `json:"shared_entities,omitempty"`
 	Alerts             []AlertResponse `json:"alerts,omitempty"`
 }
 
-func registerIncidentRoutes(api *gin.RouterGroup, chClient *storage.ClickHouseClient) {
+func registerIncidentRoutes(api *gin.RouterGroup, chClient *storage.ClickHouseClient, server *Server) {
 	api.GET("/incidents", func(c *gin.Context) {
 		ctx := c.Request.Context()
 		hostFilter := strings.TrimSpace(c.Query("host_id"))
 		sevFilter := strings.ToLower(strings.TrimSpace(c.Query("severity")))
 		statusFilter := strings.ToLower(strings.TrimSpace(c.Query("status")))
 
-		records, err := chClient.GetRecentAlerts(ctx, hostFilter, 500)
-		if err != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
-			return
+		var records []storage.AlertRecord
+		if chClient != nil {
+			var err error
+			records, err = chClient.GetRecentAlerts(ctx, hostFilter, 500)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
+				return
+			}
 		}
 
 		incidents := buildIncidentsFromAlerts(records, false)
+		if server != nil && server.wazuhManager != nil {
+			for _, xinc := range server.wazuhManager.Correlator.ListIncidents() {
+				if hostFilter != "" && !strings.EqualFold(xinc.HostID, hostFilter) {
+					continue
+				}
+				incidents = append(incidents, IncidentRecord{
+					IncidentID:      xinc.IncidentID,
+					CorrelationID:   xinc.CorrelationID,
+					HostID:          xinc.HostID,
+					Title:           xinc.Title,
+					Severity:        xinc.Severity,
+					Classification:  incidentClassification(xinc.Severity, 0),
+					Status:          xinc.Status,
+					AlertCount:      len(xinc.Timeline),
+					FirstSeen:       xinc.FirstSeen.UnixMilli(),
+					LastSeen:        xinc.LastSeen.UnixMilli(),
+					RulesTriggered:  []string{xinc.CorrelationRule},
+					MitreTechniques: xinc.MitreTechniques,
+					Platforms:       xinc.Platforms,
+					CorrelationRule: xinc.CorrelationRule,
+					Explanation:     xinc.Explanation,
+					SharedEntities:  xinc.SharedEntities,
+				})
+			}
+			sort.Slice(incidents, func(i, j int) bool {
+				ri, rj := severityRank(incidents[i].Severity), severityRank(incidents[j].Severity)
+				if ri != rj {
+					return ri > rj
+				}
+				return incidents[i].LastSeen > incidents[j].LastSeen
+			})
+		}
 		filtered := make([]IncidentRecord, 0, len(incidents))
 		for _, inc := range incidents {
 			if sevFilter != "" && !strings.EqualFold(inc.Severity, sevFilter) {
@@ -70,6 +110,12 @@ func registerIncidentRoutes(api *gin.RouterGroup, chClient *storage.ClickHouseCl
 
 	api.GET("/incidents/:id", func(c *gin.Context) {
 		targetID := strings.TrimSpace(c.Param("id"))
+		if server != nil && server.wazuhManager != nil {
+			if xinc, ok := server.wazuhManager.Correlator.GetIncident(targetID); ok {
+				c.JSON(http.StatusOK, xinc)
+				return
+			}
+		}
 		records, err := chClient.GetRecentAlerts(c.Request.Context(), "", 500)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})
@@ -86,6 +132,18 @@ func registerIncidentRoutes(api *gin.RouterGroup, chClient *storage.ClickHouseCl
 
 	api.GET("/incidents/:id/timeline", func(c *gin.Context) {
 		targetID := strings.TrimSpace(c.Param("id"))
+		if server != nil && server.wazuhManager != nil {
+			if xinc, ok := server.wazuhManager.Correlator.GetIncident(targetID); ok {
+				c.JSON(http.StatusOK, gin.H{
+					"incident_id": xinc.IncidentID,
+					"host_id":     xinc.HostID,
+					"platforms":   xinc.Platforms,
+					"count":       len(xinc.Timeline),
+					"timeline":    xinc.Timeline,
+				})
+				return
+			}
+		}
 		records, err := chClient.GetRecentAlerts(c.Request.Context(), "", 500)
 		if err != nil {
 			c.JSON(http.StatusInternalServerError, gin.H{"error": err.Error()})

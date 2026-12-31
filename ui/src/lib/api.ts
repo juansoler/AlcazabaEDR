@@ -122,7 +122,8 @@ import type {
   Agent, AllowlistEntry, AuthSession, CreateUserPayload, DashboardStats, HostGroup,
   IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SetupCompletePayload,
   SetupStatus, SystemStatus, ThreatIntelSettings, ThreatIntelSettingsUpdate, UpdateUserPayload,
-  UserAccount
+  UserAccount, WazuhActionAudit, WazuhAgentMapping, WazuhConfigUpdate, WazuhConfigView,
+  WazuhConnectivityReport, WazuhCorrelatedIncident, WazuhStatus
 } from './types';
 
 export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
@@ -888,4 +889,144 @@ export async function deleteUser(id: string): Promise<{ message: string }> {
     throw new Error(data.error || `Error eliminando usuario (${res.status})`);
   }
   return data;
+}
+
+// ============================================
+// INTEGRACIÓN BIDIRECCIONAL WAZUH (4.x & 5.x)
+// ============================================
+
+export async function fetchWazuhStatus(): Promise<WazuhStatus> {
+  const res = await apiFetch('/wazuh/status');
+  if (!res.ok) throw new Error(`Error cargando estado de Wazuh (${res.status})`);
+  return res.json();
+}
+
+export async function fetchWazuhConfig(): Promise<WazuhConfigView> {
+  const res = await apiFetch('/wazuh/config');
+  if (!res.ok) throw new Error(`Error cargando configuración de Wazuh (${res.status})`);
+  return res.json();
+}
+
+export async function updateWazuhConfig(payload: WazuhConfigUpdate): Promise<WazuhConfigView> {
+  const res = await apiFetch('/wazuh/config', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error guardando configuración de Wazuh (${res.status})`);
+  return data;
+}
+
+export async function testWazuhConnection(): Promise<WazuhConnectivityReport> {
+  const res = await apiFetch('/wazuh/test-connection', { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error probando conectividad (${res.status})`);
+  return data;
+}
+
+export async function validateWazuhCredentials(): Promise<{
+  valid: boolean;
+  generation: string;
+  manager: WazuhConnectivityReport['manager'];
+  indexer: WazuhConnectivityReport['indexer'];
+  checked_at: string;
+}> {
+  const res = await apiFetch('/wazuh/validate-credentials', { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error validando credenciales (${res.status})`);
+  return data;
+}
+
+export async function syncWazuhNow(): Promise<{ agents_synced: number; vulns_synced: number; status: string; error?: string }> {
+  const res = await apiFetch('/wazuh/sync', { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error sincronizando Wazuh (${res.status})`);
+  return data;
+}
+
+export async function rotateWazuhToken(kind: 'ingest_token' | 'hmac'): Promise<{
+  kind: string;
+  secret: string;
+  note: string;
+  config: WazuhConfigView;
+}> {
+  const res = await apiFetch('/wazuh/tokens/rotate', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error rotando credencial (${res.status})`);
+  return data;
+}
+
+export async function revokeWazuhToken(kind: 'ingest_token' | 'hmac' | 'all'): Promise<{
+  revoked: string;
+  config: WazuhConfigView;
+}> {
+  const res = await apiFetch('/wazuh/tokens/revoke', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ kind }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error revocando credencial (${res.status})`);
+  return data;
+}
+
+export async function fetchWazuhAgents(): Promise<{ agents: WazuhAgentMapping[]; count: number }> {
+  const res = await apiFetch('/wazuh/agents');
+  if (!res.ok) throw new Error(`Error cargando agentes Wazuh (${res.status})`);
+  return res.json();
+}
+
+export async function saveWazuhMapping(wazuh_agent_id: string, alcazaba_host_id: string): Promise<void> {
+  const res = await apiFetch('/wazuh/mappings', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ wazuh_agent_id, alcazaba_host_id }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error guardando mapeo (${res.status})`);
+}
+
+export async function deleteWazuhMapping(agentId: string): Promise<void> {
+  const res = await apiFetch(`/wazuh/mappings/${encodeURIComponent(agentId)}`, { method: 'DELETE' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error eliminando mapeo (${res.status})`);
+}
+
+export async function fetchWazuhIncidents(): Promise<{ incidents: WazuhCorrelatedIncident[]; count: number }> {
+  const res = await apiFetch('/wazuh/incidents');
+  if (!res.ok) throw new Error(`Error cargando incidentes correlacionados (${res.status})`);
+  return res.json();
+}
+
+export async function executeWazuhCoordinatedAction(payload: {
+  host_id: string;
+  wazuh_agent_id?: string;
+  incident_id?: string;
+  target_platform: 'alcazaba' | 'wazuh' | 'both';
+  action: string;
+  target_id: string;
+  target_type: string;
+  wazuh_command?: string;
+  reason: string;
+  confirmed: boolean;
+}): Promise<WazuhActionAudit> {
+  const res = await apiFetch('/wazuh/actions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || data.message || `Error ejecutando acción (${res.status})`);
+  return data;
+}
+
+export async function fetchWazuhActionAudit(): Promise<{ records: WazuhActionAudit[]; count: number }> {
+  const res = await apiFetch('/wazuh/actions/audit');
+  if (!res.ok) throw new Error(`Error cargando auditoría (${res.status})`);
+  return res.json();
 }

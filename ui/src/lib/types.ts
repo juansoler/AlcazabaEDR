@@ -1216,3 +1216,239 @@ export interface UpdateUserPayload {
   role?: UserRole;
   enabled?: boolean;
 }
+
+// ============================================
+// INTEGRACIÓN BIDIRECCIONAL WAZUH (4.x & 5.x)
+// ============================================
+
+export interface WazuhConfigView {
+  enabled: boolean;
+  generation: 'auto' | '4.x' | '5.x' | string;
+
+  manager_enabled: boolean;
+  manager_url: string;
+  manager_username: string;
+  manager_password_set: boolean;
+  manager_password_mask?: string;
+
+  indexer_enabled: boolean;
+  indexer_url: string;
+  indexer_username: string;
+  indexer_password_set: boolean;
+  indexer_password_mask?: string;
+  alerts_index_pattern: string;
+  events_v5_index_pattern: string;
+  vulns_index_pattern: string;
+
+  tls_ca_cert_set: boolean;
+  tls_client_cert_set: boolean;
+  tls_client_key_set: boolean;
+  tls_insecure_skip_verify: boolean;
+  allow_loopback: boolean;
+
+  ingest_enabled: boolean;
+  export_enabled: boolean;
+  export_jsonl_path: string;
+  export_max_size_mb: number;
+  export_max_backups: number;
+  export_webhook_url: string;
+  export_webhook_token_set: boolean;
+  export_webhook_token_mask?: string;
+  export_min_severity: string;
+  export_categories?: string[];
+  correlation_enabled: boolean;
+  enrichment_enabled: boolean;
+  active_response_enabled: boolean;
+  api_pull_enabled: boolean;
+  api_pull_interval_sec: number;
+
+  ingest_min_level: number;
+  ingest_exclude_groups?: string[];
+  alcazaba_rule_id_min: number;
+  alcazaba_rule_id_max: number;
+
+  ingest_token_set: boolean;
+  ingest_token_mask?: string;
+  ingest_hmac_secret_set: boolean;
+  ingest_hmac_secret_mask?: string;
+  require_hmac: boolean;
+  rate_limit_per_min: number;
+  origin_instance_id: string;
+  storage_mode: 'postgres' | 'file' | string;
+}
+
+export interface WazuhConfigUpdate {
+  enabled?: boolean;
+  generation?: string;
+  manager_enabled?: boolean;
+  manager_url?: string;
+  manager_username?: string;
+  manager_password?: string;
+  manager_password_clear?: boolean;
+  indexer_enabled?: boolean;
+  indexer_url?: string;
+  indexer_username?: string;
+  indexer_password?: string;
+  indexer_password_clear?: boolean;
+  alerts_index_pattern?: string;
+  events_v5_index_pattern?: string;
+  vulns_index_pattern?: string;
+  tls_ca_cert_pem?: string;
+  tls_ca_cert_clear?: boolean;
+  tls_client_cert_pem?: string;
+  tls_client_cert_clear?: boolean;
+  tls_client_key_pem?: string;
+  tls_client_key_clear?: boolean;
+  tls_insecure_skip_verify?: boolean;
+  allow_loopback?: boolean;
+  ingest_enabled?: boolean;
+  export_enabled?: boolean;
+  export_jsonl_path?: string;
+  export_webhook_url?: string;
+  export_webhook_token?: string;
+  export_webhook_clear?: boolean;
+  export_min_severity?: string;
+  correlation_enabled?: boolean;
+  enrichment_enabled?: boolean;
+  active_response_enabled?: boolean;
+  api_pull_enabled?: boolean;
+  api_pull_interval_sec?: number;
+  ingest_min_level?: number;
+  require_hmac?: boolean;
+  rate_limit_per_min?: number;
+}
+
+export interface WazuhIndexProbe {
+  pattern: string;
+  exists: boolean;
+  matches?: string[];
+  error?: string;
+}
+
+export interface WazuhComponentCheck {
+  enabled: boolean;
+  url?: string;
+  reachable: boolean;
+  auth_ok: boolean;
+  version?: string;
+  generation?: string;
+  latency_ms: number;
+  indices?: WazuhIndexProbe[];
+  daemons?: Record<string, string>;
+  error?: string;
+}
+
+export interface WazuhConnectivityReport {
+  checked_at: string;
+  generation: string;
+  manager: WazuhComponentCheck;
+  indexer: WazuhComponentCheck;
+}
+
+export interface WazuhExchangeRecord {
+  timestamp: string;
+  direction: string;
+  kind: string;
+  summary: string;
+  status: string;
+}
+
+export interface WazuhStatus {
+  enabled: boolean;
+  generation: string;
+  detected_generation: string;
+  manager_configured: boolean;
+  indexer_configured: boolean;
+  ingest_enabled: boolean;
+  export_enabled: boolean;
+  correlation_enabled: boolean;
+  enrichment_enabled: boolean;
+  active_response_enabled: boolean;
+  ingest_token_set: boolean;
+  require_hmac: boolean;
+  received: number;
+  accepted: number;
+  deduplicated: number;
+  loop_prevented: number;
+  filtered: number;
+  export_stats: {
+    exported: number;
+    dropped: number;
+    retries: number;
+    errors: number;
+    last_export_at?: string;
+    last_error?: string;
+    queue_depth: number;
+    circuit_open: boolean;
+  };
+  correlated_incidents: number;
+  mapped_agents: number;
+  last_ingest_at?: string;
+  last_sync_at?: string;
+  last_connectivity?: WazuhConnectivityReport;
+  recent_exchanges: WazuhExchangeRecord[];
+  recent_errors: string[];
+}
+
+export interface WazuhAgentMapping {
+  wazuh_agent_id: string;
+  wazuh_agent_name: string;
+  wazuh_agent_ip?: string;
+  wazuh_status?: string;
+  wazuh_version?: string;
+  alcazaba_host_id: string;
+  match_method: string;
+  registered: boolean;
+  last_seen_at: string;
+}
+
+export interface WazuhSignal {
+  id: string;
+  platform: 'alcazaba' | 'wazuh' | string;
+  host_id: string;
+  wazuh_agent_id?: string;
+  timestamp: string;
+  rule_id: string;
+  title: string;
+  severity: string;
+  score: number;
+  category: string;
+  mitre_techniques?: string[];
+  summary?: string;
+}
+
+export interface WazuhCorrelatedIncident {
+  incident_id: string;
+  correlation_id: string;
+  correlation_rule: string;
+  host_id: string;
+  wazuh_agent_id?: string;
+  title: string;
+  severity: string;
+  status: string;
+  explanation: string;
+  platforms: string[];
+  shared_entities?: string[];
+  mitre_techniques?: string[];
+  first_seen: string;
+  last_seen: string;
+  timeline: WazuhSignal[];
+}
+
+export interface WazuhActionAudit {
+  audit_id: string;
+  incident_id?: string;
+  alert_id?: string;
+  requested_by: string;
+  source_platform: string;
+  target_platform: string;
+  host_id: string;
+  wazuh_agent_id?: string;
+  action: string;
+  target_id: string;
+  dry_run: boolean;
+  confirmed: boolean;
+  status: string;
+  message: string;
+  created_at: string;
+}

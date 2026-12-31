@@ -764,7 +764,7 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			}
 		})
 
-		registerIncidentRoutes(api, chClient)
+		registerIncidentRoutes(api, chClient, server)
 
 		api.GET("/pipeline/stats", func(c *gin.Context) {
 			config := server.eventPipeline.Config()
@@ -1157,6 +1157,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 		// External NIDS/NDR/Cloud sensor ingestion (Suricata, Zeek, Falco, Tetragon)
 		registerExternalIngestRoutes(api, server)
 
+		// Wazuh bidirectional SIEM/XDR integration routes (admin/analyst)
+		registerWazuhAdminRoutes(api, server, responseServer)
+
 		// Web & Email protection endpoints (URL feeds, custom blocklist, email/attachment inspection)
 		if server != nil && server.protectionServer != nil {
 			server.protectionServer.SetupRoutes(api)
@@ -1186,6 +1189,9 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			server.updateManager.SetupRoutes(api)
 		}
 	}
+
+	// Wazuh dedicated-auth ingestion endpoint (separate token/HMAC/anti-replay)
+	registerWazuhIngestRoute(router, server)
 
 	// WebSocket alerts stream. Browsers cannot set headers on WebSocket
 	// handshakes, so either ?api_key= or a valid session ?token= is accepted.

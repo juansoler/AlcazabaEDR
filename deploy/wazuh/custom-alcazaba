@@ -1,0 +1,13 @@
+#!/bin/sh
+# Wrapper executed by Wazuh Integrator daemon (wazuh-integratord).
+# Uses Wazuh's embedded Python runtime when available.
+
+SCRIPT_NAME=$(basename "$0")
+WAZUH_PATH=/var/ossec
+if [ -x "${WAZUH_PATH}/framework/python/bin/python3" ]; then
+    PYTHON_BIN="${WAZUH_PATH}/framework/python/bin/python3"
+else
+    PYTHON_BIN=$(command -v python3)
+fi
+
+exec "${PYTHON_BIN}" "${WAZUH_PATH}/integrations/${SCRIPT_NAME}.py" "$@"

@@ -388,6 +388,13 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 	if strings.HasPrefix(strings.ToLower(alert.RuleID), "ssh/") {
 		return false
 	}
+	// Never execute destructive auto-containment on alerts imported from Wazuh SIEM
+	// without an explicit human-approved response policy and verified EDR attribution.
+	if strings.EqualFold(alert.Source, "wazuh") ||
+		strings.EqualFold(alert.DetectionMethod, "siem") ||
+		strings.HasPrefix(strings.ToLower(alert.RuleID), "wazuh/") {
+		return false
+	}
 	mode := rs.prevention.Mode()
 	if mode == PreventionDetectOnly {
 		return false

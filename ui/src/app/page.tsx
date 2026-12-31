@@ -31,6 +31,7 @@ import { MaintenanceWindowsView } from '@/components/MaintenanceWindowsView';
 import { WebEmailProtectionView } from '@/components/WebEmailProtectionView';
 import { VirtualPatchingView } from '@/components/VirtualPatchingView';
 import { PredictiveDefenseView } from '@/components/PredictiveDefenseView';
+import { WazuhIntegrationView } from '@/components/WazuhIntegrationView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
 import { ConsoleModal } from '@/components/modals/ConsoleModal';
@@ -51,7 +52,7 @@ export default function SentinelDashboard() {
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
 
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'predictive' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'predictive' | 'wazuh' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
 
   // Estado de datos
@@ -997,6 +998,7 @@ export default function SentinelDashboard() {
               { id: 'protection', icon: Globe, label: 'Web y Correo' },
               { id: 'vpatch', icon: ShieldCheck, label: 'Escudo CVE' },
               { id: 'predictive', icon: Activity, label: 'Defensa Predictiva' },
+              { id: 'wazuh', icon: Shield, label: 'Wazuh SIEM/XDR' },
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
               { id: 'deploy', icon: Rocket, label: 'Desplegar' },
@@ -1260,6 +1262,10 @@ export default function SentinelDashboard() {
 
           {activeTab === 'predictive' && (
             <PredictiveDefenseView agents={agents} />
+          )}
+
+          {activeTab === 'wazuh' && (
+            <WazuhIntegrationView agents={agents} currentUser={currentUser} onNotify={addNotification} />
           )}
 
           {/* USERS */}

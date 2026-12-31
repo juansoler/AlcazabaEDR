@@ -1,0 +1,19 @@
+<!--
+  Add these two blocks inside <ossec_config> in /var/ossec/etc/ossec.conf
+  (ALWAYS create a backup of ossec.conf before editing!).
+-->
+
+<!-- 1. Wazuh -> AlcazabaEDR real-time forwarding (Wazuh Integrator) -->
+<integration>
+  <name>custom-alcazaba</name>
+  <hook_url>https://alcazaba.example.com:8080/api/v1/ingest/wazuh</hook_url>
+  <api_key>REPLACE_WITH_DEDICATED_WAZUH_INGEST_TOKEN</api_key>
+  <level>3</level>
+  <alert_format>json</alert_format>
+</integration>
+
+<!-- 2. AlcazabaEDR -> Wazuh structured JSON log collection -->
+<localfile>
+  <log_format>json</log_format>
+  <location>/var/log/alcazaba/alcazaba-alerts.jsonl</location>
+</localfile>

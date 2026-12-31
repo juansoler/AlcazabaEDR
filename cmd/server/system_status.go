@@ -13,6 +13,7 @@ import (
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/rules"
 	"sentinel/pkg/server/vpatch"
+	"sentinel/pkg/server/wazuh"
 )
 
 // SystemStatusProvider aggregates non-secret runtime status of databases,
@@ -28,6 +29,7 @@ type SystemStatusProvider struct {
 	emailQuarantineCount  func() int
 	vpatchMgr             *vpatch.Manager
 	kevClient             *vpatch.KEVClient
+	wazuhManager          *wazuh.Manager
 	endpointAuth          *EndpointAuthManager
 	threatIntelCfg        *enrichment.ThreatIntelConfig
 	smtpEnabled           bool
@@ -381,6 +383,26 @@ func (s *Server) handleSystemStatus(c *gin.Context) {
 				Description: "Inspección de correos, cabeceras mágicas, entropía, hashes, macros, PDF y ZIP",
 				Items:       blockedEmailsCount,
 			},
+			func() IntegrationInfo {
+				var wEnabled, wConfigured bool
+				var wItems int
+				if p.wazuhManager != nil {
+					ws := p.wazuhManager.Status()
+					wEnabled = ws.Enabled
+					wConfigured = ws.ManagerConfigured || ws.IndexerConfigured || ws.IngestTokenSet
+					wItems = ws.CorrelatedIncidents
+				}
+				return IntegrationInfo{
+					ID:          "wazuh_siem",
+					Name:        "Wazuh SIEM / XDR (4.x & 5.x)",
+					Category:    "siem_xdr",
+					Tier:        "service",
+					Enabled:     wEnabled,
+					Configured:  wConfigured,
+					Description: "Integración bidireccional con Wazuh Manager/Indexer, correlación cruzada y exportación JSONL",
+					Items:       wItems,
+				}
+			}(),
 		}
 	}
 

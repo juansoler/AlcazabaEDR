@@ -12,6 +12,7 @@ import (
 	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/enrichment"
 	"sentinel/pkg/server/pipeline"
+	"sentinel/pkg/server/wazuh"
 )
 
 const (
@@ -80,20 +81,21 @@ type ContextScoreFactor struct {
 
 // AlertEnrichment stores automated triage evidence gathered for an alert.
 type AlertEnrichment struct {
-	AlertID        string                   `json:"alert_id"`
-	RuleID         string                   `json:"rule_id,omitempty"`
-	RemoteIP       string                   `json:"remote_ip,omitempty"`
-	RemotePort     int                      `json:"remote_port,omitempty"`
-	OriginalScore  int                      `json:"original_score,omitempty"`
-	AdjustedScore  int                      `json:"adjusted_score,omitempty"`
-	ActivityClass  string                   `json:"activity_class,omitempty"`
-	VerdictHint    string                   `json:"verdict_hint,omitempty"` // "likely_fp" | "needs_review" | "likely_tp"
-	Factors        []ContextScoreFactor     `json:"factors,omitempty"`
-	IPReputation   *enrichment.IPReputation `json:"ip_reputation,omitempty"`
-	RDAP           *enrichment.RDAPInfo     `json:"rdap,omitempty"`
-	ProcessContext *ProcessContextSnapshot  `json:"process_context,omitempty"`
-	ProcessInspect *ProcessInspectionResult `json:"process_inspect,omitempty"`
-	UpdatedAt      time.Time                `json:"updated_at"`
+	AlertID        string                    `json:"alert_id"`
+	RuleID         string                    `json:"rule_id,omitempty"`
+	RemoteIP       string                    `json:"remote_ip,omitempty"`
+	RemotePort     int                       `json:"remote_port,omitempty"`
+	OriginalScore  int                       `json:"original_score,omitempty"`
+	AdjustedScore  int                       `json:"adjusted_score,omitempty"`
+	ActivityClass  string                    `json:"activity_class,omitempty"`
+	VerdictHint    string                    `json:"verdict_hint,omitempty"` // "likely_fp" | "needs_review" | "likely_tp"
+	Factors        []ContextScoreFactor      `json:"factors,omitempty"`
+	IPReputation   *enrichment.IPReputation  `json:"ip_reputation,omitempty"`
+	RDAP           *enrichment.RDAPInfo      `json:"rdap,omitempty"`
+	WazuhContext   *wazuh.HostContextSummary `json:"wazuh_context,omitempty"`
+	ProcessContext *ProcessContextSnapshot   `json:"process_context,omitempty"`
+	ProcessInspect *ProcessInspectionResult  `json:"process_inspect,omitempty"`
+	UpdatedAt      time.Time                 `json:"updated_at"`
 }
 
 type pendingInspect struct {
@@ -249,6 +251,22 @@ func (s *AlertEnrichmentStore) AttachRDAP(alertID string, info *enrichment.RDAPI
 	e.RDAP = info
 	e.UpdatedAt = time.Now()
 	rescoreAlertEnrichment(e)
+	return cloneEnrichment(e)
+}
+
+func (s *AlertEnrichmentStore) AttachWazuhContext(alertID string, ctx *wazuh.HostContextSummary) *AlertEnrichment {
+	if ctx == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	e, ok := s.enrichments[alertID]
+	if !ok {
+		return nil
+	}
+	copyVal := *ctx
+	e.WazuhContext = &copyVal
+	e.UpdatedAt = time.Now()
 	return cloneEnrichment(e)
 }
 

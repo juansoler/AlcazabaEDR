@@ -1,0 +1,10 @@
+<!--
+  AlcazabaEDR custom decoder for Wazuh (4.x and 5.x).
+  Install in: /var/ossec/etc/decoders/alcazaba_decoders.xml
+  Consumes structured JSON Lines written by AlcazabaEDR and picked up via:
+    <localfile><log_format>json</log_format><location>/var/log/alcazaba/alcazaba-alerts.jsonl</location></localfile>
+-->
+<decoder name="alcazaba-edr-json">
+  <prematch>^{"integration":"alcazaba_edr"</prematch>
+  <plugin_decoder>JSON_Decoder</plugin_decoder>
+</decoder>

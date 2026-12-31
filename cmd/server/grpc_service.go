@@ -28,6 +28,7 @@ import (
 	"sentinel/pkg/server/reputation"
 	"sentinel/pkg/server/storage"
 	"sentinel/pkg/server/storage/postgres"
+	"sentinel/pkg/server/wazuh"
 )
 
 // AgentInfo describes a registered agent.
@@ -170,6 +171,7 @@ type Server struct {
 	updateManager     *UpdateManager
 	endpointAuth      *EndpointAuthManager
 	userManager       *UserManager
+	wazuhManager      *wazuh.Manager
 }
 
 const agentOfflineTimeoutSeconds = 90
@@ -271,6 +273,11 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 				}
 				if remoteIP != "" {
 					s.queueRDAPLookup(alert.ID, remoteIP)
+				}
+				if s.wazuhManager != nil {
+					if wCtx, ok := s.wazuhManager.Cache.Get(event.HostId); ok {
+						s.alertEnrichment.AttachWazuhContext(alert.ID, wCtx)
+					}
 				}
 			}
 			if remoteIP != "" {
