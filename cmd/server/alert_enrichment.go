@@ -449,17 +449,26 @@ func rescoreAlertEnrichment(e *AlertEnrichment) {
 		})
 	}
 
-	// Pipeline classified the underlying event as legitimate activity and no
-	// strong compromise indicator corroborated it -> avoid auto-labeling likely_tp.
+	// Pipeline classified the underlying event as legitimate activity.
+	// For registry/* alerts, activity_class=legitimate is a contextual signal
+	// only and must NOT reduce threat risk automatically without corroboration.
 	invalidSig := e.ProcessInspect != nil && e.ProcessInspect.SignedChecked && !e.ProcessInspect.SignedValid
 	if strings.EqualFold(e.ActivityClass, "legitimate") &&
 		!suspiciousCmd && !ipMalicious && !deletedExe && !stdioSocket && !invalidSig {
-		score -= 20
-		factors = append(factors, ContextScoreFactor{
-			Name:   "activity_class_legitimate",
-			Delta:  -20,
-			Detail: "El pipeline clasificó el evento base como actividad legítima sin indicadores corroborantes de compromiso",
-		})
+		if strings.HasPrefix(e.RuleID, "registry/") {
+			factors = append(factors, ContextScoreFactor{
+				Name:   "activity_class_legitimate_contextual_only",
+				Delta:  0,
+				Detail: "activity_class=legitimate se registra como señal contextual en eventos de registro; no reduce el riesgo sin evidencia corroborante",
+			})
+		} else {
+			score -= 20
+			factors = append(factors, ContextScoreFactor{
+				Name:   "activity_class_legitimate",
+				Delta:  -20,
+				Detail: "El pipeline clasificó el evento base como actividad legítima sin indicadores corroborantes de compromiso",
+			})
+		}
 	}
 
 	if score < 0 {

@@ -154,12 +154,21 @@ func TestAlertEnrichment_RescoresLikelyFPAndLikelyTP(t *testing.T) {
 		t.Fatalf("expected likely_tp, got %q (score=%d)", sfm.VerdictHint, sfm.AdjustedScore)
 	}
 
-	// Case 7: activity_class=legitimate without corroborating indicators drops 80 -> 60 (needs_review).
+	// Case 7: activity_class=legitimate on registry/* alerts is contextual only (no automatic -20 discount).
 	store.Ensure("a-legit", "e-7", "registry/create", "", 0, 80)
 	store.SetActivityClass("a-legit", "legitimate")
 	legit := store.Get("a-legit")
-	if legit == nil || legit.AdjustedScore != 60 || legit.VerdictHint != "needs_review" {
-		t.Fatalf("expected activity_class=legitimate to drop score 80->60 (needs_review), got %+v", legit)
+	if legit == nil || legit.AdjustedScore != 80 || legit.VerdictHint != "likely_tp" {
+		t.Fatalf("expected activity_class=legitimate on registry/create NOT to apply blind -20 discount, got %+v", legit)
+	}
+	foundContextual := false
+	for _, f := range legit.Factors {
+		if f.Name == "activity_class_legitimate_contextual_only" && f.Delta == 0 {
+			foundContextual = true
+		}
+	}
+	if !foundContextual {
+		t.Fatalf("expected activity_class_legitimate_contextual_only factor, got %+v", legit.Factors)
 	}
 }
 

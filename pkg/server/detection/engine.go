@@ -108,7 +108,7 @@ func (m *MasterEngine) EvaluateEventWithContext(ctx context.Context, event *pb.E
 	// Agent-side YARA, FIM, Registry, Behavior, Virtual Patching, URL, and Email matches.
 	allAlerts = append(allAlerts, evaluateAgentYARAHit(event)...)
 	allAlerts = append(allAlerts, evaluateAgentFIMEvent(event)...)
-	allAlerts = append(allAlerts, evaluateAgentRegistryEvent(event)...)
+	allAlerts = append(allAlerts, evaluateAgentRegistryEventWithContext(event, extra)...)
 	allAlerts = append(allAlerts, evaluateAgentBehaviorEvent(event)...)
 	allAlerts = append(allAlerts, evaluateAgentVPatchEvent(event)...)
 	allAlerts = append(allAlerts, evaluateURLAndDNSEvent(ctx, event, urlMatcher, urlRep)...)
@@ -518,6 +518,10 @@ func evaluateAgentFIMEvent(event *pb.Event) []Alert {
 }
 
 func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
+	return evaluateAgentRegistryEventWithContext(event, nil)
+}
+
+func evaluateAgentRegistryEventWithContext(event *pb.Event, extra map[string]interface{}) []Alert {
 	h := event.GetHash()
 	if h == nil || !strings.HasPrefix(h.ProcessName, "reg:") {
 		return nil
@@ -526,13 +530,6 @@ func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
 	op := strings.TrimSpace(parts[0])
 	if op == "" {
 		op = "set"
-	}
-	sev := "high"
-	if len(parts) >= 2 {
-		switch strings.ToLower(strings.TrimSpace(parts[1])) {
-		case "critical", "high", "medium", "low":
-			sev = strings.ToLower(strings.TrimSpace(parts[1]))
-		}
 	}
 	details := ""
 	if len(parts) >= 3 {
@@ -543,38 +540,263 @@ func evaluateAgentRegistryEvent(event *pb.Event) []Alert {
 		processName = strings.TrimSpace(parts[3])
 	}
 
-	desc := fmt.Sprintf("High-signal registry key %q was %s on host %q.", h.FilePath, op, event.HostId)
-	if processName != "" {
-		desc = fmt.Sprintf("High-signal registry key %q was %s by %q (PID %d) on host %q.", h.FilePath, op, processName, h.Pid, event.HostId)
+	in := common.RegistryEventInput{
+		Operation:       op,
+		TargetObject:    h.FilePath,
+		NewData:         details,
+		TelemetrySource: "agent_registry",
+		WriterPID:       int(h.Pid),
+		WriterName:      processName,
 	}
+	if event.Timestamp > 0 {
+		in.EventTime = time.Unix(event.Timestamp, 0)
+	}
+	var corr common.RegistryCorrelationContext
+	if extra != nil {
+		if v, ok := extra["activity_class"].(string); ok {
+			in.ActivityClass = strings.TrimSpace(v)
+		}
+		if v, ok := extra["registry_value"].(string); ok {
+			in.ValueName = strings.TrimSpace(v)
+		}
+		if v, ok := extra["old_data"].(string); ok {
+			in.OldData = v
+		}
+		if v, ok := extra["new_data"].(string); ok && v != "" {
+			in.NewData = v
+		}
+		if v, ok := extra["registry_view"].(string); ok {
+			in.RegistryView = strings.TrimSpace(v)
+		}
+		if v, ok := extra["telemetry_source"].(string); ok && strings.TrimSpace(v) != "" {
+			in.TelemetrySource = strings.TrimSpace(v)
+		}
+		if v, ok := extra["writer_image"].(string); ok {
+			in.WriterImage = strings.TrimSpace(v)
+		}
+		if v, ok := extra["writer_sha256"].(string); ok {
+			in.WriterSHA256 = strings.TrimSpace(v)
+		}
+		if v, ok := extra["writer_signature"].(string); ok {
+			in.WriterSignature = strings.TrimSpace(v)
+		}
+		if v, ok := extra["writer_publisher"].(string); ok {
+			in.WriterPublisher = strings.TrimSpace(v)
+		}
+		if v, ok := extra["writer_sid"].(string); ok {
+			in.WriterSID = strings.TrimSpace(v)
+		}
+		if v, ok := extra["writer_user"].(string); ok {
+			in.WriterUser = strings.TrimSpace(v)
+		}
+		if v, ok := extra["session_id"].(string); ok {
+			in.SessionID = strings.TrimSpace(v)
+		}
+		if v, ok := extra["parent_image"].(string); ok {
+			in.ParentImage = strings.TrimSpace(v)
+		}
+		if v, ok := extra["grandparent_image"].(string); ok {
+			in.GrandparentImage = strings.TrimSpace(v)
+		}
+		if v, ok := extra["parent_pid"].(int); ok {
+			in.ParentPID = v
+		}
+		if v, ok := extra["process_creation_time"].(time.Time); ok {
+			in.ProcessCreationTime = v
+		}
+		if v, ok := extra["expected_creation_time"].(time.Time); ok {
+			in.ExpectedCreateTime = v
+		}
+		if v, ok := extra["process_disappeared"].(bool); ok {
+			in.ProcessDisappeared = v
+		}
+		if v, ok := extra["has_malicious_process"].(bool); ok {
+			corr.HasMaliciousProcess = v
+		}
+		if v, ok := extra["has_suspicious_script"].(bool); ok {
+			corr.HasSuspiciousScript = v
+		}
+		if v, ok := extra["has_defender_disabled"].(bool); ok {
+			corr.HasDefenderDisabled = v
+		}
+		if v, ok := extra["has_exclusion_added"].(bool); ok {
+			corr.HasExclusionAdded = v
+		}
+		if v, ok := extra["has_persistence_chain"].(bool); ok {
+			corr.HasPersistenceChain = v
+		}
+		if v, ok := extra["has_unsigned_writer"].(bool); ok {
+			corr.HasUnsignedWriter = v
+		}
+		if v, ok := extra["has_known_good_installer"].(bool); ok {
+			corr.HasKnownGoodInstaller = v
+		}
+		if v, ok := extra["correlated_event_count"].(int); ok {
+			corr.CorrelatedEventCount = v
+		}
+	}
+
+	cls := common.ClassifyRegistryEvent(in)
+	attr := common.VerifyRegistryAttribution(in)
+	risk := common.AssessRegistryRisk(in, cls, attr, corr)
+
+	title := fmt.Sprintf("Registry Modification (%s)", op)
+	detectionType := cls.SemanticCategory
+	switch {
+	case risk.DefenseEvasion && cls.SemanticCategory == common.RegCategoryDefenderTampering:
+		title = fmt.Sprintf("Windows Defender Registry Tampering (%s)", op)
+		detectionType = "defense_evasion"
+	case risk.Persistence:
+		title = fmt.Sprintf("Registry Persistence Modification (%s)", op)
+		detectionType = "persistence"
+	case cls.SemanticCategory == common.RegCategoryPrivacyCapability || cls.SemanticCategory == common.RegCategoryPrivacyCapabilityCandidate:
+		title = fmt.Sprintf("Registry Privacy/Capability Permission Change (%s)", op)
+		detectionType = "privacy_capability"
+	case cls.SemanticCategory == common.RegCategoryApplicationConfig:
+		title = fmt.Sprintf("Registry Application Configuration Change (%s)", op)
+		detectionType = "application_configuration"
+	case cls.SemanticCategory == common.RegCategoryWindowsInternal:
+		title = fmt.Sprintf("Registry Windows Internal State Change (%s)", op)
+		detectionType = "windows_internal"
+	}
+
+	desc := fmt.Sprintf("Registry key %q (%s) was %s on host %q.", h.FilePath, cls.SemanticCategory, op, event.HostId)
+	if processName != "" {
+		if attr.AttributionVerified {
+			desc = fmt.Sprintf("Registry key %q (%s) was %s by verified %q (PID %d) on host %q.", h.FilePath, cls.SemanticCategory, op, attr.ProcessIdentity, h.Pid, event.HostId)
+		} else {
+			desc = fmt.Sprintf("Registry key %q (%s) was %s (reported writer %q PID %d, unverified attribution) on host %q.", h.FilePath, cls.SemanticCategory, op, processName, h.Pid, event.HostId)
+		}
+	}
+
+	// Preserve original telemetry alongside semantic classification, attribution
+	// and separated risk scores.
 	eventData := map[string]interface{}{
-		"target_object": h.FilePath,
-		"operation":     op,
-		"details":       details,
-		"pid":           h.Pid,
+		"target_object":          h.FilePath,
+		"normalized_path":        cls.NormalizedPath,
+		"hive":                   cls.Hive,
+		"operation":              op,
+		"details":                details,
+		"pid":                    h.Pid,
+		"semantic_category":      cls.SemanticCategory,
+		"behavior":               cls.Behavior,
+		"persistence":            risk.Persistence,
+		"defense_evasion":        risk.DefenseEvasion,
+		"initial_severity":       cls.InitialSeverity,
+		"requires_correlation":   risk.RequiresCorrelation,
+		"requires_investigation": risk.RequiresInvestigation,
+		"response_policy":        risk.ResponsePolicy,
+		"response_rationale":     risk.ResponseRationale,
+		"attribution_verified":   attr.AttributionVerified,
+		"attribution_confidence": attr.AttributionConfidence,
+		"process_identity":       attr.ProcessIdentity,
+		"detection_confidence":   risk.DetectionConfidence,
+		"correlation_confidence": risk.CorrelationConfidence,
+		"mitre_evidence":         risk.MitreEvidence,
+	}
+	if risk.ThreatRiskScore != nil {
+		eventData["threat_risk_score"] = *risk.ThreatRiskScore
+	} else {
+		eventData["threat_risk_score"] = nil
 	}
 	if processName != "" {
 		eventData["process_name"] = processName
 	}
+	if in.ActivityClass != "" {
+		eventData["activity_class"] = in.ActivityClass
+	}
+	if in.WriterImage != "" {
+		eventData["writer_image"] = in.WriterImage
+	}
+	if in.WriterSHA256 != "" {
+		eventData["writer_sha256"] = in.WriterSHA256
+	}
+	if in.WriterSignature != "" {
+		eventData["writer_signature"] = in.WriterSignature
+	}
+	if in.WriterPublisher != "" {
+		eventData["writer_publisher"] = in.WriterPublisher
+	}
+	if in.WriterSID != "" {
+		eventData["writer_sid"] = in.WriterSID
+	}
+	if in.ParentImage != "" {
+		eventData["parent_image"] = in.ParentImage
+	}
+	if in.GrandparentImage != "" {
+		eventData["grandparent_image"] = in.GrandparentImage
+	}
+	if in.ValueName != "" {
+		eventData["registry_value"] = in.ValueName
+	}
+	if in.OldData != "" {
+		eventData["old_data"] = in.OldData
+	}
+	if in.NewData != "" {
+		eventData["new_data"] = in.NewData
+	}
+	if in.RegistryView != "" {
+		eventData["registry_view"] = in.RegistryView
+	}
+	if attr.PIDReused {
+		eventData["pid_reused"] = true
+	}
+
+	tags := []string{"registry", cls.SemanticCategory}
+	if risk.Persistence {
+		tags = append(tags, "persistence", "attack.persistence")
+	}
+	if risk.DefenseEvasion {
+		tags = append(tags, "defense_evasion", "attack.defense_evasion")
+	}
+	for _, me := range risk.MitreEvidence {
+		tags = append(tags, "attack."+strings.ToLower(me.TechniqueID))
+	}
+
+	var score float64
+	if risk.ThreatRiskScore != nil {
+		score = float64(*risk.ThreatRiskScore)
+	}
+	var factors []ScoreFactor
+	for _, f := range risk.Factors {
+		factors = append(factors, ScoreFactor{
+			Name:        f.Name,
+			Weight:      float64(f.Delta),
+			Description: f.Description,
+		})
+	}
+	detConf := risk.DetectionConfidence
+	attrConf := risk.AttributionConfidence
+	corrConf := risk.CorrelationConfidence
 
 	return []Alert{{
 		ID:              fmt.Sprintf("reg_%s_%s_%d", op, event.HostId, time.Now().UnixNano()),
 		RuleID:          "registry/" + op,
-		RuleTitle:       fmt.Sprintf("Registry Persistence Modification (%s)", op),
-		Severity:        sev,
+		RuleTitle:       title,
+		Severity:        risk.Severity,
 		Description:     desc,
 		HostID:          event.HostId,
 		EventID:         event.EventId,
 		Timestamp:       time.Now(),
 		EventData:       eventData,
 		Category:        "registry",
-		Tags:            []string{"registry", "persistence", "attack.persistence", "attack.defense_evasion", "attack.t1112"},
+		Tags:            tags,
 		Status:          "new",
-		Score:           severityScore(sev),
+		Score:           score,
+		MitreTechniques: risk.MitreTechniques,
+		ScoreBreakdown: &ScoreBreakdown{
+			BaseScore:             score,
+			FinalScore:            score,
+			DetectionConfidence:   &detConf,
+			ThreatRiskScore:       risk.ThreatRiskScore,
+			AttributionConfidence: &attrConf,
+			CorrelationConfidence: &corrConf,
+			Factors:               factors,
+		},
 		DetectionMethod: "registry",
-		DetectionType:   "persistence",
+		DetectionType:   detectionType,
 		Engine:          "registry",
-		EngineVersion:   "1",
+		EngineVersion:   "2",
 		Source:          "agent_registry",
 	}}
 }

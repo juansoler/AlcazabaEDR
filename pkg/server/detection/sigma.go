@@ -186,9 +186,13 @@ type Alert struct {
 }
 
 type ScoreBreakdown struct {
-	BaseScore  float64       `json:"base_score"`
-	FinalScore float64       `json:"final_score"`
-	Factors    []ScoreFactor `json:"factors"`
+	BaseScore             float64       `json:"base_score"`
+	FinalScore            float64       `json:"final_score"`
+	DetectionConfidence   *int          `json:"detection_confidence,omitempty"`
+	ThreatRiskScore       *int          `json:"threat_risk_score,omitempty"`
+	AttributionConfidence *int          `json:"attribution_confidence,omitempty"`
+	CorrelationConfidence *int          `json:"correlation_confidence,omitempty"`
+	Factors               []ScoreFactor `json:"factors"`
 }
 
 type ScoreFactor struct {

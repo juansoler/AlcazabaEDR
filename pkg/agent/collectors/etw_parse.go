@@ -7,6 +7,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf16"
+
+	"sentinel/pkg/common"
 )
 
 // ParseDNSClientUserData extracts the queried domain name from a
@@ -71,83 +73,22 @@ func ClassifyRegistryPersistencePath(path string) (bool, string) {
 	return ShouldEmitRegistryEvent("", path)
 }
 
-// ShouldEmitRegistryEvent classifies a registry operation and path, filtering
-// out high-volume internal Windows service state/counter keys while keeping
-// real persistence and defense-evasion locations.
+// ShouldEmitRegistryEvent classifies a registry operation and path via the
+// shared semantic classifier, filtering out high-volume internal Windows
+// service state/counter keys and preventing privacy/capability AppX paths
+// under Windows Defender from being emitted as critical tampering alerts.
 func ShouldEmitRegistryEvent(op, path string) (bool, string) {
-	norm := strings.ToLower(strings.TrimSpace(path))
-	if norm == "" {
+	cls := common.ClassifyRegistryEvent(common.RegistryEventInput{
+		Operation:    op,
+		TargetObject: path,
+	})
+	if !cls.EmitByDefault {
 		return false, ""
 	}
-
-	criticalMarkers := []string{
-		`\image file execution options\`,
-		`\windows defender\`,
-		`\policies\system`,
-		`\securityproviders\wdigest`,
-		`\control\lsa`,
-		`\appinit_dlls`,
+	if cls.AgentDefaultSeverity != "" {
+		return true, cls.AgentDefaultSeverity
 	}
-	for _, m := range criticalMarkers {
-		if strings.Contains(norm, m) {
-			return true, "critical"
-		}
-	}
-
-	highMarkers := []string{
-		`\currentversion\run`,
-		`\currentversion\runonce`,
-		`\currentversion\runservices`,
-		`\winlogon`,
-		`\safeboot\`,
-	}
-	for _, m := range highMarkers {
-		if strings.Contains(norm, m) {
-			return true, "high"
-		}
-	}
-
-	if idx := strings.Index(norm, `\services\`); idx >= 0 {
-		return classifyServiceRegistryPath(op, norm[idx+len(`\services\`):])
-	}
-
-	return false, ""
-}
-
-func classifyServiceRegistryPath(op, rest string) (bool, string) {
-	rest = strings.Trim(rest, `\`)
-	if rest == "" {
-		return false, ""
-	}
-
-	// Exclude noisy internal Windows service state/counter subtrees.
-	if rest == `sharedaccess\epoch` || strings.HasPrefix(rest, `sharedaccess\epoch\`) {
-		return false, ""
-	}
-	for _, noise := range []string{`\performance`, `\counters`, `\statistics`, `\state`, `\enum`, `\wmi`} {
-		if strings.HasSuffix(rest, noise) || strings.Contains(rest, noise+`\`) {
-			return false, ""
-		}
-	}
-
-	// Firewall policy changes under SharedAccess are security-relevant.
-	if strings.Contains(rest, `\parameters\firewallpolicy\`) || strings.HasSuffix(rest, `\parameters\firewallpolicy`) {
-		return true, "high"
-	}
-
-	// Classic service persistence / hijacking values.
-	for _, value := range []string{`\imagepath`, `\servicedll`, `\start`, `\type`, `\failurecommand`, `\errorcontrol`, `\objectname`} {
-		if strings.HasSuffix(rest, value) {
-			return true, "high"
-		}
-	}
-
-	// Direct creation of a new service key: Services\<ServiceName>.
-	if strings.EqualFold(strings.TrimSpace(op), "create") && !strings.Contains(rest, `\`) {
-		return true, "high"
-	}
-
-	return false, ""
+	return true, cls.InitialSeverity
 }
 
 // RegistryEventDeduper suppresses repeated identical registry events from the
