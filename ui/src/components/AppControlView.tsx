@@ -42,10 +42,36 @@ const MODE_OPTIONS = [
   { id: 'strict_allowlist', title: 'Lista Blanca Estricta', desc: 'Solo permite editores firmados y hashes aprobados.' },
 ] as const;
 
+const DEFAULT_POLICY: AppControlPolicy = {
+  mode: 'off',
+  block_installers: true,
+  block_portable_user_paths: true,
+  block_removable_drives: true,
+  block_unauthorized_scripts: false,
+  allow_signed_trusted_publishers: true,
+  auto_quarantine_blocked: false,
+  notify_user: true,
+  trusted_publishers: [
+    'Microsoft Corporation',
+    'Microsoft Windows',
+    'Google LLC',
+    'Mozilla Corporation',
+    'Apple Inc.',
+    'Sentinel',
+    'AlcazabaEDR',
+  ],
+  allowed_paths: [],
+  allowed_hashes: [],
+  allowed_names: [],
+  blocked_hashes: [],
+  blocked_names: [],
+  version: 1,
+};
+
 export function AppControlView() {
-  const [policy, setPolicy] = useState<AppControlPolicy | null>(null);
+  const [policy, setPolicy] = useState<AppControlPolicy>(DEFAULT_POLICY);
   const [events, setEvents] = useState<AppControlEvent[]>([]);
-  const [publishersText, setPublishersText] = useState('');
+  const [publishersText, setPublishersText] = useState(DEFAULT_POLICY.trusted_publishers.join('\n'));
   const [pathsText, setPathsText] = useState('');
   const [hashesText, setHashesText] = useState('');
   const [blockedNamesText, setBlockedNamesText] = useState('');
@@ -55,18 +81,28 @@ export function AppControlView() {
   const load = async () => {
     setLoading(true);
     try {
-      const [pRes, eRes] = await Promise.all([
-        apiFetch('/api/v1/appcontrol/policy').then(r => r.json()),
-        apiFetch('/api/v1/appcontrol/events?limit=100').then(r => r.json()),
+      const [pResp, eResp] = await Promise.all([
+        apiFetch('/appcontrol/policy'),
+        apiFetch('/appcontrol/events?limit=100'),
       ]);
-      if (pRes && pRes.mode) {
-        setPolicy(pRes);
-        setPublishersText((pRes.trusted_publishers || []).join('\n'));
-        setPathsText((pRes.allowed_paths || []).join('\n'));
-        setHashesText((pRes.allowed_hashes || []).join('\n'));
-        setBlockedNamesText((pRes.blocked_names || []).join('\n'));
+      if (pResp.ok) {
+        const pRes = await pResp.json();
+        if (pRes && pRes.mode) {
+          setPolicy(pRes);
+          setPublishersText((pRes.trusted_publishers || []).join('\n'));
+          setPathsText((pRes.allowed_paths || []).join('\n'));
+          setHashesText((pRes.allowed_hashes || []).join('\n'));
+          setBlockedNamesText((pRes.blocked_names || []).join('\n'));
+        }
+      } else {
+        setStatusMsg(`Error al cargar política (HTTP ${pResp.status}). Verifica que el servidor esté en v2.0.0+.`);
       }
-      setEvents(eRes.events || []);
+      if (eResp.ok) {
+        const eRes = await eResp.json();
+        setEvents(eRes.events || []);
+      }
+    } catch (e) {
+      setStatusMsg(`Error de conexión con el servidor: ${e instanceof Error ? e.message : 'desconocido'}`);
     } finally {
       setLoading(false);
     }
@@ -90,7 +126,7 @@ export function AppControlView() {
         allowed_hashes: toList(hashesText),
         blocked_names: toList(blockedNamesText),
       };
-      const res = await apiFetch('/api/v1/appcontrol/policy', {
+      const res = await apiFetch('/appcontrol/policy', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(body),
@@ -109,7 +145,7 @@ export function AppControlView() {
 
   const approve = async (kind: 'sha256' | 'publisher', value: string) => {
     if (!value) return;
-    const res = await apiFetch('/api/v1/appcontrol/approve', {
+    const res = await apiFetch('/appcontrol/approve', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ kind, value }),

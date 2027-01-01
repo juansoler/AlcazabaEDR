@@ -67,13 +67,13 @@ export function ApexCommandView() {
     setLoading(true);
     try {
       const [pbRes, stRes, idRes, cldRes, bmRes, cmpRes, audRes] = await Promise.all([
-        apiFetch('/api/v1/soar/playbooks').then(r => r.json()).catch(() => ({ playbooks: [] })),
-        apiFetch('/api/v1/storylines').then(r => r.json()).catch(() => ({ storylines: [] })),
-        apiFetch('/api/v1/xdr/identity/profiles').then(r => r.json()).catch(() => ({ profiles: [] })),
-        apiFetch('/api/v1/xdr/cloud/findings').then(r => r.json()).catch(() => ({ findings: [] })),
-        apiFetch('/api/v1/benchmark/scorecard').then(r => r.json()).catch(() => null),
-        apiFetch('/api/v1/enterprise/compliance').then(r => r.json()).catch(() => ({ frameworks: [] })),
-        apiFetch('/api/v1/enterprise/audit/verify').then(r => r.json()).catch(() => null),
+        apiFetch('/soar/playbooks').then(r => r.ok ? r.json() : { playbooks: [] }).catch(() => ({ playbooks: [] })),
+        apiFetch('/storylines').then(r => r.ok ? r.json() : { storylines: [] }).catch(() => ({ storylines: [] })),
+        apiFetch('/xdr/identity/profiles').then(r => r.ok ? r.json() : { profiles: [] }).catch(() => ({ profiles: [] })),
+        apiFetch('/xdr/cloud/findings').then(r => r.ok ? r.json() : { findings: [] }).catch(() => ({ findings: [] })),
+        apiFetch('/benchmark/scorecard').then(r => r.ok ? r.json() : null).catch(() => null),
+        apiFetch('/enterprise/compliance').then(r => r.ok ? r.json() : { frameworks: [] }).catch(() => ({ frameworks: [] })),
+        apiFetch('/enterprise/audit/verify').then(r => r.ok ? r.json() : null).catch(() => null),
       ]);
       setPlaybooks(pbRes.playbooks || []);
       setStorylines(stRes.storylines || []);
@@ -94,7 +94,7 @@ export function ApexCommandView() {
   const runSIEMQuery = async () => {
     setSiemError(null);
     try {
-      const res = await apiFetch('/api/v1/siem/query', {
+      const res = await apiFetch('/siem/query', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ query }),
@@ -114,7 +114,7 @@ export function ApexCommandView() {
   const runBenchmark = async () => {
     setLoading(true);
     try {
-      const res = await apiFetch('/api/v1/benchmark/run', { method: 'POST' });
+      const res = await apiFetch('/benchmark/run', { method: 'POST' });
       const data = await res.json();
       if (res.ok) setScorecard(data);
     } finally {
