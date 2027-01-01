@@ -7,12 +7,14 @@ import (
 
 	"github.com/gin-gonic/gin"
 
+	pb "sentinel/pkg/common"
 	"sentinel/pkg/server/aiadversary"
 	"sentinel/pkg/server/aisoc"
 	"sentinel/pkg/server/attackgraph"
 	"sentinel/pkg/server/deception"
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/enterprise"
+	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/protection"
 	"sentinel/pkg/server/radar"
 	"sentinel/pkg/server/surface"
@@ -23,16 +25,17 @@ import (
 // (P2 Exposure & Attack Path Graph, P3 AI Adversary/Deception/Radar/Protection,
 // P4 Multi-Agent AI SOC, P5 Enterprise Approvals & Prometheus metrics).
 type PredictiveServer struct {
-	server      *Server
-	vulnEngine  *vuln.Engine
-	surfaceEng  *surface.Engine
-	attackGraph *attackgraph.Graph
-	adversary   *aiadversary.Detector
-	deception   *deception.Manager
-	protection  *protection.Engine
-	aisocCoord  *aisoc.Coordinator
-	approvals   *enterprise.ApprovalManager
-	drillMgr    *DrillSessionManager
+	server         *Server
+	responseServer *ResponseServer
+	vulnEngine     *vuln.Engine
+	surfaceEng     *surface.Engine
+	attackGraph    *attackgraph.Graph
+	adversary      *aiadversary.Detector
+	deception      *deception.Manager
+	protection     *protection.Engine
+	aisocCoord     *aisoc.Coordinator
+	approvals      *enterprise.ApprovalManager
+	drillMgr       *DrillSessionManager
 }
 
 func NewPredictiveServer() *PredictiveServer {
@@ -58,6 +61,31 @@ func (ps *PredictiveServer) SetServer(s *Server) {
 		return
 	}
 	ps.server = s
+}
+
+// SetResponseServer links ResponseServer so real-agent drills can dispatch gRPC probes and sandbox actions.
+func (ps *PredictiveServer) SetResponseServer(rs *ResponseServer) {
+	if ps == nil {
+		return
+	}
+	ps.responseServer = rs
+}
+
+// ObserveLiveDrillEvent correlates real endpoint drill events arriving via gRPC with their active session.
+func (ps *PredictiveServer) ObserveLiveDrillEvent(ev *pb.Event, res ingest.Result) {
+	if ps == nil || ps.drillMgr == nil {
+		return
+	}
+	ps.drillMgr.ObserveLiveDrillEvent(ev, res)
+}
+
+// ShouldSuppressAutoPrevention prevents automatic server-side containment from disrupting
+// endpoints running an active safe drill.
+func (ps *PredictiveServer) ShouldSuppressAutoPrevention(alert detection.Alert) bool {
+	if ps == nil || ps.drillMgr == nil {
+		return false
+	}
+	return ps.drillMgr.ShouldSuppressAutoPrevention(alert)
 }
 
 // IngestAlert feeds live EDR alerts into predictive engines (AI Adversary & Kill-Chain tracking).
@@ -150,6 +178,7 @@ func (ps *PredictiveServer) SetupRoutes(api *gin.RouterGroup) {
 		drills.POST("/sessions/:id/resume", ps.ResumeDrillSession)
 		drills.POST("/sessions/:id/stop", ps.StopDrillSession)
 		drills.POST("/sessions/:id/respond", ps.RespondDrillSession)
+		drills.POST("/sessions/:id/cleanup-sandbox", requireAdmin(), ps.CleanupDrillSandbox)
 		drills.DELETE("/cleanup", requireAdmin(), ps.CleanupDrills)
 	}
 

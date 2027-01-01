@@ -1271,6 +1271,7 @@ export default function SentinelDashboard() {
 
           {activeTab === 'drills' && (
             <DrillsView
+              agents={agents}
               currentUser={currentUser}
               wsConnected={wsConnected}
               latestDrillUpdate={latestDrillUpdate}

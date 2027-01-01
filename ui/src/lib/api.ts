@@ -1063,6 +1063,9 @@ export async function startDrillSession(payload: {
   mode: 'realtime' | 'step';
   speed?: 'slow' | 'normal' | 'fast';
   host_id?: string;
+  target_type?: 'sim' | 'agent';
+  containment_mode?: 'observe_only' | 'sandbox_containment';
+  confirmed?: boolean;
 }): Promise<DrillSession> {
   const res = await apiFetch('/drills/sessions', {
     method: 'POST',
@@ -1125,6 +1128,13 @@ export async function runDrillBatch(scenario = 'all'): Promise<DrillBatchRespons
   const data = await res.json().catch(() => ({}));
   if (!res.ok) throw new Error(data.error || `Error ejecutando batería de simulacros (${res.status})`);
   return data as DrillBatchResponse;
+}
+
+export async function cleanupDrillSandbox(id: string): Promise<{ message: string }> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}/cleanup-sandbox`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error limpiando sandbox (${res.status})`);
+  return data;
 }
 
 export async function cleanupDrillData(): Promise<{

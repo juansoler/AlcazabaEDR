@@ -9,16 +9,17 @@ import {
   UploadCloud, Zap
 } from 'lucide-react';
 import type {
-  DrillBatchResponse, DrillCategorySummary, DrillScenario, DrillSession,
+  Agent, DrillBatchResponse, DrillCategorySummary, DrillScenario, DrillSession,
   DrillStepExecution, DrillTelemetryItem, UserAccount
 } from '@/lib/types';
 import {
-  cleanupDrillData, fetchDrillCatalog, fetchDrillSession, fetchDrillSessions,
+  cleanupDrillData, cleanupDrillSandbox, fetchDrillCatalog, fetchDrillSession, fetchDrillSessions,
   pauseDrillSession, respondDrillSession, resumeDrillSession, runDrillBatch,
   startDrillSession, stepDrillSession, stopDrillSession
 } from '@/lib/api';
 
 interface DrillsViewProps {
+  agents?: Agent[];
   currentUser: UserAccount;
   wsConnected: boolean;
   latestDrillUpdate: DrillSession | null;
@@ -89,6 +90,7 @@ const RESPONSE_BUTTONS = [
 ];
 
 export function DrillsView({
+  agents = [],
   currentUser,
   wsConnected,
   latestDrillUpdate,
@@ -97,6 +99,10 @@ export function DrillsView({
 }: DrillsViewProps) {
   const canExecute = currentUser.role !== 'viewer';
   const isAdmin = currentUser.role === 'admin';
+  const onlineAgents = useMemo(
+    () => agents.filter(a => a.streamConnected || a.status === 'online'),
+    [agents]
+  );
 
   const [scenarios, setScenarios] = useState<DrillScenario[]>([]);
   const [categories, setCategories] = useState<DrillCategorySummary[]>([]);
@@ -109,6 +115,10 @@ export function DrillsView({
   const [selectedScenarioId, setSelectedScenarioId] = useState<string>('ransomware');
 
   // Config for launching session
+  const [targetType, setTargetType] = useState<'sim' | 'agent'>('sim');
+  const [selectedAgentId, setSelectedAgentId] = useState<string>('');
+  const [containmentMode, setContainmentMode] = useState<'observe_only' | 'sandbox_containment'>('observe_only');
+  const [realAgentConfirmed, setRealAgentConfirmed] = useState(false);
   const [runMode, setRunMode] = useState<'realtime' | 'step'>('realtime');
   const [speed, setSpeed] = useState<'slow' | 'normal' | 'fast'>('normal');
   const [customHost, setCustomHost] = useState('');
@@ -243,6 +253,47 @@ export function DrillsView({
 
   const handleStart = async () => {
     if (!selectedScenario || !canExecute) return;
+    if (targetType === 'agent') {
+      if (!isAdmin) {
+        onNotify('Solo un administrador puede ejecutar simulacros en un agente real', 'error');
+        return;
+      }
+      const chosenAgent = selectedAgentId || onlineAgents[0]?.hostId || '';
+      if (!chosenAgent) {
+        onNotify('No hay ningún agente online seleccionado', 'warning');
+        return;
+      }
+      if (!realAgentConfirmed) {
+        onNotify('Marca la confirmación explícita antes de lanzar un simulacro sobre un equipo real', 'warning');
+        return;
+      }
+      setBusyAction('start');
+      try {
+        const sess = await startDrillSession({
+          scenario_id: selectedScenario.id,
+          mode: runMode,
+          speed,
+          host_id: chosenAgent,
+          target_type: 'agent',
+          containment_mode: containmentMode,
+          confirmed: true,
+        });
+        setActiveSession(sess);
+        setSelectedStepIdx('all');
+        setInspectorTab('telemetry');
+        setSessions(prev => [sess, ...prev.filter(s => s.id !== sess.id)].slice(0, 50));
+        onNotify(
+          `Simulacro REAL "${selectedScenario.title}" iniciado en ${sess.agent_hostname || sess.host_id}`,
+          'info'
+        );
+      } catch (err) {
+        onNotify(err instanceof Error ? err.message : 'No se pudo iniciar el simulacro en agente real', 'error');
+      } finally {
+        setBusyAction(null);
+      }
+      return;
+    }
+
     setBusyAction('start');
     try {
       const host = customHost.trim() || selectedScenario.default_host;
@@ -251,6 +302,7 @@ export function DrillsView({
         mode: runMode,
         speed,
         host_id: host,
+        target_type: 'sim',
       });
       setActiveSession(sess);
       setSelectedStepIdx('all');
@@ -264,6 +316,21 @@ export function DrillsView({
       );
     } catch (err) {
       onNotify(err instanceof Error ? err.message : 'No se pudo iniciar el simulacro', 'error');
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleCleanupSandbox = async () => {
+    if (!activeSession || activeSession.target_type !== 'agent' || !isAdmin) return;
+    setBusyAction('cleanup-sb');
+    try {
+      const res = await cleanupDrillSandbox(activeSession.id);
+      onNotify(res.message || 'Sandbox temporal limpiado en el agente', 'success');
+      const updated = await fetchDrillSession(activeSession.id);
+      setActiveSession(updated);
+    } catch (err) {
+      onNotify(err instanceof Error ? err.message : 'Error limpiando sandbox en agente', 'error');
     } finally {
       setBusyAction(null);
     }
@@ -745,6 +812,94 @@ export function DrillsView({
                   )}
                 </div>
 
+                {/* Target selector (SIM-* vs Real Agent) */}
+                <div className="pt-2 border-t border-slate-800 space-y-3">
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => { setTargetType('sim'); setRealAgentConfirmed(false); }}
+                      className={`px-3 py-2 rounded-lg text-xs font-semibold border flex items-center justify-center gap-2 transition-colors ${
+                        targetType === 'sim'
+                          ? 'bg-emerald-600/20 border-emerald-500 text-emerald-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-600'
+                      }`}
+                    >
+                      <FlaskConical className="w-3.5 h-3.5" />
+                      Entorno Aislado (SIM-*)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTargetType('agent');
+                        if (!selectedAgentId && onlineAgents.length > 0) {
+                          setSelectedAgentId(onlineAgents[0].hostId);
+                        }
+                      }}
+                      className={`px-3 py-2 rounded-lg text-xs font-semibold border flex items-center justify-center gap-2 transition-colors ${
+                        targetType === 'agent'
+                          ? 'bg-orange-600/20 border-orange-500 text-orange-200'
+                          : 'bg-slate-950 border-slate-800 text-slate-400 hover:border-slate-600'
+                      }`}
+                    >
+                      <Server className="w-3.5 h-3.5" />
+                      Agente Real ({onlineAgents.length} online)
+                    </button>
+                  </div>
+
+                  {targetType === 'agent' && (
+                    <div className="bg-orange-950/20 border border-orange-500/40 rounded-lg p-3 space-y-2.5 text-xs">
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-[11px] text-orange-200/80 mb-1">Equipo objetivo (online)</label>
+                          <select
+                            value={selectedAgentId}
+                            onChange={e => setSelectedAgentId(e.target.value)}
+                            disabled={onlineAgents.length === 0}
+                            className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                          >
+                            {onlineAgents.length === 0 ? (
+                              <option value="">Sin agentes online</option>
+                            ) : (
+                              onlineAgents.map(a => (
+                                <option key={a.hostId} value={a.hostId}>
+                                  {a.hostname} ({a.os}) · {a.ip || a.hostId} · v{a.version || 'dev'}
+                                </option>
+                              ))
+                            )}
+                          </select>
+                        </div>
+                        <div>
+                          <label className="block text-[11px] text-orange-200/80 mb-1">Política de prevención durante simulacro</label>
+                          <select
+                            value={containmentMode}
+                            onChange={e => setContainmentMode(e.target.value as 'observe_only' | 'sandbox_containment')}
+                            className="w-full px-2.5 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-white"
+                          >
+                            <option value="observe_only">Solo observación (Seguro — sin auto-contención)</option>
+                            <option value="sandbox_containment">Probar contención real en sandbox (cuarentena / kill PID)</option>
+                          </select>
+                        </div>
+                      </div>
+                      <label className="flex items-start gap-2 text-[11px] text-orange-100 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={realAgentConfirmed}
+                          onChange={e => setRealAgentConfirmed(e.target.checked)}
+                          disabled={!isAdmin}
+                          className="mt-0.5 rounded border-orange-500/60"
+                        />
+                        <span>
+                          Confirmo ejecutar probes <b>inocuos y reversibles</b> dentro del sandbox temporal{' '}
+                          <code className="text-cyan-300">sentinel-drill-*</code> de este equipo real. No se ejecutarán comandos destructivos ni se aislará el host.
+                        </span>
+                      </label>
+                      {!isAdmin && (
+                        <div className="text-[11px] text-red-300">Solo los administradores pueden lanzar simulacros sobre agentes reales.</div>
+                      )}
+                    </div>
+                  )}
+                </div>
+
                 {/* Config + Action Controls */}
                 <div className="grid grid-cols-1 md:grid-cols-12 gap-3 pt-2 border-t border-slate-800 items-end">
                   <div className="md:col-span-4">
@@ -786,13 +941,14 @@ export function DrillsView({
                   </div>
 
                   <div className="md:col-span-5">
-                    <label className="block text-[11px] text-slate-400 mb-1">Host simulado (siempre prefijo SIM-*)</label>
+                    <label className="block text-[11px] text-slate-400 mb-1">Host simulado (solo modo SIM-*)</label>
                     <input
                       type="text"
                       value={customHost}
                       onChange={e => setCustomHost(e.target.value)}
+                      disabled={targetType === 'agent'}
                       placeholder={selectedScenario.default_host}
-                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-cyan-300 font-mono placeholder-slate-600"
+                      className="w-full px-3 py-2 rounded-lg bg-slate-950 border border-slate-700 text-xs text-cyan-300 font-mono placeholder-slate-600 disabled:opacity-40"
                     />
                   </div>
                 </div>
@@ -802,11 +958,20 @@ export function DrillsView({
                     <>
                       <button
                         onClick={handleStart}
-                        disabled={busyAction !== null}
-                        className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50"
+                        disabled={
+                          busyAction !== null ||
+                          (targetType === 'agent' && (!isAdmin || !realAgentConfirmed || onlineAgents.length === 0))
+                        }
+                        className={`px-4 py-2 rounded-lg text-white text-xs font-semibold flex items-center gap-1.5 disabled:opacity-50 ${
+                          targetType === 'agent' ? 'bg-orange-600 hover:bg-orange-500' : 'bg-emerald-600 hover:bg-emerald-500'
+                        }`}
                       >
                         {busyAction === 'start' ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3.5 h-3.5" />}
-                        {displaySession && displaySession.scenario_id === selectedScenario.id ? 'Reiniciar Simulacro' : 'Iniciar Simulacro'}
+                        {targetType === 'agent'
+                          ? 'Lanzar en Agente Real'
+                          : displaySession && displaySession.scenario_id === selectedScenario.id
+                          ? 'Reiniciar Simulacro'
+                          : 'Iniciar Simulacro'}
                       </button>
 
                       {displaySession && (displaySession.status === 'paused' || displaySession.status === 'running') &&
@@ -871,6 +1036,35 @@ export function DrillsView({
                   )}
                 </div>
               </div>
+
+              {/* Real Agent Sandbox Banner */}
+              {displaySession && displaySession.target_type === 'agent' && (
+                <div className="bg-orange-950/25 border border-orange-500/40 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-semibold text-orange-200 flex items-center gap-2">
+                      <Server className="w-4 h-4 text-orange-400" />
+                      AGENTE REAL EN VIVO · {displaySession.agent_hostname || displaySession.host_id} ({displaySession.agent_os || 'os'})
+                      <span className="px-1.5 py-0.5 rounded bg-orange-500/20 border border-orange-500/40 text-[10px]">
+                        {displaySession.containment_mode === 'sandbox_containment' ? 'CONTENCIÓN SANDBOX' : 'SOLO OBSERVACIÓN'}
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-300 font-mono truncate">
+                      {displaySession.sandbox_dir ? `Sandbox: ${displaySession.sandbox_dir}` : 'Sandbox temporal pendiente...'}
+                      {displaySession.sandbox_pid ? ` · Dummy PID: ${displaySession.sandbox_pid}` : ''}
+                    </div>
+                  </div>
+                  {isAdmin && (
+                    <button
+                      onClick={handleCleanupSandbox}
+                      disabled={busyAction === 'cleanup-sb'}
+                      className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-red-900/50 border border-slate-700 text-slate-200 text-xs flex items-center gap-1.5 shrink-0"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Limpiar Sandbox
+                    </button>
+                  )}
+                </div>
+              )}
 
               {/* Animated Pipeline Visualizer */}
               <div className="bg-slate-900/80 border border-slate-800 rounded-xl p-4 space-y-3">
@@ -986,6 +1180,16 @@ export function DrillsView({
                           </div>
                         </div>
                         <p className="text-[11px] text-slate-400 mt-1 line-clamp-2">{stepObj.description}</p>
+                        {stepObj.error && (
+                          <div className="mt-1.5 text-[10px] text-red-300 bg-red-950/40 border border-red-800/40 rounded px-2 py-1">
+                            {stepObj.error}
+                          </div>
+                        )}
+                        {stepObj.agent_probe?.safe_equivalence_note && (
+                          <div className="mt-1.5 text-[10px] text-cyan-300/90 truncate" title={stepObj.agent_probe.safe_equivalence_note}>
+                            🛡 {stepObj.agent_probe.safe_equivalence_note}
+                          </div>
+                        )}
                         <div className="flex flex-wrap items-center justify-between gap-1 mt-2 text-[10px] font-mono">
                           <span className={`px-1.5 py-0.5 rounded border uppercase ${TELEMETRY_BADGE[stepObj.telemetry_type] || TELEMETRY_BADGE.hash}`}>
                             {stepObj.telemetry_type}
@@ -1203,12 +1407,19 @@ export function DrillsView({
                       ) : (
                         <>
                           <div className="text-xs text-slate-400">
-                            Practica la respuesta ante incidentes de forma 100% segura sobre <code className="text-cyan-300">{displaySession.host_id}</code>. Ningún equipo real se verá afectado.
+                            {displaySession.target_type === 'agent' && displaySession.containment_mode === 'sandbox_containment'
+                              ? <>Modo <b>Contención Real en Sandbox</b> sobre <code className="text-orange-300">{displaySession.agent_hostname || displaySession.host_id}</code>: <b>Cuarentena Archivo</b> y <b>Terminar Proceso</b> ejecutan acciones gRPC reales únicamente sobre artefactos del sandbox temporal.</>
+                              : <>Practica la respuesta ante incidentes de forma 100% segura sobre <code className="text-cyan-300">{displaySession.host_id}</code>. Ningún equipo real se verá afectado.</>}
                           </div>
                           <div className="flex flex-wrap gap-2">
                             {RESPONSE_BUTTONS.map(btn => {
                               const Icon = btn.icon;
                               const isRec = selectedScenario.recommended_actions.includes(btn.id);
+                              const isRealAction =
+                                displaySession.target_type === 'agent' &&
+                                displaySession.containment_mode === 'sandbox_containment' &&
+                                ((btn.id === 'quarantine_file' && Boolean(displaySession.sandbox_file_path)) ||
+                                  (btn.id === 'terminate_process' && Boolean(displaySession.sandbox_pid)));
                               return (
                                 <button
                                   key={btn.id}
@@ -1221,7 +1432,12 @@ export function DrillsView({
                                   {busyAction === `resp-${btn.id}`
                                     ? <Loader2 className="w-3.5 h-3.5 animate-spin" />
                                     : <Icon className="w-3.5 h-3.5" />}
-                                  {btn.label}
+                                  <span>{btn.label}</span>
+                                  {isRealAction && (
+                                    <span className="ml-1 px-1 py-0.2 rounded bg-black/40 text-[9px] font-bold uppercase">
+                                      REAL
+                                    </span>
+                                  )}
                                 </button>
                               );
                             })}

@@ -64,6 +64,7 @@ type ActionParameters struct {
 	URLBlocklistSync *common.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
 	VPatchSync       *common.VirtualPatchSyncPayload `json:"vpatch_sync,omitempty"`
 	EndpointAuthSync *common.EndpointAuthSyncPayload `json:"endpoint_auth_sync,omitempty"`
+	DrillProbe       *common.DrillProbeRequest       `json:"drill_probe,omitempty"`
 }
 
 // actionResult is the outcome of an action executed on the endpoint.
@@ -122,6 +123,8 @@ var supportedActions = map[string]bool{
 	"check_os_updates":         true,
 	"apply_os_updates":         true,
 	"power_control":            true,
+	"run_drill_probe":          true,
+	"cleanup_drill_sandbox":    true,
 }
 
 // parseAction validates an action and decodes its parameters.
@@ -144,7 +147,8 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 		switch kind {
 		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "sync_vpatch_rules", "vpatch_status", "sync_endpoint_auth", "live_query", "posture_scan", "software_inventory",
 			"system_resources", "software_install", "software_update", "software_uninstall",
-			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control":
+			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control",
+			"run_drill_probe", "cleanup_drill_sandbox":
 			params.TargetID = globalState.HostID()
 		case "restore_quarantine", "delete_quarantine":
 			if params.QuarantineID != "" {
@@ -384,6 +388,10 @@ func executeAction(action *pb.Action) actionResult {
 			return actionFail("%v", err)
 		}
 		return actionOK("%s", msg)
+	case "run_drill_probe":
+		return runDrillProbeAction(params.DrillProbe)
+	case "cleanup_drill_sandbox":
+		return cleanupDrillSandboxAction(params.DrillProbe, params.TargetID)
 	}
 	return actionFail("unsupported action type %q", action.ActionType)
 }

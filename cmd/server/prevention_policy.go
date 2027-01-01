@@ -384,6 +384,9 @@ func (rs *ResponseServer) EvaluateAutoPrevention(alert detection.Alert) bool {
 	if rs == nil || rs.prevention == nil || alert.HostID == "" {
 		return false
 	}
+	if rs.isDrillSafeSuppress != nil && rs.isDrillSafeSuppress(alert) {
+		return false
+	}
 	// SSH connection alerts are visibility notifications for admins; never auto-kill SSH.
 	if strings.HasPrefix(strings.ToLower(alert.RuleID), "ssh/") {
 		return false

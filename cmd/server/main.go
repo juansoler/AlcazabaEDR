@@ -904,6 +904,8 @@ func main() {
 	server.vpatchServer = vpatchServer
 	server.predictiveServer = NewPredictiveServer()
 	server.predictiveServer.SetServer(server)
+	server.predictiveServer.SetResponseServer(responseServer)
+	responseServer.isDrillSafeSuppress = server.predictiveServer.ShouldSuppressAutoPrevention
 	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
 
 	endpointAuthMgr := NewEndpointAuthManager(startupCtx, pgClient, "data", streamManager)

@@ -13,6 +13,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	pb "sentinel/pkg/common"
+	"sentinel/pkg/server/actions"
 	"sentinel/pkg/server/detection"
 	"sentinel/pkg/server/ingest"
 	"sentinel/pkg/server/pipeline"
@@ -313,5 +314,198 @@ checkRBAC:
 	// Viewer is blocked by combinedAuth on mutations (POST /api/v1/drills/sessions)
 	if isViewerAllowedMutation(http.MethodPost, "/api/v1/drills/sessions") {
 		t.Fatal("viewer must not be allowed to POST /api/v1/drills/sessions")
+	}
+}
+
+type drillCallbackStream struct {
+	fakeAgentStream
+	rs      *ResponseServer
+	srv     *Server
+	hostID  string
+	actions []string
+}
+
+func (s *drillCallbackStream) Send(a *pb.Action) error {
+	if err := s.fakeAgentStream.Send(a); err != nil {
+		return err
+	}
+	s.actions = append(s.actions, a.ActionType)
+	go func() {
+		switch a.ActionType {
+		case "run_drill_probe":
+			var p actionDispatchParams
+			_ = json.Unmarshal(a.Parameters, &p)
+			probeRes := pb.DrillProbeResult{
+				SessionID:       p.DrillProbe.SessionID,
+				ScenarioID:      p.DrillProbe.ScenarioID,
+				StepIndex:       p.DrillProbe.StepIndex,
+				HostID:          s.hostID,
+				Hostname:        "WIN-REAL-01",
+				OS:              "windows",
+				Arch:            "amd64",
+				SandboxDir:      `C:\Temp\sentinel-drill-real`,
+				SandboxFilePath: `C:\Temp\sentinel-drill-real\eicar.exe`,
+				SandboxPID:      42424,
+				EventsEmitted:   1,
+				ActionsPerformed: []string{
+					"EICAR creado en sandbox",
+				},
+			}
+			// Simulate real event arriving through gRPC processEvent
+			s.srv.processEvent(context.Background(), &pb.Event{
+				EventId:   p.DrillProbe.EventIDPrefix + "yara",
+				HostId:    s.hostID,
+				EventType: pb.EventType_EVENT_TYPE_HASH,
+				Timestamp: time.Now().Unix(),
+				EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+					FilePath:    probeRes.SandboxFilePath,
+					Sha256:      "275a021bbfb6489e54d471899f7db9d1663fc695ec2fe2a2c4538aabf651fd0f",
+					ProcessName: "yara:Win32_Polymorphic_Virus|critical|Win32.Sality.Gen",
+					Pid:         42424,
+					Timestamp:   time.Now().Unix(),
+				}},
+			})
+			raw, _ := json.Marshal(probeRes)
+			s.rs.HandleActionResult(&pb.ActionResult{ActionId: a.ActionId, Success: true, Result: raw})
+		case "quarantine":
+			s.rs.HandleActionResult(&pb.ActionResult{ActionId: a.ActionId, Success: true, Result: []byte("quarantined sandbox file")})
+		case "terminate":
+			s.rs.HandleActionResult(&pb.ActionResult{ActionId: a.ActionId, Success: true, Result: []byte("terminated dummy pid")})
+		case "cleanup_drill_sandbox":
+			s.rs.HandleActionResult(&pb.ActionResult{ActionId: a.ActionId, Success: true, Result: []byte("sandbox cleaned")})
+		}
+	}()
+	return nil
+}
+
+func TestDrillRealAgent_RBACConfirmationAndEndToEnd(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	ps := newRealIngestPredictiveServer(t)
+	sm := NewAgentStreamManager()
+	am := actions.NewActionManager()
+	am.SetDryRun(false)
+	am.SetRequireApproval(false)
+	rs := NewResponseServer(nil, t.TempDir(), sm, am)
+	rs.resultWaitTimeout = 3 * time.Second
+	rs.isDrillSafeSuppress = ps.ShouldSuppressAutoPrevention
+
+	ps.server.streamManager = sm
+	ps.server.agents = map[string]*AgentInfo{
+		"REAL-WIN-01": {HostID: "REAL-WIN-01", Hostname: "WIN-REAL-01", OS: "windows", Status: "online"},
+	}
+	ps.server.predictiveServer = ps
+	ps.SetResponseServer(rs)
+
+	// 1. Analyst forbidden for real agent drills
+	rAnalyst := gin.New()
+	apiAn := rAnalyst.Group("/api/v1")
+	apiAn.Use(func(c *gin.Context) { c.Set("auth_role", RoleAnalyst); c.Next() })
+	ps.SetupRoutes(apiAn)
+
+	wForb := httptest.NewRecorder()
+	reqForb := httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions",
+		bytes.NewReader([]byte(`{"scenario_id":"virus_eicar_yara","target_type":"agent","host_id":"REAL-WIN-01","confirmed":true}`)))
+	reqForb.Header.Set("Content-Type", "application/json")
+	rAnalyst.ServeHTTP(wForb, reqForb)
+	if wForb.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for analyst on real-agent drill, got %d", wForb.Code)
+	}
+
+	// Admin router
+	rAdmin := gin.New()
+	apiAd := rAdmin.Group("/api/v1")
+	apiAd.Use(func(c *gin.Context) { c.Set("auth_role", RoleAdmin); c.Set("auth_username", "admin"); c.Next() })
+	ps.SetupRoutes(apiAd)
+
+	// 2. Missing confirmation -> 400
+	wNoConf := httptest.NewRecorder()
+	reqNoConf := httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions",
+		bytes.NewReader([]byte(`{"scenario_id":"virus_eicar_yara","target_type":"agent","host_id":"REAL-WIN-01","confirmed":false}`)))
+	reqNoConf.Header.Set("Content-Type", "application/json")
+	rAdmin.ServeHTTP(wNoConf, reqNoConf)
+	if wNoConf.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 without confirmation, got %d", wNoConf.Code)
+	}
+
+	// 3. Offline agent -> 409
+	wOff := httptest.NewRecorder()
+	reqOff := httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions",
+		bytes.NewReader([]byte(`{"scenario_id":"virus_eicar_yara","target_type":"agent","host_id":"REAL-WIN-01","confirmed":true}`)))
+	reqOff.Header.Set("Content-Type", "application/json")
+	rAdmin.ServeHTTP(wOff, reqOff)
+	if wOff.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for offline agent, got %d", wOff.Code)
+	}
+
+	// 4. Connected agent end-to-end with sandbox_containment
+	fakeStream := &drillCallbackStream{rs: rs, srv: ps.server, hostID: "REAL-WIN-01"}
+	sm.RegisterStream("REAL-WIN-01", fakeStream)
+
+	wStart := httptest.NewRecorder()
+	reqStart := httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions",
+		bytes.NewReader([]byte(`{"scenario_id":"virus_eicar_yara","mode":"step","target_type":"agent","containment_mode":"sandbox_containment","host_id":"REAL-WIN-01","confirmed":true}`)))
+	reqStart.Header.Set("Content-Type", "application/json")
+	rAdmin.ServeHTTP(wStart, reqStart)
+	if wStart.Code != http.StatusCreated {
+		t.Fatalf("expected 201 starting real-agent drill, got %d: %s", wStart.Code, wStart.Body.String())
+	}
+	var sess DrillSession
+	if err := json.Unmarshal(wStart.Body.Bytes(), &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+
+	// Suppression check: non-sandbox path MUST be suppressed, sandbox path allowed
+	if !ps.ShouldSuppressAutoPrevention(detection.Alert{HostID: "REAL-WIN-01", EventData: map[string]interface{}{"file_path": `C:\Users\alice\doc.txt`}}) {
+		t.Fatal("expected auto-prevention suppressed for non-sandbox path during real-agent drill")
+	}
+	if ps.ShouldSuppressAutoPrevention(detection.Alert{HostID: "REAL-WIN-01", EventData: map[string]interface{}{"file_path": `C:\Temp\sentinel-drill-real\eicar.exe`}}) {
+		t.Fatal("expected auto-prevention allowed for sandbox path in sandbox_containment mode")
+	}
+
+	// Advance step 0
+	wStep := httptest.NewRecorder()
+	rAdmin.ServeHTTP(wStep, httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions/"+sess.ID+"/step", nil))
+	if wStep.Code != http.StatusOK {
+		t.Fatalf("step 0 failed: %d %s", wStep.Code, wStep.Body.String())
+	}
+	if err := json.Unmarshal(wStep.Body.Bytes(), &sess); err != nil {
+		t.Fatalf("decode step: %v", err)
+	}
+	if sess.Steps[0].ExecutionSource != "real_agent" || sess.Steps[0].AgentProbe == nil {
+		t.Fatalf("expected real_agent execution with AgentProbe, got %+v", sess.Steps[0])
+	}
+	if sess.AlertsTriggered == 0 {
+		t.Fatalf("expected real YARA alert correlated on step 0, got 0")
+	}
+
+	// Real quarantine and terminate on sandbox artifacts
+	wQ := httptest.NewRecorder()
+	reqQ := httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions/"+sess.ID+"/respond",
+		bytes.NewReader([]byte(`{"action_type":"quarantine_file"}`)))
+	reqQ.Header.Set("Content-Type", "application/json")
+	rAdmin.ServeHTTP(wQ, reqQ)
+	if wQ.Code != http.StatusOK {
+		t.Fatalf("quarantine_file failed: %d %s", wQ.Code, wQ.Body.String())
+	}
+
+	wK := httptest.NewRecorder()
+	reqK := httptest.NewRequest(http.MethodPost, "/api/v1/drills/sessions/"+sess.ID+"/respond",
+		bytes.NewReader([]byte(`{"action_type":"terminate_process"}`)))
+	reqK.Header.Set("Content-Type", "application/json")
+	rAdmin.ServeHTTP(wK, reqK)
+	if wK.Code != http.StatusOK {
+		t.Fatalf("terminate_process failed: %d %s", wK.Code, wK.Body.String())
+	}
+
+	hasAction := func(want string) bool {
+		for _, a := range fakeStream.actions {
+			if a == want {
+				return true
+			}
+		}
+		return false
+	}
+	if !hasAction("run_drill_probe") || !hasAction("quarantine") || !hasAction("terminate") {
+		t.Fatalf("expected run_drill_probe, quarantine and terminate sent to agent, got %v", fakeStream.actions)
 	}
 }

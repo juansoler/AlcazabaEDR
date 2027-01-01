@@ -1517,6 +1517,24 @@ export interface DrillAlertSnapshot {
   timestamp: number;
 }
 
+export interface DrillProbeResult {
+  session_id: string;
+  scenario_id: string;
+  step_index: number;
+  host_id: string;
+  hostname: string;
+  os: string;
+  arch: string;
+  sandbox_dir: string;
+  sandbox_file_path?: string;
+  sandbox_pid?: number;
+  events_emitted: number;
+  local_yara_matches?: string[];
+  actions_performed?: string[];
+  safe_equivalence_note?: string;
+  duration_ms: number;
+}
+
 export interface DrillStepExecution {
   index: number;
   phase: string;
@@ -1525,7 +1543,9 @@ export interface DrillStepExecution {
   telemetry_type: string;
   mitre: string;
   expected_engine: string;
+  execution_source?: 'server_sim' | 'real_agent' | string;
   status: 'pending' | 'emitting' | 'analyzing' | 'detected' | 'clean' | string;
+  error?: string;
   started_at?: number;
   completed_at?: number;
   duration_ms?: number;
@@ -1533,6 +1553,7 @@ export interface DrillStepExecution {
   telemetry?: DrillTelemetryItem[];
   alerts?: DrillAlertSnapshot[];
   predictive_hits?: string[];
+  agent_probe?: DrillProbeResult;
 }
 
 export interface DrillResponseActionRecord {
@@ -1555,6 +1576,13 @@ export interface DrillSession {
   severity: string;
   mitre: string;
   host_id: string;
+  target_type?: 'sim' | 'agent' | string;
+  containment_mode?: 'observe_only' | 'sandbox_containment' | string;
+  agent_os?: string;
+  agent_hostname?: string;
+  sandbox_dir?: string;
+  sandbox_file_path?: string;
+  sandbox_pid?: number;
   mode: 'realtime' | 'step' | string;
   speed: 'slow' | 'normal' | 'fast' | string;
   status: 'running' | 'paused' | 'completed' | 'stopped' | string;

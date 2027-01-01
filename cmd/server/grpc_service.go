@@ -238,6 +238,10 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 
 	result := s.ingest.Process(ctx, event)
 
+	if s.predictiveServer != nil && event != nil && strings.HasPrefix(event.EventId, "drill_") {
+		s.predictiveServer.ObserveLiveDrillEvent(event, result)
+	}
+
 	// Keep a bounded cache of recent processes per (host, pid) so network alerts
 	// can attach cmdline, parent and user even if the process exits quickly.
 	if s.alertEnrichment != nil && result.Normalized != nil && result.Normalized.Process != nil {
