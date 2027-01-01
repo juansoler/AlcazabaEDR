@@ -53,7 +53,7 @@ func BuiltinProfiles() []TrustProfile {
 		{
 			Product:             "Windows Update",
 			Publisher:           "Microsoft",
-			ExpectedTasks:       []string{"WindowsUpdate", "UsoClient", "MusNotification", "Scheduled Start"},
+			ExpectedTasks:       []string{"WindowsUpdate", "UsoClient", "MusNotification", "Scheduled Start", "Schedule Work", "UpdateOrchestrator"},
 			ExpectedExecutables: []string{"UsoClient.exe", "wuauclt.exe", "MusNotification.exe"},
 			ExpectedServices:    []string{"wuauserv", "UsoSvc"},
 		},
@@ -90,6 +90,19 @@ func AssessFIM(filePath, op string, ctx *agenttrust.FIMTrustContext) Assessment 
 			RecommendedSeverity: "critical",
 			TrustScore:          0,
 			Reasons:             append([]string{"veto: " + ctx.Task.SuspiciousReason}, ctx.Reasons...),
+		}
+	}
+
+	// Known built-in Windows COM-handler maintenance tasks modified without any
+	// <Exec> action (if an attacker injects <Exec>, ExecCommands becomes non-empty
+	// and falls through to Hard Veto 1/2).
+	if strings.EqualFold(op, "modified") && ctx.Task != nil && !ctx.Task.SuspiciousAction && len(ctx.Task.ExecCommands) == 0 && isBuiltinWindowsCOMTask(filePath) {
+		return Assessment{
+			Decision:       "trusted_update",
+			SuppressAlert:  true,
+			TrustScore:     ctx.TrustScore,
+			MatchedProfile: "Windows Internal Maintenance Task",
+			Reasons:        append([]string{"built-in Windows COM-handler maintenance task with no <Exec> action"}, ctx.Reasons...),
 		}
 	}
 
@@ -163,5 +176,19 @@ func AssessFIM(filePath, op string, ctx *agenttrust.FIMTrustContext) Assessment 
 		RecommendedSeverity: "medium",
 		TrustScore:          ctx.TrustScore,
 		Reasons:             ctx.Reasons,
+	}
+}
+
+func isBuiltinWindowsCOMTask(filePath string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), "/", `\`))
+	switch {
+	case strings.HasSuffix(norm, `\windows\system32\tasks\microsoft\windows\softwareprotectionplatform\svcrestarttask`),
+		strings.HasSuffix(norm, `\windows\system32\tasks\microsoft\windows\flighting\onesettings\refreshcache`),
+		strings.HasSuffix(norm, `\windows\system32\tasks\microsoft\windows\installservice\smartretry`),
+		strings.HasSuffix(norm, `\windows\system32\tasks\microsoft\windows\setup\pitrtask`),
+		strings.HasSuffix(norm, `\windows\system32\tasks\microsoft\windows\updateorchestrator\schedule work`):
+		return true
+	default:
+		return false
 	}
 }

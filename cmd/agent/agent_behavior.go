@@ -38,9 +38,20 @@ type cachedExeMeta struct {
 	checkedAt     time.Time
 }
 
+var defaultBehaviorAllowlist = []string{
+	"tiworker.exe",
+	"trustedinstaller.exe",
+	"aggregatorhost.exe",
+	"containerd-shim-runc-v2",
+	"dockerd",
+	"link.exe",
+	"mstsc.exe",
+}
+
 func getBehaviorMonitor() *collectors.BehaviorMonitor {
 	sharedBehaviorOnce.Do(func() {
-		sharedBehaviorMon = collectors.NewBehaviorMonitor(collectors.DefaultBehaviorThresholds(), loadAllowlistEntries())
+		allowed := append(append([]string(nil), defaultBehaviorAllowlist...), loadAllowlistEntries()...)
+		sharedBehaviorMon = collectors.NewBehaviorMonitor(collectors.DefaultBehaviorThresholds(), allowed)
 	})
 	return sharedBehaviorMon
 }

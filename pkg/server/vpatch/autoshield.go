@@ -78,7 +78,7 @@ var compensatingHostDaemons = []string{
 func isShellOrCLITool(lowerPkg string) bool {
 	switch lowerPkg {
 	case "dash", "bash", "sh", "zsh", "fish", "ash", "ksh", "csh", "tcsh", "mksh", "busybox",
-		"systemd", "cron", "anacron", "at", "sudo", "su",
+		"systemd", "cron", "anacron", "at", "aide", "sudo", "su",
 		"docker", "docker-ce", "docker.io", "containerd", "runc", "podman", "supervisord", "runit",
 		"openssh-client",
 		"git", "curl", "wget", "tar", "gzip", "xz-utils", "bzip2", "unzip", "7zip", "p7zip", "p7zip-full",

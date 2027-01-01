@@ -404,8 +404,13 @@ func (s *Service) suppressRepeatedAlerts(event *pipeline.NormalizedEvent, alerts
 	}
 	// Use the same key as the deduplicator for consistency: host + process name + alert type.
 	procName := ""
-	if event.Process != nil {
+	switch {
+	case event.Process != nil:
 		procName = event.Process.Name
+	case event.Network != nil:
+		procName = event.Network.ProcessName
+	case event.Hash != nil:
+		procName = event.Hash.ProcessName
 	}
 	window := s.pipeline.DedupWindow()
 	now := time.Now()

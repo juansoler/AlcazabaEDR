@@ -102,3 +102,46 @@ func TestMasterEngine_RegistryRealDefenderTamperingStillDetected(t *testing.T) {
 		t.Fatalf("expected both edr-017 and critical registry/set alerts, got %+v", alerts)
 	}
 }
+
+func TestMasterEngine_RegistryInternalAndDefenderSelfSuppressed(t *testing.T) {
+	t.Setenv("SIGMA_RULES_PATH", t.TempDir())
+	m := NewMasterEngine()
+	if err := m.Initialize(); err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		path string
+		proc string
+		op   string
+	}{
+		{"MsMpEng SpyNet", `SOFTWARE\Microsoft\Windows Defender\SpyNet`, "MsMpEng.exe", "set"},
+		{"MsMpEng IFEO DefenderAgentScan", `SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\DefenderAgentScan.exe`, "MsMpEng.exe", "set"},
+		{"svchost Features SCC", `SOFTWARE\Microsoft\Windows Defender\Features\SCC\Notification`, "svchost.exe", "set"},
+		{"svchost FirewallRules", `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules`, "svchost.exe", "delete"},
+		{"corrupted LSA FirewallRules", `REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\Lsa\FirewallRules`, "svchost.exe", "delete"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev := &pb.Event{
+				EventId:   "reg-int-" + tc.name,
+				HostId:    "host-win-1",
+				EventType: pb.EventType_EVENT_TYPE_HASH,
+				EventData: &pb.Event_Hash{Hash: &pb.HashEvent{
+					FilePath:    tc.path,
+					ProcessName: "reg:" + tc.op + "|high||" + tc.proc,
+					Pid:         1234,
+				}},
+			}
+			alerts, err := m.EvaluateEvent(context.Background(), ev, "windows")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(alerts) != 0 {
+				t.Fatalf("expected 0 alerts for %s, got %+v", tc.name, alerts)
+			}
+		})
+	}
+}

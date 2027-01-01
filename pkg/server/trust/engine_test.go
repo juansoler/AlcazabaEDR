@@ -84,3 +84,29 @@ func TestAssessFIM_NilTaskWithValidSignatureDoesNotPanic(t *testing.T) {
 		t.Fatalf("must not suppress alert when Task is nil, got %+v", res)
 	}
 }
+
+func TestAssessFIM_BuiltinCOMTaskSuppressionAndExecVeto(t *testing.T) {
+	comCtx := &agenttrust.FIMTrustContext{
+		TargetPath: `C:\Windows\System32\Tasks\Microsoft\Windows\SoftwareProtectionPlatform\SvcRestartTask`,
+		Task: &agenttrust.TaskSemanticInfo{
+			Author:       "Microsoft Corporation",
+			ExecCommands: nil,
+		},
+	}
+	res := AssessFIM(comCtx.TargetPath, "modified", comCtx)
+	if res.Decision != "trusted_update" || !res.SuppressAlert {
+		t.Fatalf("expected built-in COM task modification suppressed, got %+v", res)
+	}
+
+	hijackedCtx := &agenttrust.FIMTrustContext{
+		TargetPath: comCtx.TargetPath,
+		Task: &agenttrust.TaskSemanticInfo{
+			Author:       "Microsoft Corporation",
+			ExecCommands: []string{`C:\Users\Public\evil.exe`},
+		},
+	}
+	resHijack := AssessFIM(hijackedCtx.TargetPath, "modified", hijackedCtx)
+	if resHijack.SuppressAlert {
+		t.Fatalf("hijacked COM task with <Exec> must NOT be suppressed, got %+v", resHijack)
+	}
+}

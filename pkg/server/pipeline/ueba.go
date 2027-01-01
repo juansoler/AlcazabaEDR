@@ -37,18 +37,20 @@ type UEBAConfig struct {
 	MinDiskFloorMBps      float64
 	MinNetFloorMBps       float64
 	LineageLearningEvents int
+	AlertCooldown         time.Duration
 }
 
 // DefaultUEBAConfig returns production defaults for endpoint behavior learning.
 func DefaultUEBAConfig() UEBAConfig {
 	return UEBAConfig{
 		LearningMinSamples:    7,
-		ConsecutiveAnomalies:  3,
+		ConsecutiveAnomalies:  5,
 		EWMAAlpha:             0.05,
-		MinCPUFloor:           50.0,
-		MinDiskFloorMBps:      25.0,
+		MinCPUFloor:           70.0,
+		MinDiskFloorMBps:      75.0,
 		MinNetFloorMBps:       20.0,
 		LineageLearningEvents: 50,
+		AlertCooldown:         30 * time.Minute,
 	}
 }
 
@@ -131,6 +133,7 @@ type HostUEBASummary struct {
 type hostUEBAState struct {
 	buckets        map[string]*HourlyBaselineBucket
 	streaks        map[string]int
+	lastAlert      map[string]time.Time
 	lineages       map[string]*LineageEntry
 	binaries       map[string]*KnownBinaryEntry
 	processSamples int
@@ -250,10 +253,11 @@ func (e *UEBAEngine) hostStateLocked(hostID string) *hostUEBAState {
 	st, ok := e.hosts[hostID]
 	if !ok {
 		st = &hostUEBAState{
-			buckets:  make(map[string]*HourlyBaselineBucket),
-			streaks:  make(map[string]int),
-			lineages: make(map[string]*LineageEntry),
-			binaries: make(map[string]*KnownBinaryEntry),
+			buckets:   make(map[string]*HourlyBaselineBucket),
+			streaks:   make(map[string]int),
+			lastAlert: make(map[string]time.Time),
+			lineages:  make(map[string]*LineageEntry),
+			binaries:  make(map[string]*KnownBinaryEntry),
 		}
 		e.hosts[hostID] = st
 	}
@@ -333,17 +337,21 @@ func (e *UEBAEngine) observeMetrics(hostID string, ts time.Time, metrics []uebaM
 		if isAnomaly {
 			st.streaks[key]++
 			if st.streaks[key] >= e.cfg.ConsecutiveAnomalies {
-				findings = append(findings, UEBAFinding{
-					HostID:      hostID,
-					MetricName:  m.name,
-					HourOfDay:   hour,
-					IsWeekend:   isWeekend,
-					Value:       m.val,
-					Mean:        b.EWMAMean,
-					StdDev:      stddev,
-					Threshold:   threshold,
-					SampleCount: b.SampleCount,
-				})
+				last := st.lastAlert[m.name]
+				if e.cfg.AlertCooldown <= 0 || last.IsZero() || ts.Sub(last) >= e.cfg.AlertCooldown {
+					findings = append(findings, UEBAFinding{
+						HostID:      hostID,
+						MetricName:  m.name,
+						HourOfDay:   hour,
+						IsWeekend:   isWeekend,
+						Value:       m.val,
+						Mean:        b.EWMAMean,
+						StdDev:      stddev,
+						Threshold:   threshold,
+						SampleCount: b.SampleCount,
+					})
+					st.lastAlert[m.name] = ts
+				}
 				st.streaks[key] = 0
 			}
 		} else {

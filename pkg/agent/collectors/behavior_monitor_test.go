@@ -121,3 +121,33 @@ func TestBehaviorMonitor_DetectsDiskReadSpikeAndRespectsAllowlist(t *testing.T) 
 		t.Fatalf("allowlisted process should not trigger disk read anomaly: %+v", got)
 	}
 }
+
+func TestBehaviorMonitor_DiskSustainedStreakAndCooldown(t *testing.T) {
+	t0 := time.Unix(5000, 0)
+	mon := NewBehaviorMonitor(BehaviorThresholds{
+		DiskWriteBytesPerSec: 10 << 20,
+		DiskSustainedSamples: 3,
+		AnomalyCooldown:      5 * time.Minute,
+		BaselineMultiplier:   1.5,
+	}, nil)
+
+	var total uint64
+	mon.RecordDiskBytes(701, "burst.exe", `C:\Temp\burst.exe`, total, t0)
+	for i := 1; i <= 2; i++ {
+		total += 50 << 20
+		if a := mon.RecordDiskBytes(701, "burst.exe", `C:\Temp\burst.exe`, total, t0.Add(time.Duration(i)*time.Second)); a != nil {
+			t.Fatalf("expected streak of 3 before disk alert, got early alert at %d", i)
+		}
+	}
+	total += 200 << 20
+	if a := mon.RecordDiskBytes(701, "burst.exe", `C:\Temp\burst.exe`, total, t0.Add(3*time.Second)); a == nil {
+		t.Fatal("expected disk anomaly on 3rd consecutive spike")
+	}
+	// Immediate next streak should be suppressed by cooldown
+	for i := 4; i <= 6; i++ {
+		total += 400 << 20
+		if a := mon.RecordDiskBytes(701, "burst.exe", `C:\Temp\burst.exe`, total, t0.Add(time.Duration(i)*time.Second)); a != nil {
+			t.Fatalf("expected cooldown suppression at %d, got %+v", i, a)
+		}
+	}
+}

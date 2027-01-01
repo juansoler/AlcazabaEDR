@@ -357,3 +357,55 @@ func TestManagerLoad_SanitizesLegacyDashAutoRule(t *testing.T) {
 		t.Fatalf("expected legacy dash rule ShieldKind=compensating_guard, got %q", r.ShieldKind)
 	}
 }
+
+func TestManagerLoad_SanitizesLegacyAnacronAndAideAutoRules(t *testing.T) {
+	dir := t.TempDir()
+	legacy := []common.VirtualPatchRule{
+		{
+			ID:          "vp-auto-debian13-127215c-anacron",
+			Name:        "Escudo CVE: anacron",
+			Severity:    "medium",
+			Category:    "runtime_guard",
+			Enabled:     true,
+			Mode:        "enforce",
+			TargetHosts: []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{
+				ParentProcesses:   []string{"anacron"},
+				ForbiddenChildren: []string{"dash"},
+				AutoContain:       true,
+			},
+		},
+		{
+			ID:          "vp-auto-debian13-127215c-aide",
+			Name:        "Escudo CVE: aide",
+			Severity:    "medium",
+			Category:    "runtime_guard",
+			Enabled:     true,
+			Mode:        "enforce",
+			TargetHosts: []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{
+				ParentProcesses:   []string{"aide"},
+				ForbiddenChildren: []string{"bash"},
+				AutoContain:       true,
+			},
+		},
+	}
+	raw, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vpatch_rules.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := NewManager(dir)
+	for _, id := range []string{"vp-auto-debian13-127215c-anacron", "vp-auto-debian13-127215c-aide"} {
+		r, ok := mgr.GetRule(id)
+		if !ok {
+			t.Fatalf("expected legacy rule %s to remain present", id)
+		}
+		if r.Enabled {
+			t.Fatalf("expected legacy rule %s to be automatically disabled, got %+v", id, r)
+		}
+	}
+}

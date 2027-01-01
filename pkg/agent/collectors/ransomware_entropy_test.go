@@ -152,3 +152,20 @@ func TestRansomwareEntropyMonitor_IgnoresGitObjectStoreAndIndexLock(t *testing.T
 		t.Fatal(".git/hooks must remain monitored")
 	}
 }
+
+func TestRansomwareEntropyMonitor_IgnoresAtomicTempRenames(t *testing.T) {
+	dir := t.TempDir()
+	mon := NewRansomwareEntropyMonitor([]string{dir}, nil)
+	now := time.Now()
+
+	for i := 0; i < 15; i++ {
+		tmp := filepath.Join(dir, fmt.Sprintf("file_%02d.ts.tmp", i))
+		dst := filepath.Join(dir, fmt.Sprintf("file_%02d.ts", i))
+		if err := os.WriteFile(dst, []byte("export const x = 1;\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if burst := mon.ProcessChange(DirChangeEvent{Path: dst, OldPath: tmp, Op: "rename"}, now.Add(time.Duration(i)*20*time.Millisecond)); burst != nil {
+			t.Fatalf("atomic .tmp -> .ts save must not trigger mass_rename, got %+v", burst)
+		}
+	}
+}

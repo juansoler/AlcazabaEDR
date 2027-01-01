@@ -86,3 +86,33 @@ func TestUEBAEngine_ObserveHostDiskIO(t *testing.T) {
 		t.Fatalf("expected disk_read_mbps anomaly, got %+v", findings)
 	}
 }
+
+func TestUEBAEngine_CooldownSuppressesRepeatedBursts(t *testing.T) {
+	cfg := DefaultUEBAConfig()
+	cfg.LearningMinSamples = 5
+	cfg.ConsecutiveAnomalies = 2
+	cfg.MinDiskFloorMBps = 75.0
+	cfg.AlertCooldown = 30 * time.Minute
+
+	eng := NewUEBAEngine(cfg, t.TempDir(), nil)
+	ts := time.Date(2027, 1, 1, 2, 0, 0, 0, time.UTC)
+
+	for i := 0; i < 5; i++ {
+		_ = eng.ObserveHostDiskIO("pve-1", ts.Add(time.Duration(i)*time.Minute), 2.0, 1.0)
+	}
+	// First burst -> alert
+	_ = eng.ObserveHostDiskIO("pve-1", ts.Add(6*time.Minute), 120.0, 1.0)
+	if f := eng.ObserveHostDiskIO("pve-1", ts.Add(7*time.Minute), 125.0, 1.0); len(f) != 1 {
+		t.Fatalf("expected first anomaly finding, got %+v", f)
+	}
+	// Second burst 5 minutes later -> suppressed by cooldown
+	_ = eng.ObserveHostDiskIO("pve-1", ts.Add(11*time.Minute), 120.0, 1.0)
+	if f := eng.ObserveHostDiskIO("pve-1", ts.Add(12*time.Minute), 125.0, 1.0); len(f) != 0 {
+		t.Fatalf("expected cooldown to suppress repeated burst, got %+v", f)
+	}
+	// Third burst 35 minutes after first alert -> allowed again
+	_ = eng.ObserveHostDiskIO("pve-1", ts.Add(41*time.Minute), 120.0, 1.0)
+	if f := eng.ObserveHostDiskIO("pve-1", ts.Add(42*time.Minute), 125.0, 1.0); len(f) != 1 {
+		t.Fatalf("expected anomaly after cooldown elapsed, got %+v", f)
+	}
+}

@@ -171,9 +171,9 @@ func IsRansomNoteFilename(name string) bool {
 	return false
 }
 
-// isIgnoredVCSOrCachePath skips internal version-control object stores whose
-// files are legitimately zlib-compressed (entropy ~7.5-8.0) and renamed
-// atomically in bursts (e.g. git add / git commit). Working-tree files and
+// isIgnoredVCSOrCachePath skips internal version-control object stores and
+// dependency/build/editor cache directories whose files are legitimately
+// high-entropy and renamed atomically in bursts. Working-tree files and
 // executable hook directories remain monitored.
 func isIgnoredVCSOrCachePath(path string) bool {
 	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(path), `\`, "/"))
@@ -183,6 +183,13 @@ func isIgnoredVCSOrCachePath(path string) bool {
 		"/.git/logs/",
 		"/.hg/store/",
 		"/.svn/pristine/",
+		"/node_modules/",
+		"/.next/",
+		"/.cache/",
+		"/__pycache__/",
+		"/.vscode/",
+		"/.idea/",
+		"/.antigravity/",
 	} {
 		if strings.Contains(norm, marker) {
 			return true
@@ -195,6 +202,27 @@ func isIgnoredVCSOrCachePath(path string) bool {
 		return true
 	}
 	return false
+}
+
+func isAtomicTempRename(oldPath, newPath string) bool {
+	if oldPath == "" || newPath == "" {
+		return false
+	}
+	oldBase := strings.ToLower(filepath.Base(oldPath))
+	oldExt := strings.ToLower(filepath.Ext(oldBase))
+	newExt := strings.ToLower(filepath.Ext(newPath))
+	if strings.HasPrefix(oldBase, "~$") {
+		return true
+	}
+	isTempExt := func(ext string) bool {
+		switch ext {
+		case ".tmp", ".temp", ".bak", ".part", ".crdownload", ".swp", ".partial", ".download", ".new", ".atomic":
+			return true
+		default:
+			return false
+		}
+	}
+	return isTempExt(oldExt) && !isTempExt(newExt)
 }
 
 // RansomwareEntropyMonitor detects bursts of high-entropy writes, magic-byte
@@ -334,6 +362,9 @@ func (m *RansomwareEntropyMonitor) ProcessChange(ev DirChangeEvent, now time.Tim
 	// Track rename extension
 	newExt := ""
 	if ev.Op == "rename" {
+		if isAtomicTempRename(ev.OldPath, ev.Path) {
+			return nil
+		}
 		newExt = strings.ToLower(filepath.Ext(ev.Path))
 		if ev.OldPath != "" {
 			oldExt := strings.ToLower(filepath.Ext(ev.OldPath))

@@ -128,7 +128,10 @@ func evaluateSSHConnectionEvent(event *pb.Event) []Alert {
 		return nil
 	}
 	state := strings.ToUpper(strings.TrimSpace(netEv.State))
-	if state == "LISTEN" || state == "LISTENING" {
+	switch state {
+	case "LISTEN", "LISTENING",
+		"FIN_WAIT_1", "FIN_WAIT_2", "CLOSE_WAIT",
+		"LAST_ACK", "CLOSING", "CLOSED", "TIME_WAIT", "DELETE_TCB":
 		return nil
 	}
 	remoteStr := strings.TrimSpace(netEv.RemoteAddress)
@@ -146,19 +149,23 @@ func evaluateSSHConnectionEvent(event *pb.Event) []Alert {
 		return nil
 	}
 
-	isPublic := !addr.IsPrivate() && !addr.IsLinkLocalUnicast()
+	isCGNAT := netip.MustParsePrefix("100.64.0.0/10").Contains(addr.Unmap())
+	isPublic := !addr.IsPrivate() && !addr.IsLinkLocalUnicast() && !isCGNAT
 	sev := "medium"
-	if isPublic {
-		sev = "high"
-	}
 	score := 55.0
 	if isPublic {
+		sev = "high"
 		score = 75.0
 	}
 
 	proc := strings.TrimSpace(netEv.ProcessName)
 	if proc == "" {
 		proc = "unknown"
+	}
+	procLower := strings.ToLower(strings.ReplaceAll(proc, "/", `\`))
+	if isOutbound && !isInbound && (strings.Contains(procLower, `\git\usr\bin\ssh.exe`) || strings.Contains(procLower, `\program files\git\`)) {
+		sev = "low"
+		score = 30.0
 	}
 	direction := "inbound"
 	ruleID := "ssh/inbound_connection"
@@ -440,6 +447,24 @@ func evaluateAgentBehaviorEvent(event *pb.Event) []Alert {
 	}}
 }
 
+func isEphemeralSoftLandingTask(filePath string) bool {
+	norm := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), "/", `\`))
+	if !strings.Contains(norm, `\windows\system32\tasks\softlanding\s-1-5-21-`) {
+		return false
+	}
+	for _, marker := range []string{
+		`softlandingtriggertask-`,
+		`softlandingdeferraltask-`,
+		`actioncentertriggertask-`,
+		`actioncenterdeferraltask-`,
+	} {
+		if strings.Contains(norm, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func evaluateAgentFIMEvent(event *pb.Event) []Alert {
 	h := event.GetHash()
 	if h == nil || !strings.HasPrefix(h.ProcessName, "fim:") {
@@ -456,6 +481,10 @@ func evaluateAgentFIMEvent(event *pb.Event) []Alert {
 		case "critical", "high", "medium", "low":
 			sev = strings.ToLower(strings.TrimSpace(parts[1]))
 		}
+	}
+
+	if strings.EqualFold(op, "deleted") && isEphemeralSoftLandingTask(h.FilePath) {
+		return nil
 	}
 
 	sha := pipeline.CanonicalSHA256(h.Sha256)
@@ -639,6 +668,12 @@ func evaluateAgentRegistryEventWithContext(event *pb.Event, extra map[string]int
 	cls := common.ClassifyRegistryEvent(in)
 	attr := common.VerifyRegistryAttribution(in)
 	risk := common.AssessRegistryRisk(in, cls, attr, corr)
+
+	if cls.SemanticCategory == common.RegCategoryWindowsInternal &&
+		!corr.HasMaliciousProcess && !corr.HasDefenderDisabled && !corr.HasExclusionAdded && !corr.HasPersistenceChain &&
+		(risk.Severity == "informational" || risk.Severity == "low") {
+		return nil
+	}
 
 	title := fmt.Sprintf("Registry Modification (%s)", op)
 	detectionType := cls.SemanticCategory

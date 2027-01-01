@@ -126,25 +126,40 @@ func (m *sigmaMatcher) joinedText() string {
 }
 
 // selectorUsesOnlyUnpopulatedFields reports whether every field referenced in a
-// selector map is missing from the current event and belongs to the schema's
-// unpopulated fields, preventing `and not filter_*` from inverting unknown
-// telemetry into false positives.
+// selector map (or list of maps) is missing from the current event and belongs
+// to the schema's unpopulated fields, preventing `and not filter_*` from
+// inverting unknown telemetry into false positives.
 func (m *sigmaMatcher) selectorUsesOnlyUnpopulatedFields(selector interface{}) bool {
-	mp, ok := widen(selector).(map[string]interface{})
-	if !ok || len(mp) == 0 {
+	switch s := widen(selector).(type) {
+	case map[string]interface{}:
+		if len(s) == 0 {
+			return false
+		}
+		for fieldSpec := range s {
+			field := strings.Split(fieldSpec, "|")[0]
+			norm := normalizeSigmaField(field)
+			if !unpopulatedSchemaFields[norm] {
+				return false
+			}
+			if _, present := m.fieldValues(field); present {
+				return false
+			}
+		}
+		return true
+	case []interface{}:
+		if len(s) == 0 {
+			return false
+		}
+		for _, item := range s {
+			mp, ok := widen(item).(map[string]interface{})
+			if !ok || !m.selectorUsesOnlyUnpopulatedFields(mp) {
+				return false
+			}
+		}
+		return true
+	default:
 		return false
 	}
-	for fieldSpec := range mp {
-		field := strings.Split(fieldSpec, "|")[0]
-		norm := normalizeSigmaField(field)
-		if !unpopulatedSchemaFields[norm] {
-			return false
-		}
-		if _, present := m.fieldValues(field); present {
-			return false
-		}
-	}
-	return true
 }
 
 // normalizeSigmaField turns "winlog.event_data.CommandLine" and

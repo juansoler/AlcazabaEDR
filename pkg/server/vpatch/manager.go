@@ -388,6 +388,7 @@ func (m *Manager) TestPayload(ruleID string, input agentvp.HTTPInspectionInput) 
 var legacyUnsafeParents = map[string]bool{
 	"dash": true, "bash": true, "sh": true, "zsh": true, "fish": true,
 	"ash": true, "ksh": true, "csh": true, "tcsh": true, "busybox": true,
+	"anacron": true, "cron": true, "crond": true, "atd": true, "aide": true,
 	"sshd": true, "python": true, "python3": true, "node": true, "nodejs": true,
 	"perl": true, "ruby": true, "git": true, "curl": true, "wget": true,
 	"tar": true, "7z": true, "7zz": true, "7za": true, "7zr": true, "7z.exe": true,

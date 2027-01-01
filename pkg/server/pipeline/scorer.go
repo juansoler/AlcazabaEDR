@@ -159,8 +159,17 @@ func isSystemBinaryOutsideSystemDir(lowerName, lowerImage string) bool {
 	image := normalizePath(lowerImage)
 
 	if windowsSystemBinaries[lowerName] {
-		// "X:\Windows\..." on any drive
-		return !(len(image) > 3 && image[1] == ':' && strings.HasPrefix(image[3:], `windows\`))
+		// "X:\Windows\..." on any drive, "\SystemRoot\...", or "\Device\HarddiskVolume<N>\Windows\..."
+		if len(image) > 3 && image[1] == ':' && strings.HasPrefix(image[3:], `windows\`) {
+			return false
+		}
+		if strings.HasPrefix(image, `\systemroot\`) {
+			return false
+		}
+		if isWindowsDeviceSystemPath(image) {
+			return false
+		}
+		return true
 	}
 	if linuxSystemServices[lowerName] {
 		for _, dir := range linuxSystemDirs {
@@ -171,6 +180,27 @@ func isSystemBinaryOutsideSystemDir(lowerName, lowerImage string) bool {
 		return strings.HasPrefix(image, `\`)
 	}
 	return false
+}
+
+// isWindowsDeviceSystemPath reports whether a normalized lower-case NT device
+// path points inside a Windows directory (e.g. \device\harddiskvolume2\windows\system32\conhost.exe).
+func isWindowsDeviceSystemPath(lowerNormImage string) bool {
+	const prefix = `\device\harddiskvolume`
+	if !strings.HasPrefix(lowerNormImage, prefix) {
+		return false
+	}
+	rest := lowerNormImage[len(prefix):]
+	idx := strings.IndexByte(rest, '\\')
+	if idx <= 0 {
+		return false
+	}
+	vol := rest[:idx]
+	for i := 0; i < len(vol); i++ {
+		if vol[i] < '0' || vol[i] > '9' {
+			return false
+		}
+	}
+	return strings.HasPrefix(rest[idx+1:], `windows\`)
 }
 
 // lookalikeSources are the names most often imitated by malware

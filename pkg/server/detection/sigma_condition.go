@@ -120,13 +120,47 @@ func (n sigmaNot) eval(m *sigmaMatcher) (bool, error) {
 		return false, nil
 	}
 	// Do not invert a negative filter whose entire selector depends solely on
-	// uncollected telemetry fields (e.g. ParentCommandLine/OriginalFileName).
-	if term, isTerm := n.child.(sigmaTerm); isTerm {
-		if sel, exists := m.selectors[term.name]; exists && m.selectorUsesOnlyUnpopulatedFields(sel) {
+	// uncollected telemetry fields (e.g. ParentCommandLine/OriginalFileName/CurrentDirectory).
+	switch child := n.child.(type) {
+	case sigmaTerm:
+		if sel, exists := m.selectors[child.name]; exists && m.selectorUsesOnlyUnpopulatedFields(sel) {
 			return false, nil
+		}
+	case sigmaQuantifier:
+		names := child.matchingSelectors(m.selectors)
+		if len(names) > 0 {
+			allUnpopulated := true
+			for _, name := range names {
+				if !m.selectorUsesOnlyUnpopulatedFields(m.selectors[name]) {
+					allUnpopulated = false
+					break
+				}
+			}
+			if allUnpopulated {
+				return false, nil
+			}
 		}
 	}
 	return true, nil
+}
+
+func (q sigmaQuantifier) matchingSelectors(selectors map[string]interface{}) []string {
+	names := make([]string, 0, len(selectors))
+	if q.them {
+		for name := range selectors {
+			names = append(names, name)
+		}
+		return names
+	}
+	for name := range selectors {
+		for _, pattern := range q.patterns {
+			if sigmaGlobMatch(pattern, name) {
+				names = append(names, name)
+				break
+			}
+		}
+	}
+	return names
 }
 
 // --- parser ------------------------------------------------------------------

@@ -171,14 +171,31 @@ var defenderTamperingSubkeys = []string{
 	`\windows defender\features\`,
 	`\windows defender\policy manager\`,
 	`\windows defender\quarantine\`,
-	`\windows defender\signature updates\`,
-	`\windows defender\scan\`,
-	`\windows defender\reporting\`,
-	`\windows defender\ux configuration\`,
-	`\windows defender\mpengine\`,
-	`\windows defender\nis\`,
 	`\windows defender security center\`,
 	`\policies\microsoft\windows defender\`,
+}
+
+var defenderBenignFeatureSubkeys = []string{
+	`\windows defender\features\scc\`,
+	`\windows defender\features\updatecontrol`,
+	`\windows defender\features\ulsmonitor`,
+	`\windows defender\features\irisclient`,
+}
+
+var defenderSelfProcessNames = map[string]bool{
+	"msmpeng.exe":               true,
+	"mpcmdrun.exe":              true,
+	"nissrv.exe":                true,
+	"securityhealthservice.exe": true,
+}
+
+var benignLSASubkeys = []string{
+	`\control\lsa\fipsalgorithmpolicy`,
+	`\control\lsa\clienttelemetry`,
+	`\control\lsa\sspicache`,
+	`\control\lsa\audit`,
+	`\control\lsa\kerberos`,
+	`\winlogon\passwordexpirynotification`,
 }
 
 var defenderTamperingValues = map[string]bool{
@@ -218,8 +235,8 @@ var startupPersistenceMarkers = []string{
 	`\currentversion\runonce\`,
 	`\currentversion\runservices\`,
 	`\currentversion\runonceex\`,
-	`\explorer\user shell folders`,
-	`\explorer\shell folders`,
+	`\explorer\user shell folders\startup`,
+	`\explorer\shell folders\startup`,
 }
 
 var suspiciousWriterNames = map[string]bool{
@@ -331,7 +348,48 @@ func isPrivacyCapabilityPath(lowerWithLeadingSlash, lowerValue string) (bool, st
 	return false, ""
 }
 
+// IsCorruptedRegistryPath reports whether a normalized lower-case registry path
+// exhibits impossible Frankenstein joins caused by stale ETW KCB KeyObject reuse.
+func IsCorruptedRegistryPath(normLower string) bool {
+	if strings.Contains(normLower, `\control\lsa\`) {
+		for _, bad := range []string{`firewallrules`, `certificates\`, `ulsmonitor`, `clienttelemetry`, `catalog_entries`, `\apps\`} {
+			if strings.Contains(normLower, bad) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(normLower, `\windows defender\features\`) {
+		for _, bad := range []string{`ulsmonitor`, `irisclient`, `\apps\`} {
+			if strings.Contains(normLower, bad) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(normLower, `\shell folders\location\apps\`) {
+		return true
+	}
+	return false
+}
+
+func registryWriterBaseName(in RegistryEventInput) string {
+	writerBase := strings.ToLower(strings.TrimSpace(in.WriterName))
+	if in.WriterImage != "" {
+		writerBase = strings.ToLower(filepath.Base(strings.ReplaceAll(in.WriterImage, `\`, "/")))
+	}
+	return writerBase
+}
+
 func isDefenderTamperingPath(lowerWithLeadingSlash, lowerValue string) (bool, string) {
+	// Exclude known benign telemetry/UI subkeys under Features unless a
+	// protection value itself is being modified.
+	if lowerValue == "" || !defenderTamperingValues[lowerValue] {
+		for _, benign := range defenderBenignFeatureSubkeys {
+			if strings.Contains(lowerWithLeadingSlash, benign) {
+				return false, ""
+			}
+		}
+	}
+
 	// Explicit Defender tampering subtrees (exclusions, RTP, Spynet, policies, etc.).
 	for _, marker := range defenderTamperingSubkeys {
 		if strings.Contains(lowerWithLeadingSlash, marker) ||
@@ -387,6 +445,58 @@ func ClassifyRegistryEvent(in RegistryEventInput) RegistryClassification {
 		lastSeg := lowerPath[strings.LastIndex(lowerPath, `\`)+1:]
 		if defenderTamperingValues[lastSeg] {
 			lowerVal = lastSeg
+		}
+	}
+	writerBase := registryWriterBaseName(in)
+
+	// 0. Corrupted Frankenstein paths from stale ETW KeyObject handles.
+	if IsCorruptedRegistryPath(lowerSlash) {
+		return RegistryClassification{
+			Hive:                hive,
+			NormalizedPath:      norm,
+			SemanticCategory:    RegCategoryWindowsInternal,
+			Behavior:            "corrupted_etw_key_path",
+			InitialSeverity:     "informational",
+			RequiresCorrelation: false,
+			RequiresInvestigate: false,
+			EmitByDefault:       false,
+			Reasons:             []string{"corrupted_stale_handle_path"},
+		}
+	}
+
+	// 0b. Defender's own processes maintaining Defender state, internal IFEO
+	// entry, or Winlogon notification state.
+	if defenderSelfProcessNames[writerBase] &&
+		(strings.Contains(lowerSlash, `\windows defender\`) ||
+			strings.Contains(lowerSlash, `\image file execution options\defenderagentscan.exe`) ||
+			strings.Contains(lowerSlash, `\winlogon`)) {
+		return RegistryClassification{
+			Hive:                hive,
+			NormalizedPath:      norm,
+			SemanticCategory:    RegCategoryWindowsInternal,
+			Behavior:            "defender_self_maintenance",
+			InitialSeverity:     "informational",
+			RequiresCorrelation: false,
+			RequiresInvestigate: false,
+			EmitByDefault:       false,
+			Reasons:             []string{"defender_self_process:" + writerBase},
+		}
+	}
+
+	// 0c. Routine LSA / Winlogon internal subtrees.
+	for _, benign := range benignLSASubkeys {
+		if strings.Contains(lowerSlash, benign) {
+			return RegistryClassification{
+				Hive:                hive,
+				NormalizedPath:      norm,
+				SemanticCategory:    RegCategoryWindowsInternal,
+				Behavior:            "lsa_or_winlogon_internal_state",
+				InitialSeverity:     "informational",
+				RequiresCorrelation: false,
+				RequiresInvestigate: false,
+				EmitByDefault:       false,
+				Reasons:             []string{"benign_lsa_or_winlogon_subtree"},
+			}
 		}
 	}
 
@@ -497,7 +607,7 @@ func ClassifyRegistryEvent(in RegistryEventInput) RegistryClassification {
 	// 6. Services / Drivers persistence and Firewall policy.
 	if idx := strings.Index(lowerSlash, `\services\`); idx >= 0 {
 		rest := strings.Trim(lowerSlash[idx+len(`\services\`):], `\`)
-		return classifyServiceSubtree(hive, norm, in.Operation, rest)
+		return classifyServiceSubtree(hive, norm, in.Operation, rest, writerBase)
 	}
 
 	// 7. AppX registration and application configuration.
@@ -554,7 +664,7 @@ func ClassifyRegistryEvent(in RegistryEventInput) RegistryClassification {
 	}
 }
 
-func classifyServiceSubtree(hive, norm, op, rest string) RegistryClassification {
+func classifyServiceSubtree(hive, norm, op, rest, writerBase string) RegistryClassification {
 	if rest == "" {
 		return RegistryClassification{
 			Hive:                hive,
@@ -597,7 +707,24 @@ func classifyServiceSubtree(hive, norm, op, rest string) RegistryClassification 
 	}
 
 	// Firewall policy changes under SharedAccess are security policy changes.
+	// Routine MPSsvc (svchost.exe) writes to FirewallRules / AppIso FirewallRules
+	// are internal Windows state changes.
 	if strings.Contains(rest, `\parameters\firewallpolicy\`) || strings.HasSuffix(rest, `\parameters\firewallpolicy`) {
+		isRulesSubtree := strings.Contains(rest, `\firewallpolicy\firewallrules`) ||
+			strings.Contains(rest, `\firewallpolicy\restrictedservices\appiso\firewallrules`)
+		if isRulesSubtree && writerBase == "svchost.exe" {
+			return RegistryClassification{
+				Hive:                hive,
+				NormalizedPath:      norm,
+				SemanticCategory:    RegCategoryWindowsInternal,
+				Behavior:            "firewall_rules_internal_sync",
+				InitialSeverity:     "informational",
+				RequiresCorrelation: false,
+				RequiresInvestigate: false,
+				EmitByDefault:       false,
+				Reasons:             []string{"svchost_firewall_rules_maintenance"},
+			}
+		}
 		return RegistryClassification{
 			Hive:                 hive,
 			NormalizedPath:       norm,

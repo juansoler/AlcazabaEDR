@@ -291,3 +291,100 @@ func TestRegistrySemantics_MatrixScenarios(t *testing.T) {
 		}
 	})
 }
+
+func TestRegistrySemantics_20270101FalsePositives(t *testing.T) {
+	tests := []struct {
+		name     string
+		in       RegistryEventInput
+		wantCat  string
+		wantEmit bool
+	}{
+		{
+			name: "MsMpEng SpyNet self-write",
+			in: RegistryEventInput{
+				Operation:    "set",
+				TargetObject: `SOFTWARE\Microsoft\Windows Defender\SpyNet`,
+				WriterName:   "MsMpEng.exe",
+			},
+			wantCat:  RegCategoryWindowsInternal,
+			wantEmit: false,
+		},
+		{
+			name: "MsMpEng Reporting self-write",
+			in: RegistryEventInput{
+				Operation:    "set",
+				TargetObject: `SOFTWARE\Microsoft\Windows Defender\Reporting`,
+				WriterName:   "MsMpEng.exe",
+			},
+			wantCat:  RegCategoryWindowsInternal,
+			wantEmit: false,
+		},
+		{
+			name: "FipsAlgorithmPolicy internal state",
+			in: RegistryEventInput{
+				Operation:    "set",
+				TargetObject: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\Lsa\FipsAlgorithmPolicy`,
+				WriterName:   "svchost.exe",
+			},
+			wantCat:  RegCategoryWindowsInternal,
+			wantEmit: false,
+		},
+		{
+			name: "svchost FirewallRules sync",
+			in: RegistryEventInput{
+				Operation:    "delete",
+				TargetObject: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules`,
+				WriterName:   "svchost.exe",
+			},
+			wantCat:  RegCategoryWindowsInternal,
+			wantEmit: false,
+		},
+		{
+			name: "non-svchost FirewallPolicy change stays security_policy",
+			in: RegistryEventInput{
+				Operation:    "set",
+				TargetObject: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SharedAccess\Parameters\FirewallPolicy\StandardProfile\EnableFirewall`,
+				WriterName:   "powershell.exe",
+			},
+			wantCat:  RegCategorySecurityPolicy,
+			wantEmit: true,
+		},
+		{
+			name: "Shell Folders generic ignored",
+			in: RegistryEventInput{
+				Operation:    "set",
+				TargetObject: `REGISTRY\USER\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders`,
+			},
+			wantCat:  RegCategoryUnknown,
+			wantEmit: false,
+		},
+		{
+			name: "Shell Folders Startup still persistence",
+			in: RegistryEventInput{
+				Operation:    "set",
+				TargetObject: `REGISTRY\USER\S-1-5-21-1\Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders\Startup`,
+			},
+			wantCat:  RegCategoryStartupPersistence,
+			wantEmit: true,
+		},
+		{
+			name: "Corrupted Frankenstein LSA FirewallRules path",
+			in: RegistryEventInput{
+				Operation:    "delete",
+				TargetObject: `REGISTRY\MACHINE\SYSTEM\ControlSet001\Control\Lsa\FirewallRules`,
+				WriterName:   "svchost.exe",
+			},
+			wantCat:  RegCategoryWindowsInternal,
+			wantEmit: false,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cls := ClassifyRegistryEvent(tt.in)
+			if cls.SemanticCategory != tt.wantCat || cls.EmitByDefault != tt.wantEmit {
+				t.Fatalf("got (cat=%q, emit=%v), want (cat=%q, emit=%v)", cls.SemanticCategory, cls.EmitByDefault, tt.wantCat, tt.wantEmit)
+			}
+		})
+	}
+}

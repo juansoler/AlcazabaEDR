@@ -38,6 +38,8 @@ func TestScorer_OrdinaryEventsScoreZero(t *testing.T) {
 		"shell from explorer":    procEvent("cmd.exe", `C:\Windows\System32\cmd.exe`, `C:\Windows\explorer.exe`),
 		"powershell from system": procEvent("powershell.exe", `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`, `C:\Windows\explorer.exe`),
 		"taskhostw":              procEvent("taskhostw.exe", `C:\Windows\System32\taskhostw.exe`, `C:\Windows\System32\svchost.exe`),
+		"conhost device path":    procEvent("conhost.exe", `\Device\HarddiskVolume2\Windows\System32\conhost.exe`, `C:\Windows\System32\cmd.exe`),
+		"taskhostw device path":  procEvent("taskhostw.exe", `\Device\HarddiskVolume2\Windows\System32\taskhostw.exe`, `C:\Windows\System32\svchost.exe`),
 		"linux daemon":           procEvent("sshd", "/usr/sbin/sshd", "systemd"),
 		"app in Program Files":   procEvent("app.exe", `C:\Program Files\Vendor\app.exe`, `C:\Windows\explorer.exe`),
 		"https from browser":     netEvent("chrome.exe", "142.250.191.14", 443),
@@ -60,6 +62,7 @@ func TestScorer_Factors(t *testing.T) {
 		wantFactor string
 	}{
 		{"svchost outside Windows", procEvent("svchost.exe", `C:\ProgramData\svchost.exe`, "explorer.exe"), 50, "system_binary_outside_system_dir"},
+		{"conhost device path outside Windows", procEvent("conhost.exe", `\Device\HarddiskVolume2\Users\Public\conhost.exe`, "explorer.exe"), 75, "system_binary_outside_system_dir"},
 		{"explorer in user profile", procEvent("explorer.exe", `C:\Users\bob\explorer.exe`, "explorer.exe"), 50, "system_binary_outside_system_dir"},
 		{"lookalike svch0st", procEvent("svch0st.exe", `C:\Program Files\x\svch0st.exe`, "x.exe"), 50, "lookalike_system_binary_name"},
 		{"lookalike with extra char", procEvent("rundll33.exe", `C:\Program Files\x\rundll33.exe`, "x.exe"), 50, "lookalike_system_binary_name"},

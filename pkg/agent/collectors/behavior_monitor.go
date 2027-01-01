@@ -32,6 +32,12 @@ type BehaviorThresholds struct {
 	// CPUSustainedSamples is the number of consecutive samples >= CPUPercentFloor
 	// required before flagging (default 15 = 30s at 2s interval).
 	CPUSustainedSamples int
+	// DiskSustainedSamples is the number of consecutive disk I/O spike samples
+	// required before flagging (default 3).
+	DiskSustainedSamples int
+	// AnomalyCooldown suppresses repeat alerts for the same PID and kind within
+	// the cooldown window.
+	AnomalyCooldown time.Duration
 	// BaselineMultiplier flags a process when its rate exceeds avg * multiplier.
 	BaselineMultiplier float64
 }
@@ -39,23 +45,27 @@ type BehaviorThresholds struct {
 // DefaultBehaviorThresholds returns conservative defaults suitable for endpoints.
 func DefaultBehaviorThresholds() BehaviorThresholds {
 	return BehaviorThresholds{
-		DiskWriteBytesPerSec: 30 << 20, // 30 MB/s sustained write
-		DiskReadBytesPerSec:  50 << 20, // 50 MB/s sustained read
-		NetOutBytesPerSec:    20 << 20, // 20 MB/s sustained outbound
+		DiskWriteBytesPerSec: 60 << 20,  // 60 MB/s sustained write
+		DiskReadBytesPerSec:  100 << 20, // 100 MB/s sustained read
+		NetOutBytesPerSec:    20 << 20,  // 20 MB/s sustained outbound
 		CPUPercentFloor:      65.0,
 		CPUSustainedSamples:  15,
+		DiskSustainedSamples: 3,
+		AnomalyCooldown:      5 * time.Minute,
 		BaselineMultiplier:   5.0,
 	}
 }
 
 type procSample struct {
-	lastBytes uint64
-	lastTime  time.Time
-	avgRate   float64
-	lastRate  float64
-	samples   int
-	name      string
-	path      string
+	lastBytes  uint64
+	lastTime   time.Time
+	avgRate    float64
+	lastRate   float64
+	samples    int
+	highStreak int
+	lastAlert  time.Time
+	name       string
+	path       string
 }
 
 type cpuSample struct {
@@ -201,14 +211,30 @@ func (m *BehaviorMonitor) record(
 	s.samples++
 
 	if rate >= float64(floor) && (s.samples < 3 || rate >= s.avgRate*m.thresholds.BaselineMultiplier) {
-		return &BehaviorAnomaly{
-			PID:         pid,
-			ProcessName: name,
-			ProcessPath: path,
-			Kind:        kind,
-			RateBps:     rate,
-			BaselineBps: s.avgRate,
+		s.highStreak++
+		required := 1
+		if kind == AnomalyDiskWrite || kind == AnomalyDiskRead {
+			if m.thresholds.DiskSustainedSamples > 1 {
+				required = m.thresholds.DiskSustainedSamples
+			}
 		}
+		if s.highStreak >= required {
+			if m.thresholds.AnomalyCooldown <= 0 || s.lastAlert.IsZero() || now.Sub(s.lastAlert) >= m.thresholds.AnomalyCooldown {
+				s.highStreak = 0
+				s.lastAlert = now
+				return &BehaviorAnomaly{
+					PID:         pid,
+					ProcessName: name,
+					ProcessPath: path,
+					Kind:        kind,
+					RateBps:     rate,
+					BaselineBps: s.avgRate,
+				}
+			}
+			s.highStreak = 0
+		}
+	} else {
+		s.highStreak = 0
 	}
 	return nil
 }

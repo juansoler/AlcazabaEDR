@@ -746,12 +746,38 @@ func shouldSkipLocalRuleByProfile(rule *SigmaRule) bool {
 
 // isBenignLocalSigmaException suppresses well-known Windows OS, Chromium
 // NativeMessaging, and Program Files IDE false positives on experimental/test
-// corpus rules while preserving detection whenever untrusted paths, shell
-// chaining, or offensive flags are present.
+// corpus rules (plus narrowly scoped rule-ID exceptions) while preserving
+// detection whenever untrusted paths, shell chaining, or offensive flags are present.
 func isBenignLocalSigmaException(rule *SigmaRule, event *pb.Event, eventData map[string]interface{}) bool {
-	if rule == nil || rule.Source != RuleSourceLocal || !strings.EqualFold(rule.Status, "test") {
+	if rule == nil || rule.Source != RuleSourceLocal {
 		return false
 	}
+
+	// DNS rule: Telegram Bot API Request from standard installed non-LOLBin executables.
+	if rule.ID == "c64c5175-5189-431b-a55e-6d9882158251" {
+		if n := event.GetNetwork(); n != nil {
+			procPath := strings.TrimSpace(n.ProcessName)
+			if p, ok := eventData["path"].(string); ok && strings.TrimSpace(p) != "" {
+				procPath = strings.TrimSpace(p)
+			}
+			if isTrustedInstalledNonLOLBin(procPath) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// File rule: PSScriptPolicyTest Creation By Uncommon Process when creator Image is unpopulated.
+	if rule.ID == "1027d292-dd87-4a1a-8701-2abe04d7783c" {
+		if event.GetHash() != nil {
+			creatorPath, _ := eventData["path"].(string)
+			if strings.TrimSpace(creatorPath) == "" {
+				return true
+			}
+		}
+		return false
+	}
+
 	p := event.GetProcess()
 	if p == nil {
 		return false
@@ -759,6 +785,18 @@ func isBenignLocalSigmaException(rule *SigmaRule, event *pb.Event, eventData map
 	img := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.Path), "/", `\`))
 	parent := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(firstNonEmpty(p.ParentPath, p.ParentName)), "/", `\`))
 	cmd := strings.ToLower(strings.TrimSpace(p.CommandLine))
+
+	// Stable rule exception: routine rotated numbered log archive cleanup on Linux.
+	if rule.ID == "80915f59-9b56-4616-9de0-fd0dea6c12fe" {
+		if isRoutineRotatedLogCleanup(cmd) {
+			return true
+		}
+		return false
+	}
+
+	if !strings.EqualFold(rule.Status, "test") {
+		return false
+	}
 
 	// 1. Windows Explorer or Control Panel opening a standard .cpl applet via shell32.dll,Control_RunDLL.
 	if (strings.HasSuffix(img, `\windows\system32\rundll32.exe`) || strings.HasSuffix(img, `\windows\syswow64\rundll32.exe`)) &&
@@ -835,7 +873,149 @@ func isBenignLocalSigmaException(rule *SigmaRule, event *pb.Event, eventData map
 		return true
 	}
 
+	// 10. Normal sshd.exe child execution without ProxyCommand/LocalCommand (7d6d30b8-5b91-4b90-a891-46cccaf29598).
+	if rule.ID == "7d6d30b8-5b91-4b90-a891-46cccaf29598" &&
+		!strings.Contains(cmd, "proxycommand=") && !strings.Contains(cmd, "localcommand") &&
+		!containsAnySubstring(cmd, "-enc", "/enc", "downloadstring", "downloadfile", "iex(", "invoke-expression", "frombase64string", "mimikatz", "lsass", "vssadmin", "bcdedit", "procdump") {
+		if strings.HasSuffix(parent, `\sshd.exe`) || strings.HasSuffix(img, `\sshd.exe`) {
+			return true
+		}
+	}
+
+	// 11. ConPTY headless OpenConsole.exe invocations without suspicious payload tokens (814c95cc-8192-4378-a70a-f1aafd877af1).
+	if rule.ID == "814c95cc-8192-4378-a70a-f1aafd877af1" &&
+		strings.Contains(cmd, "--headless") && strings.Contains(cmd, "--signal") && strings.Contains(cmd, "--server") &&
+		!containsAnySubstring(cmd, "http://", "https://", "powershell", "pwsh", "cmd.exe", "mshta", "rundll32", "regsvr32", "-enc") {
+		return true
+	}
+
+	// 12. Read-only /sed invocations without in-place modification or redirection (86157017-c2b1-4d4a-8c33-93b8e67e4af4).
+	if rule.ID == "86157017-c2b1-4d4a-8c33-93b8e67e4af4" &&
+		(strings.HasSuffix(img, `\sed`) || strings.EqualFold(strings.TrimSpace(p.Name), "sed")) &&
+		!containsAnySubstring(cmd, " -i", "--in-place", ">") {
+		return true
+	}
+
+	// 13. Sentinel's own Windows Firewall netsh rules (1a5fefe6-734f-452e-a07d-fc1c35bce4b2 & cd5cfd80-aa5f-44c0-9c20-108c4ae12e3c).
+	if (rule.ID == "1a5fefe6-734f-452e-a07d-fc1c35bce4b2" || rule.ID == "cd5cfd80-aa5f-44c0-9c20-108c4ae12e3c") &&
+		strings.Contains(cmd, "advfirewall firewall") &&
+		(strings.Contains(cmd, "name=sentinel vpatch") || strings.Contains(cmd, "name=sentinel isolate")) &&
+		!containsAnySubstring(cmd, "&", "|", ";") {
+		return true
+	}
+
+	// 14. Benign /tmp/ backup archiving via zip/tar (30bcce26-51c5-49f2-99c8-7b59e3af36c7).
+	if rule.ID == "30bcce26-51c5-49f2-99c8-7b59e3af36c7" &&
+		strings.Contains(cmd, "cd /tmp/") &&
+		(strings.Contains(cmd, "zip ") || strings.Contains(cmd, "tar ")) &&
+		!containsAnySubstring(cmd, "chmod +x", "curl", "wget", "./", ".sh", "bash /tmp/", "sh /tmp/", "python", "perl", "nc ", "/dev/tcp/") {
+		return true
+	}
+
+	// 15. Read-only PowerShell UTF-8 console helper (87e3c4e8-a6a8-4ad9-bb4f-46e7ff99a180).
+	if rule.ID == "87e3c4e8-a6a8-4ad9-bb4f-46e7ff99a180" &&
+		strings.Contains(cmd, "-noprofile") &&
+		strings.Contains(cmd, "-noninteractive") &&
+		strings.Contains(cmd, "$erroractionpreference = 'silentlycontinue'") &&
+		strings.Contains(cmd, "[console]::outputencoding") &&
+		!containsAnySubstring(cmd, "http://", "https://", "download", "iex", "invoke-expression", "invoke-webrequest", "frombase64string", " -enc", "set-executionpolicy", "add-mppreference", "net.webclient", "start-process", "new-object") {
+		return true
+	}
+
+	// 16. Built-in Microsoft PowerShell module manifests (1139d2e2-84b1-4226-b445-354492eba8ba).
+	if rule.ID == "1139d2e2-84b1-4226-b445-354492eba8ba" &&
+		strings.Contains(cmd, "@{") &&
+		strings.Contains(cmd, `companyname = "microsoft corporation"`) &&
+		strings.Contains(cmd, `copyright = "copyright (c) microsoft corporation."`) &&
+		strings.Contains(cmd, "guid =") {
+		return true
+	}
+
+	// 17. pwsh/powershell -Command containing nested "node -e" (fb843269-508c-4b76-8b8d-88679db22ce7).
+	if rule.ID == "fb843269-508c-4b76-8b8d-88679db22ce7" {
+		cmdIdx := strings.Index(cmd, "-command ")
+		eIdx := strings.Index(cmd, " -e ")
+		if cmdIdx >= 0 && eIdx > cmdIdx &&
+			!containsAnySubstring(cmd, " -enc ", " -en ", " -enco", " -ec ", "frombase64string") {
+			return true
+		}
+	}
+
+	// 18. cmd.exe /d /s /c quote escaping using ^^^" only (a77c1610-fc73-4019-8e29-0f51efc04a51).
+	if rule.ID == "a77c1610-fc73-4019-8e29-0f51efc04a51" &&
+		strings.HasSuffix(img, `\cmd.exe`) &&
+		strings.Contains(cmd, "/d /s /c") &&
+		strings.Contains(cmd, `^^^"`) &&
+		!containsAnySubstring(cmd, "^|^", ",;,", ";;;;", ";; ;;", "(,(,", "%comspec:~", "c^m^d", "c^md", "cm^d", "s^et", "s^e^t", "se^t", "powershell", "mshta", "http://", "https://", "certutil") {
+		return true
+	}
+
+	// 19. Sentinel's own renamed self-update binary (c09dad97-1c78-4f71-b127-7edb2b8e491a).
+	if rule.ID == "c09dad97-1c78-4f71-b127-7edb2b8e491a" &&
+		strings.Contains(img, `\program files\sentineledr\sentinel-agent.exe.old`) {
+		return true
+	}
+
 	return false
+}
+
+func isTrustedInstalledNonLOLBin(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	norm := strings.ToLower(strings.ReplaceAll(rawPath, "/", `\`))
+	base := norm
+	if idx := strings.LastIndexByte(norm, '\\'); idx >= 0 {
+		base = norm[idx+1:]
+	}
+	switch base {
+	case "powershell.exe", "pwsh.exe", "cmd.exe", "wscript.exe", "cscript.exe",
+		"mshta.exe", "rundll32.exe", "regsvr32.exe", "certutil.exe",
+		"curl.exe", "curl", "wget":
+		return false
+	}
+	if containsAnySubstring(norm, `\temp\`, `\tmp\`, `\appdata\`, `\users\public\`) {
+		return false
+	}
+	return strings.Contains(norm, `:\program files\`) ||
+		strings.Contains(norm, `:\program files (x86)\`) ||
+		strings.HasPrefix(strings.ToLower(rawPath), "/usr/bin/") ||
+		strings.HasPrefix(strings.ToLower(rawPath), "/usr/local/bin/")
+}
+
+func isRoutineRotatedLogCleanup(cmd string) bool {
+	if !strings.Contains(cmd, "/var/log") {
+		return false
+	}
+	fields := strings.Fields(cmd)
+	foundVarLog := false
+	for _, f := range fields {
+		if f == "-r" || f == "-rf" || f == "-fr" || f == "--recursive" {
+			return false
+		}
+		if !strings.Contains(f, "/var/log") {
+			continue
+		}
+		foundVarLog = true
+		trimmed := strings.Trim(f, `"'`)
+		for _, ext := range []string{".gz", ".bz2", ".xz", ".zst"} {
+			if strings.HasSuffix(trimmed, ext) {
+				trimmed = strings.TrimSuffix(trimmed, ext)
+				break
+			}
+		}
+		dot := strings.LastIndexByte(trimmed, '.')
+		if dot < 0 || dot == len(trimmed)-1 {
+			return false
+		}
+		suffix := trimmed[dot+1:]
+		for i := 0; i < len(suffix); i++ {
+			if suffix[i] < '0' || suffix[i] > '9' {
+				return false
+			}
+		}
+	}
+	return foundVarLog
 }
 
 func containsAnySubstring(s string, needles ...string) bool {

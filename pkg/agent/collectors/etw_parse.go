@@ -78,9 +78,19 @@ func ClassifyRegistryPersistencePath(path string) (bool, string) {
 // service state/counter keys and preventing privacy/capability AppX paths
 // under Windows Defender from being emitted as critical tampering alerts.
 func ShouldEmitRegistryEvent(op, path string) (bool, string) {
+	return ShouldEmitRegistryEventForProcess(op, path, "", "")
+}
+
+// ShouldEmitRegistryEventForProcess classifies a registry event with optional
+// writer process name/image context so known self-maintenance writes (such as
+// MsMpEng.exe touching Windows Defender state or svchost.exe updating FirewallRules)
+// are filtered on the endpoint before shipping telemetry.
+func ShouldEmitRegistryEventForProcess(op, path, procName, procPath string) (bool, string) {
 	cls := common.ClassifyRegistryEvent(common.RegistryEventInput{
 		Operation:    op,
 		TargetObject: path,
+		WriterName:   procName,
+		WriterImage:  procPath,
 	})
 	if !cls.EmitByDefault {
 		return false, ""
@@ -250,6 +260,18 @@ func (t *RegistryKeyTracker) Delete(keyObj uint64) {
 	}
 	t.mu.Lock()
 	delete(t.keys, keyObj)
+	t.mu.Unlock()
+}
+
+// Clear drops all cached KeyObject handles (used after an ETW queue overflow
+// so recycled kernel pointers never resolve to stale registry key paths).
+func (t *RegistryKeyTracker) Clear() {
+	if t == nil {
+		return
+	}
+	t.mu.Lock()
+	t.keys = make(map[uint64]string, min(t.maxEntries, 256))
+	t.order = t.order[:0]
 	t.mu.Unlock()
 }
 

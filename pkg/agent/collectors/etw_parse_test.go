@@ -373,3 +373,25 @@ func TestJoinRegistryPath_NoDuplicateRoot(t *testing.T) {
 		t.Fatalf("joinRegistryPath() = %q, want %q", got2, want2)
 	}
 }
+
+func TestRegistryKeyTracker_ClearAndProcessAwareFilter(t *testing.T) {
+	tr := NewRegistryKeyTracker(16)
+	tr.Set(0x100, `REGISTRY\MACHINE\SYSTEM\CurrentControlSet\Services\Foo`)
+	if _, ok := tr.Get(0x100); !ok {
+		t.Fatal("expected handle to be present")
+	}
+	tr.Clear()
+	if _, ok := tr.Get(0x100); ok {
+		t.Fatal("expected handle to be removed after Clear()")
+	}
+
+	if emit, _ := ShouldEmitRegistryEventForProcess("set", `SOFTWARE\Microsoft\Windows Defender\SpyNet`, "MsMpEng.exe", `C:\ProgramData\Microsoft\Windows Defender\Platform\MsMpEng.exe`); emit {
+		t.Fatal("MsMpEng.exe self-write should be filtered on agent")
+	}
+	if emit, _ := ShouldEmitRegistryEventForProcess("delete", `REGISTRY\MACHINE\SYSTEM\ControlSet001\Services\SharedAccess\Parameters\FirewallPolicy\FirewallRules`, "svchost.exe", `C:\Windows\System32\svchost.exe`); emit {
+		t.Fatal("svchost.exe FirewallRules sync should be filtered on agent")
+	}
+	if emit, _ := ShouldEmitRegistryEventForProcess("set", `SOFTWARE\Microsoft\Windows Defender\Exclusions\Paths\C:\Temp`, "powershell.exe", `C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe`); !emit {
+		t.Fatal("powershell.exe Defender exclusion write must NOT be filtered")
+	}
+}

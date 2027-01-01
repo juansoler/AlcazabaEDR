@@ -489,8 +489,25 @@ func builtinSigmaRules() []SigmaRule {
 							`\AppInit_DLLs`,
 						},
 					},
+					"filter_defender_self": map[string]interface{}{
+						"ProcessName": []string{
+							"MsMpEng.exe",
+							"MpCmdRun.exe",
+							"NisSrv.exe",
+							"SecurityHealthService.exe",
+						},
+					},
+					"filter_benign_subkeys": map[string]interface{}{
+						"TargetObject|contains": []string{
+							`\Features\SCC\`,
+							`\Features\UpdateControl`,
+							`\Features\ULSMonitor`,
+							`\Features\IRISCLIENT`,
+							`\Image File Execution Options\DefenderAgentScan.exe`,
+						},
+					},
 				},
-				Condition: "selection",
+				Condition: "selection and not 1 of filter_*",
 			},
 			Tags: []string{"attack.persistence", "attack.t1547.001"},
 		},
