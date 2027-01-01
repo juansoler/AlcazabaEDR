@@ -31,12 +31,15 @@ type ProcessCandidate struct {
 
 // Decision represents the Application Control verdict for a ProcessCandidate.
 type Decision struct {
-	Allowed  bool   `json:"allowed"`
-	Enforce  bool   `json:"enforce"`
-	Action   string `json:"action"`   // allowed | audited | blocked
-	Category string `json:"category"` // "" | portable | installer | removable_drive | denylist | untrusted_strict
-	Reason   string `json:"reason"`
-	Mode     string `json:"mode"`
+	Allowed     bool   `json:"allowed"`
+	Enforce     bool   `json:"enforce"`
+	Action      string `json:"action"`   // allowed | audited | blocked | hash_updated
+	Category    string `json:"category"` // "" | portable | installer | removable_drive | denylist | untrusted_strict | tampered_baseline
+	Reason      string `json:"reason"`
+	Mode        string `json:"mode"`
+	HashUpdated bool   `json:"hash_updated,omitempty"`
+	OldSHA256   string `json:"old_sha256,omitempty"`
+	NewSHA256   string `json:"new_sha256,omitempty"`
 }
 
 // Status summarizes local Application Control readiness and counters.
@@ -49,14 +52,15 @@ type Status struct {
 
 // Engine evaluates process executions against a persisted AppControlPolicy.
 type Engine struct {
-	mu           sync.RWMutex
-	policy       common.AppControlPolicy
-	persistPath  string
-	selfPID      uint32
-	authDepth    atomic.Int32
-	blockedCount atomic.Int64
-	auditedCount atomic.Int64
-	removableFn  func(string) bool
+	mu             sync.RWMutex
+	policy         common.AppControlPolicy
+	baselineByPath map[string]common.AppControlBaselineEntry
+	persistPath    string
+	selfPID        uint32
+	authDepth      atomic.Int32
+	blockedCount   atomic.Int64
+	auditedCount   atomic.Int64
+	removableFn    func(string) bool
 }
 
 // NewEngine creates an Engine persisting policy JSON to stateDir/appcontrol_policy.json.
@@ -66,11 +70,23 @@ func NewEngine(stateDir string, selfPID uint32) *Engine {
 		path = filepath.Join(stateDir, "appcontrol_policy.json")
 	}
 	return &Engine{
-		policy:      common.DefaultAppControlPolicy(),
-		persistPath: path,
-		selfPID:     selfPID,
-		removableFn: IsRemovableOrNetworkPath,
+		policy:         common.DefaultAppControlPolicy(),
+		baselineByPath: make(map[string]common.AppControlBaselineEntry),
+		persistPath:    path,
+		selfPID:        selfPID,
+		removableFn:    IsRemovableOrNetworkPath,
 	}
+}
+
+func (e *Engine) rebuildBaselineIndexLocked() {
+	idx := make(map[string]common.AppControlBaselineEntry, len(e.policy.BaselineEntries))
+	for _, entry := range e.policy.BaselineEntries {
+		norm := normalizePath(ResolveExecutablePath(entry.Path))
+		if norm != "" {
+			idx[norm] = entry
+		}
+	}
+	e.baselineByPath = idx
 }
 
 // LoadPersisted restores the last policy saved to disk if available.
@@ -91,6 +107,7 @@ func (e *Engine) LoadPersisted() error {
 	}
 	e.mu.Lock()
 	e.policy = p
+	e.rebuildBaselineIndexLocked()
 	e.mu.Unlock()
 	return nil
 }
@@ -112,19 +129,145 @@ func (e *Engine) SetPolicy(p common.AppControlPolicy) error {
 	}
 	e.mu.Lock()
 	e.policy = p
+	e.rebuildBaselineIndexLocked()
+	err := e.persistLocked()
 	e.mu.Unlock()
+	return err
+}
 
+func (e *Engine) persistLocked() error {
 	if e.persistPath == "" {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(e.persistPath), 0700); err != nil {
 		return err
 	}
-	raw, err := json.MarshalIndent(p, "", "  ")
+	raw, err := json.MarshalIndent(e.policy, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(e.persistPath, raw, 0600)
+}
+
+// MergeBaseline adds or updates legitimized baseline entries and their SHA-256 hashes.
+func (e *Engine) MergeBaseline(entries []common.AppControlBaselineEntry) int {
+	if len(entries) == 0 {
+		return 0
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if e.baselineByPath == nil {
+		e.rebuildBaselineIndexLocked()
+	}
+	added := 0
+	for _, entry := range entries {
+		cleanPath := ResolveExecutablePath(entry.Path)
+		norm := normalizePath(cleanPath)
+		sha := strings.ToLower(strings.TrimSpace(entry.SHA256))
+		if norm == "" || sha == "" {
+			continue
+		}
+		entry.Path = cleanPath
+		entry.SHA256 = sha
+		if entry.UpdatedAt == 0 {
+			entry.UpdatedAt = time.Now().Unix()
+		}
+		prev, exists := e.baselineByPath[norm]
+		if !exists || !strings.EqualFold(prev.SHA256, sha) {
+			added++
+		}
+		e.baselineByPath[norm] = entry
+		if !containsExactFold(e.policy.AllowedHashes, sha) {
+			e.policy.AllowedHashes = append(e.policy.AllowedHashes, sha)
+		}
+	}
+	e.policy.BaselineEntries = make([]common.AppControlBaselineEntry, 0, len(e.baselineByPath))
+	for _, entry := range e.baselineByPath {
+		e.policy.BaselineEntries = append(e.policy.BaselineEntries, entry)
+	}
+	e.policy.UpdatedAt = time.Now().Unix()
+	_ = e.persistLocked()
+	return added
+}
+
+// RefreshModifiedBaselinePaths re-hashes every known baseline path after an
+// authorized Sentinel software update and returns hash_updated events.
+func (e *Engine) RefreshModifiedBaselinePaths(hostID string, resolve SignatureResolver) []common.AppControlEventPayload {
+	if resolve == nil {
+		return nil
+	}
+	e.mu.RLock()
+	entries := make([]common.AppControlBaselineEntry, len(e.policy.BaselineEntries))
+	copy(entries, e.policy.BaselineEntries)
+	mode := e.policy.Mode
+	e.mu.RUnlock()
+
+	var events []common.AppControlEventPayload
+	now := time.Now().Unix()
+	for _, entry := range entries {
+		newSHA, signed, signer := resolve(entry.Path)
+		newSHA = strings.ToLower(strings.TrimSpace(newSHA))
+		if newSHA == "" || strings.EqualFold(newSHA, entry.SHA256) {
+			continue
+		}
+		oldSHA := entry.SHA256
+		e.replaceBaselineHash(entry.Path, oldSHA, newSHA, signed, signer)
+		events = append(events, common.AppControlEventPayload{
+			HostID:      hostID,
+			Action:      "hash_updated",
+			Category:    "baseline_update",
+			Reason:      "hash actualizado automáticamente tras actualización autorizada por Sentinel",
+			ProcessName: entry.Name,
+			FilePath:    entry.Path,
+			SHA256:      newSHA,
+			OldSHA256:   oldSHA,
+			SignedValid: signed,
+			Signer:      signer,
+			PolicyMode:  mode,
+			Timestamp:   now,
+		})
+	}
+	return events
+}
+
+func (e *Engine) replaceBaselineHash(rawPath, oldSHA, newSHA string, signed bool, signer string) {
+	norm := normalizePath(ResolveExecutablePath(rawPath))
+	newSHA = strings.ToLower(strings.TrimSpace(newSHA))
+	if norm == "" || newSHA == "" {
+		return
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if entry, ok := e.baselineByPath[norm]; ok {
+		entry.SHA256 = newSHA
+		if signed {
+			entry.SignedValid = true
+			if signer != "" {
+				entry.Signer = signer
+			}
+		}
+		entry.UpdatedAt = time.Now().Unix()
+		e.baselineByPath[norm] = entry
+		for i := range e.policy.BaselineEntries {
+			if normalizePath(ResolveExecutablePath(e.policy.BaselineEntries[i].Path)) == norm {
+				e.policy.BaselineEntries[i] = entry
+				break
+			}
+		}
+	}
+	replaced := false
+	for i, h := range e.policy.AllowedHashes {
+		if oldSHA != "" && strings.EqualFold(h, oldSHA) {
+			e.policy.AllowedHashes[i] = newSHA
+			replaced = true
+			break
+		}
+	}
+	if !replaced && !containsExactFold(e.policy.AllowedHashes, newSHA) {
+		e.policy.AllowedHashes = append(e.policy.AllowedHashes, newSHA)
+	}
+	e.policy.UpdatedAt = time.Now().Unix()
+	_ = e.persistLocked()
 }
 
 // BeginAuthorizedInstall temporarily permits installs initiated by Sentinel sysmgmt.
@@ -186,6 +329,36 @@ func (e *Engine) Evaluate(cand ProcessCandidate) Decision {
 	}
 	if nameLower != "" && containsExactFold(p.BlockedNames, nameLower) {
 		return deny("denylist", "aplicación bloqueada explícitamente por política: "+cand.ProcessName)
+	}
+
+	// 1b. Golden baseline check (same path): detect legitimate signed updates vs tampering.
+	if pathNorm != "" && shaLower != "" {
+		e.mu.RLock()
+		baseEntry, hasBase := e.baselineByPath[pathNorm]
+		e.mu.RUnlock()
+		if hasBase {
+			if strings.EqualFold(baseEntry.SHA256, shaLower) {
+				return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "legitimizado en línea base"}
+			}
+			if p.AutoUpdateBaselineHashes && baseEntry.SignedValid && baseEntry.Signer != "" &&
+				cand.SignedValid && strings.EqualFold(baseEntry.Signer, cand.Signer) {
+				oldSHA := baseEntry.SHA256
+				e.replaceBaselineHash(cand.FilePath, oldSHA, shaLower, cand.SignedValid, cand.Signer)
+				return Decision{
+					Allowed:     true,
+					Action:      "hash_updated",
+					Mode:        mode,
+					HashUpdated: true,
+					OldSHA256:   oldSHA,
+					NewSHA256:   shaLower,
+					Reason:      "actualización legítima verificada (mismo editor firmado: " + cand.Signer + "); hash actualizado",
+				}
+			}
+			if baseEntry.SignedValid && baseEntry.Signer != "" &&
+				(!cand.SignedValid || !strings.EqualFold(baseEntry.Signer, cand.Signer)) {
+				return deny("tampered_baseline", "el ejecutable en línea base cambió de hash sin firma coincidente del editor original")
+			}
+		}
 	}
 
 	// 2. Explicit allowlist (hash, path prefix, or exact name).

@@ -42,3 +42,58 @@ func TestManager_PolicyApproveBlockAndPersistence(t *testing.T) {
 		t.Fatalf("expected 1 persisted event")
 	}
 }
+
+func TestManager_ExportLearnBaselineAndHashUpdate(t *testing.T) {
+	m := NewManager(t.TempDir())
+	now := m.GetPolicy().UpdatedAt
+	if now == 0 {
+		now = 1700000000
+	}
+	m.RecordEvent(common.AppControlEventPayload{
+		EventID: "ev1", HostID: "WS-1", Action: "audited", Category: "portable",
+		ProcessName: "tool.exe", FilePath: `C:\Apps\tool.exe`, SHA256: "sha_tool_1",
+		SignedValid: true, Signer: "Good Vendor", Timestamp: now,
+	})
+	m.RecordEvent(common.AppControlEventPayload{
+		EventID: "ev2", HostID: "WS-2", Action: "audited", Category: "portable",
+		ProcessName: "tool.exe", FilePath: `C:\Apps\tool.exe`, SHA256: "sha_tool_1",
+		SignedValid: true, Signer: "Good Vendor", Timestamp: now,
+	})
+
+	exp := m.ExportAudit(24, "", m.GetPolicyTimeForTest())
+	if exp.TotalEvents != 2 || exp.UniqueApps != 1 || len(exp.SuggestedAllowedHashes) != 1 || len(exp.SuggestedPublishers) != 1 {
+		t.Fatalf("unexpected audit export: %+v", exp)
+	}
+
+	p, added := m.ApplyLearned(exp, true, true, false)
+	if added != 2 || len(p.AllowedHashes) != 1 {
+		t.Fatalf("expected 2 learned rules (1 hash + 1 publisher), got added=%d policy=%+v", added, p)
+	}
+
+	// Merge baseline & auto-refresh hash.
+	_, baseAdded := m.MergeBaselineReport(common.AppControlBaselineReport{
+		HostID: "WS-1",
+		Entries: []common.AppControlBaselineEntry{
+			{Path: `C:\Apps\app.exe`, Name: "app.exe", SHA256: "old_sha", SignedValid: true, Signer: "Acme", Source: "installed"},
+		},
+	})
+	if baseAdded != 1 {
+		t.Fatalf("expected 1 baseline entry added, got %d", baseAdded)
+	}
+	updatedPolicy, changed := m.ApplyHashUpdate("WS-1", `C:\Apps\app.exe`, "old_sha", "new_sha", "Acme")
+	if !changed {
+		t.Fatalf("expected hash update to modify policy")
+	}
+	foundNew := false
+	for _, h := range updatedPolicy.AllowedHashes {
+		if h == "new_sha" {
+			foundNew = true
+		}
+		if h == "old_sha" {
+			t.Fatalf("expected old_sha replaced by new_sha")
+		}
+	}
+	if !foundNew {
+		t.Fatalf("expected new_sha in AllowedHashes: %+v", updatedPolicy.AllowedHashes)
+	}
+}

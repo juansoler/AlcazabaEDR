@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"log"
 	"os"
@@ -72,7 +73,61 @@ func beginAuthorizedAppControlInstall() {
 func endAuthorizedAppControlInstall() {
 	if eng := getAppControlEngine(); eng != nil {
 		eng.EndAuthorizedInstall()
+		go refreshBaselineAfterAuthorizedUpdate()
 	}
+}
+
+func resolveAppControlSig(path string) (string, bool, string) {
+	if runtime.GOOS == "windows" {
+		meta := lookupExeMeta(path)
+		return meta.sha256, meta.signedValid || meta.catalogSigned, meta.signer
+	}
+	return computeFileSHA256(path), false, ""
+}
+
+func refreshBaselineAfterAuthorizedUpdate() {
+	eng := getAppControlEngine()
+	if eng == nil {
+		return
+	}
+	evs := eng.RefreshModifiedBaselinePaths(globalState.HostID(), resolveAppControlSig)
+	for _, ev := range evs {
+		ev.EventID = eventID("appctl")
+		emitAppControlEvent(ev)
+	}
+}
+
+func captureAndApplyLocalBaseline(extraDirs []string) actionResult {
+	eng := getAppControlEngine()
+	if eng == nil {
+		initLocalAppControl()
+		eng = getAppControlEngine()
+	}
+	if eng == nil {
+		return actionFail("application control engine unavailable")
+	}
+	var running []appcontrol.ProcessCandidate
+	if procs, err := snapshotProcessesLight(); err == nil {
+		for _, p := range procs {
+			if p.ExePath != "" {
+				running = append(running, appcontrol.ProcessCandidate{
+					PID:         p.ProcessID,
+					ProcessName: p.Name,
+					FilePath:    p.ExePath,
+					OS:          runtime.GOOS,
+				})
+			}
+		}
+	}
+	report := appcontrol.CaptureBaseline(globalState.HostID(), runtime.GOOS, running, extraDirs, 2500, resolveAppControlSig)
+	eng.MergeBaseline(report.Entries)
+	raw, err := json.Marshal(report)
+	if err != nil {
+		return actionFail("baseline encode failed: %v", err)
+	}
+	log.Printf("appcontrol: baseline captured running=%d installed=%d unique_hashes=%d",
+		report.TotalRunning, report.TotalInstalled, report.TotalUniqueHashes)
+	return actionResult{Success: true, Message: string(raw)}
 }
 
 func applyAppControlSync(payload *common.AppControlSyncPayload) actionResult {
@@ -130,6 +185,25 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 	}
 
 	dec := eng.Evaluate(cand)
+	if dec.HashUpdated {
+		log.Printf("appcontrol: auto-updated hash for %s (%s -> %s)", d.Name, dec.OldSHA256, dec.NewSHA256)
+		emitAppControlEvent(common.AppControlEventPayload{
+			EventID:     eventID("appctl"),
+			HostID:      globalState.HostID(),
+			Action:      "hash_updated",
+			Category:    "baseline_update",
+			Reason:      dec.Reason,
+			PID:         uint32(d.ID),
+			ProcessName: d.Name,
+			FilePath:    resolvedPath,
+			SHA256:      dec.NewSHA256,
+			OldSHA256:   dec.OldSHA256,
+			SignedValid: cand.SignedValid,
+			Signer:      cand.Signer,
+			PolicyMode:  dec.Mode,
+			Timestamp:   time.Now().Unix(),
+		})
+	}
 	if dec.Allowed {
 		return
 	}

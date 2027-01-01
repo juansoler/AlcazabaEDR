@@ -1276,7 +1276,7 @@ export default function SentinelDashboard() {
             <ApexCommandView />
           )}
           {activeTab === 'appcontrol' && (
-            <AppControlView />
+            <AppControlView agents={agents} />
           )}
 
           {activeTab === 'drills' && (

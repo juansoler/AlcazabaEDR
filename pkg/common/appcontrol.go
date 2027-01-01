@@ -29,23 +29,25 @@ func IsValidAppControlMode(mode string) bool {
 // AppControlPolicy governs whether users may install software or execute
 // unauthorized/portable applications on endpoints.
 type AppControlPolicy struct {
-	Mode                         string   `json:"mode"` // off | audit | block_untrusted | strict_allowlist
-	BlockInstallers              bool     `json:"block_installers"`
-	BlockPortableUserPaths       bool     `json:"block_portable_user_paths"`
-	BlockRemovableDrives         bool     `json:"block_removable_drives"`
-	BlockUnauthorizedScripts     bool     `json:"block_unauthorized_scripts"`
-	BlockContainerWorkloads      bool     `json:"block_container_workloads"`
-	AllowSignedTrustedPublishers bool     `json:"allow_signed_trusted_publishers"`
-	AutoQuarantineBlocked        bool     `json:"auto_quarantine_blocked"`
-	NotifyUser                   bool     `json:"notify_user"`
-	TrustedPublishers            []string `json:"trusted_publishers"`
-	AllowedPaths                 []string `json:"allowed_paths"`
-	AllowedHashes                []string `json:"allowed_hashes"`
-	AllowedNames                 []string `json:"allowed_names"`
-	BlockedHashes                []string `json:"blocked_hashes"`
-	BlockedNames                 []string `json:"blocked_names"`
-	Version                      int64    `json:"version"`
-	UpdatedAt                    int64    `json:"updated_at"`
+	Mode                         string                    `json:"mode"` // off | audit | block_untrusted | strict_allowlist
+	BlockInstallers              bool                      `json:"block_installers"`
+	BlockPortableUserPaths       bool                      `json:"block_portable_user_paths"`
+	BlockRemovableDrives         bool                      `json:"block_removable_drives"`
+	BlockUnauthorizedScripts     bool                      `json:"block_unauthorized_scripts"`
+	BlockContainerWorkloads      bool                      `json:"block_container_workloads"`
+	AllowSignedTrustedPublishers bool                      `json:"allow_signed_trusted_publishers"`
+	AutoUpdateBaselineHashes     bool                      `json:"auto_update_baseline_hashes"`
+	AutoQuarantineBlocked        bool                      `json:"auto_quarantine_blocked"`
+	NotifyUser                   bool                      `json:"notify_user"`
+	TrustedPublishers            []string                  `json:"trusted_publishers"`
+	AllowedPaths                 []string                  `json:"allowed_paths"`
+	AllowedHashes                []string                  `json:"allowed_hashes"`
+	AllowedNames                 []string                  `json:"allowed_names"`
+	BlockedHashes                []string                  `json:"blocked_hashes"`
+	BlockedNames                 []string                  `json:"blocked_names"`
+	BaselineEntries              []AppControlBaselineEntry `json:"baseline_entries,omitempty"`
+	Version                      int64                     `json:"version"`
+	UpdatedAt                    int64                     `json:"updated_at"`
 }
 
 // DefaultAppControlPolicy returns safe production defaults (mode starts as "off"
@@ -59,6 +61,7 @@ func DefaultAppControlPolicy() AppControlPolicy {
 		BlockUnauthorizedScripts:     false,
 		BlockContainerWorkloads:      false,
 		AllowSignedTrustedPublishers: true,
+		AutoUpdateBaselineHashes:     true,
 		AutoQuarantineBlocked:        false,
 		NotifyUser:                   true,
 		TrustedPublishers: []string{
@@ -101,10 +104,66 @@ type AppControlEventPayload struct {
 	ParentName  string `json:"parent_name,omitempty"`
 	User        string `json:"user,omitempty"`
 	SHA256      string `json:"sha256,omitempty"`
+	OldSHA256   string `json:"old_sha256,omitempty"`
 	SignedValid bool   `json:"signed_valid,omitempty"`
 	Signer      string `json:"signer,omitempty"`
 	PolicyMode  string `json:"policy_mode"`
 	Timestamp   int64  `json:"timestamp"`
+}
+
+// AppControlBaselineEntry records one legitimized executable captured from
+// a clean running/installed system or approved audit learning export.
+type AppControlBaselineEntry struct {
+	Path        string `json:"path"`
+	Name        string `json:"name"`
+	SHA256      string `json:"sha256"`
+	Signer      string `json:"signer,omitempty"`
+	SignedValid bool   `json:"signed_valid,omitempty"`
+	Source      string `json:"source"` // running | installed | audit
+	HostID      string `json:"host_id,omitempty"`
+	UpdatedAt   int64  `json:"updated_at"`
+}
+
+// AppControlBaselineReport is returned by an endpoint after capturing a
+// golden baseline of running processes and installed executables.
+type AppControlBaselineReport struct {
+	HostID            string                    `json:"host_id"`
+	OS                string                    `json:"os"`
+	CapturedAt        int64                     `json:"captured_at"`
+	TotalRunning      int                       `json:"total_running"`
+	TotalInstalled    int                       `json:"total_installed"`
+	TotalUniqueHashes int                       `json:"total_unique_hashes"`
+	Entries           []AppControlBaselineEntry `json:"entries"`
+}
+
+// AuditLearnedApp summarizes a unique executable observed during an audit window.
+type AuditLearnedApp struct {
+	SHA256          string   `json:"sha256,omitempty"`
+	ProcessName     string   `json:"process_name"`
+	FilePath        string   `json:"file_path,omitempty"`
+	Signer          string   `json:"signer,omitempty"`
+	SignedValid     bool     `json:"signed_valid,omitempty"`
+	Category        string   `json:"category,omitempty"`
+	Hosts           []string `json:"hosts"`
+	SeenCount       int      `json:"seen_count"`
+	FirstSeen       int64    `json:"first_seen"`
+	LastSeen        int64    `json:"last_seen"`
+	RecommendedRule string   `json:"recommended_rule"` // hash | publisher | path
+}
+
+// AppControlAuditExport is the portable JSON document exported after an audit
+// learning period (e.g. 24h) and importable back to auto-learn legitimate apps.
+type AppControlAuditExport struct {
+	ExportedAt             int64                    `json:"exported_at"`
+	WindowHours            int                      `json:"window_hours"`
+	HostID                 string                   `json:"host_id,omitempty"`
+	TotalEvents            int                      `json:"total_events"`
+	UniqueApps             int                      `json:"unique_apps"`
+	Apps                   []AuditLearnedApp        `json:"apps"`
+	Events                 []AppControlEventPayload `json:"events"`
+	SuggestedAllowedHashes []string                 `json:"suggested_allowed_hashes"`
+	SuggestedPublishers    []string                 `json:"suggested_publishers"`
+	SuggestedPaths         []string                 `json:"suggested_paths"`
 }
 
 // EncodeAppControlEvent serializes an AppControlEventPayload with AppControlPrefix.

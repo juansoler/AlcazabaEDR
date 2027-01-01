@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -39,10 +40,19 @@ func NewManager(dataDir string) *Manager {
 		path:         path,
 		policy:       common.DefaultAppControlPolicy(),
 		hostPolicies: make(map[string]common.AppControlPolicy),
-		maxEvents:    500,
+		maxEvents:    5000,
 	}
 	m.load()
 	return m
+}
+
+func (m *Manager) GetPolicyTimeForTest() time.Time {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.policy.UpdatedAt > 0 {
+		return time.Unix(m.policy.UpdatedAt, 0)
+	}
+	return time.Now()
 }
 
 // GetPolicy returns the global Application Control policy.
@@ -177,6 +187,268 @@ func (m *Manager) Block(kind, value string) (common.AppControlPolicy, error) {
 	m.policy = p
 	m.saveLocked()
 	return p, nil
+}
+
+// ExportAudit builds a portable JSON learning document from events recorded in
+// the last `hours` (default 24h), deduplicating apps and suggesting allowlist rules.
+func (m *Manager) ExportAudit(hours int, hostID string, now time.Time) common.AppControlAuditExport {
+	if hours <= 0 {
+		hours = 24
+	}
+	cutoff := now.Add(-time.Duration(hours) * time.Hour).Unix()
+	hostID = strings.TrimSpace(hostID)
+
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var windowEvents []common.AppControlEventPayload
+	type agg struct {
+		app   common.AuditLearnedApp
+		hosts map[string]bool
+	}
+	byKey := make(map[string]*agg)
+	pubSet := make(map[string]bool)
+	hashSet := make(map[string]bool)
+	pathSet := make(map[string]bool)
+
+	for _, ev := range m.events {
+		if ev.Timestamp < cutoff {
+			continue
+		}
+		if hostID != "" && !strings.EqualFold(ev.HostID, hostID) {
+			continue
+		}
+		if ev.Action == "hash_updated" {
+			continue
+		}
+		windowEvents = append(windowEvents, ev)
+
+		sha := strings.ToLower(strings.TrimSpace(ev.SHA256))
+		key := sha
+		if key == "" {
+			key = strings.ToLower(strings.TrimSpace(ev.FilePath)) + "|" + strings.ToLower(strings.TrimSpace(ev.ProcessName))
+		}
+		a, ok := byKey[key]
+		if !ok {
+			recRule := "hash"
+			if ev.SignedValid && strings.TrimSpace(ev.Signer) != "" {
+				recRule = "publisher"
+			} else if sha == "" && ev.FilePath != "" {
+				recRule = "path"
+			}
+			a = &agg{
+				app: common.AuditLearnedApp{
+					SHA256:          sha,
+					ProcessName:     ev.ProcessName,
+					FilePath:        ev.FilePath,
+					Signer:          ev.Signer,
+					SignedValid:     ev.SignedValid,
+					Category:        ev.Category,
+					FirstSeen:       ev.Timestamp,
+					LastSeen:        ev.Timestamp,
+					RecommendedRule: recRule,
+				},
+				hosts: make(map[string]bool),
+			}
+			byKey[key] = a
+		}
+		a.app.SeenCount++
+		if ev.Timestamp < a.app.FirstSeen {
+			a.app.FirstSeen = ev.Timestamp
+		}
+		if ev.Timestamp > a.app.LastSeen {
+			a.app.LastSeen = ev.Timestamp
+		}
+		if ev.HostID != "" {
+			a.hosts[ev.HostID] = true
+		}
+		if sha != "" {
+			hashSet[sha] = true
+		}
+		if ev.SignedValid && strings.TrimSpace(ev.Signer) != "" {
+			pubSet[strings.TrimSpace(ev.Signer)] = true
+		}
+		if ev.FilePath != "" && sha == "" {
+			pathSet[ev.FilePath] = true
+		}
+	}
+
+	apps := make([]common.AuditLearnedApp, 0, len(byKey))
+	for _, a := range byKey {
+		for h := range a.hosts {
+			a.app.Hosts = append(a.app.Hosts, h)
+		}
+		sort.Strings(a.app.Hosts)
+		apps = append(apps, a.app)
+	}
+	sort.Slice(apps, func(i, j int) bool { return apps[i].SeenCount > apps[j].SeenCount })
+
+	return common.AppControlAuditExport{
+		ExportedAt:             now.Unix(),
+		WindowHours:            hours,
+		HostID:                 hostID,
+		TotalEvents:            len(windowEvents),
+		UniqueApps:             len(apps),
+		Apps:                   apps,
+		Events:                 windowEvents,
+		SuggestedAllowedHashes: sortedMapKeys(hashSet),
+		SuggestedPublishers:    sortedMapKeys(pubSet),
+		SuggestedPaths:         sortedMapKeys(pathSet),
+	}
+}
+
+// ApplyLearned merges suggested rules from an audit export JSON into the global policy.
+func (m *Manager) ApplyLearned(exp common.AppControlAuditExport, approveHashes, approvePublishers, approvePaths bool) (common.AppControlPolicy, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.policy
+	added := 0
+
+	if approveHashes {
+		for _, h := range exp.SuggestedAllowedHashes {
+			if !containsFold(p.AllowedHashes, h) {
+				p.AllowedHashes = append(p.AllowedHashes, strings.ToLower(strings.TrimSpace(h)))
+				added++
+			}
+		}
+		for _, app := range exp.Apps {
+			if app.SHA256 != "" && !containsFold(p.AllowedHashes, app.SHA256) {
+				p.AllowedHashes = append(p.AllowedHashes, strings.ToLower(strings.TrimSpace(app.SHA256)))
+				added++
+			}
+		}
+	}
+	if approvePublishers {
+		for _, pub := range exp.SuggestedPublishers {
+			if !containsFold(p.TrustedPublishers, pub) {
+				p.TrustedPublishers = append(p.TrustedPublishers, strings.TrimSpace(pub))
+				added++
+			}
+		}
+	}
+	if approvePaths {
+		for _, pt := range exp.SuggestedPaths {
+			if !containsFold(p.AllowedPaths, pt) {
+				p.AllowedPaths = append(p.AllowedPaths, strings.TrimSpace(pt))
+				added++
+			}
+		}
+	}
+
+	if added > 0 {
+		p.Version++
+		p.UpdatedAt = time.Now().Unix()
+		m.policy = p
+		m.saveLocked()
+	}
+	return p, added
+}
+
+// MergeBaselineReport merges a captured endpoint golden baseline into the global policy.
+func (m *Manager) MergeBaselineReport(report common.AppControlBaselineReport) (common.AppControlPolicy, int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.policy
+	byPath := make(map[string]common.AppControlBaselineEntry, len(p.BaselineEntries))
+	for _, e := range p.BaselineEntries {
+		byPath[strings.ToLower(strings.ReplaceAll(strings.TrimSpace(e.Path), `\`, "/"))] = e
+	}
+	added := 0
+	for _, e := range report.Entries {
+		sha := strings.ToLower(strings.TrimSpace(e.SHA256))
+		if sha == "" {
+			continue
+		}
+		key := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(e.Path), `\`, "/"))
+		prev, exists := byPath[key]
+		if !exists || !strings.EqualFold(prev.SHA256, sha) {
+			added++
+		}
+		e.SHA256 = sha
+		byPath[key] = e
+		if !containsFold(p.AllowedHashes, sha) {
+			p.AllowedHashes = append(p.AllowedHashes, sha)
+		}
+	}
+	p.BaselineEntries = make([]common.AppControlBaselineEntry, 0, len(byPath))
+	for _, e := range byPath {
+		p.BaselineEntries = append(p.BaselineEntries, e)
+	}
+	if added > 0 {
+		p.Version++
+		p.UpdatedAt = time.Now().Unix()
+		m.policy = p
+		m.saveLocked()
+	}
+	return p, added
+}
+
+// ApplyHashUpdate replaces oldSHA with newSHA when a legitimized app updates legitimately.
+func (m *Manager) ApplyHashUpdate(hostID, filePath, oldSHA, newSHA, signer string) (common.AppControlPolicy, bool) {
+	newSHA = strings.ToLower(strings.TrimSpace(newSHA))
+	if newSHA == "" {
+		return m.GetPolicy(), false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	p := m.policy
+	changed := false
+
+	normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), `\`, "/"))
+	for i := range p.BaselineEntries {
+		if strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.BaselineEntries[i].Path), `\`, "/")) == normPath {
+			if !strings.EqualFold(p.BaselineEntries[i].SHA256, newSHA) {
+				p.BaselineEntries[i].SHA256 = newSHA
+				if signer != "" {
+					p.BaselineEntries[i].Signer = signer
+				}
+				p.BaselineEntries[i].UpdatedAt = time.Now().Unix()
+				changed = true
+			}
+		}
+	}
+
+	replaced := false
+	for i, h := range p.AllowedHashes {
+		if oldSHA != "" && strings.EqualFold(h, oldSHA) {
+			p.AllowedHashes[i] = newSHA
+			replaced = true
+			changed = true
+			break
+		}
+	}
+	if !replaced && !containsFold(p.AllowedHashes, newSHA) {
+		p.AllowedHashes = append(p.AllowedHashes, newSHA)
+		changed = true
+	}
+
+	if changed {
+		p.Version++
+		p.UpdatedAt = time.Now().Unix()
+		m.policy = p
+		m.saveLocked()
+	}
+	return p, changed
+}
+
+func containsFold(list []string, target string) bool {
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
+}
+
+func sortedMapKeys(m map[string]bool) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		if k != "" {
+			out = append(out, k)
+		}
+	}
+	sort.Strings(out)
+	return out
 }
 
 func appendUniqueFold(list []string, val string) []string {

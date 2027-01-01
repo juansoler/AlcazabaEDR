@@ -110,6 +110,7 @@ var supportedActions = map[string]bool{
 	"sync_maintenance_windows": true,
 	"sync_vpatch_rules":        true,
 	"sync_appcontrol_policy":   true,
+	"baseline_appcontrol":      true,
 	"vpatch_status":            true,
 	"sync_endpoint_auth":       true,
 	"live_query":               true,
@@ -150,7 +151,7 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 	params.TargetID = strings.TrimSpace(params.TargetID)
 	if params.TargetID == "" {
 		switch kind {
-		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "sync_vpatch_rules", "sync_appcontrol_policy", "vpatch_status", "sync_endpoint_auth", "live_query", "posture_scan", "software_inventory",
+		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "sync_vpatch_rules", "sync_appcontrol_policy", "baseline_appcontrol", "vpatch_status", "sync_endpoint_auth", "live_query", "posture_scan", "software_inventory",
 			"system_resources", "software_install", "software_update", "software_uninstall",
 			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control",
 			"run_drill_probe", "cleanup_drill_sandbox",
@@ -404,6 +405,8 @@ func executeAction(action *pb.Action) actionResult {
 		return cleanupDrillSandboxAction(params.DrillProbe, params.TargetID)
 	case "sync_appcontrol_policy":
 		return applyAppControlSync(params.AppControlSync)
+	case "baseline_appcontrol":
+		return captureAndApplyLocalBaseline(params.Packages)
 	case "apex_status", "memory_scan", "rollback_ransomware":
 		return handleApexAction(strings.ToLower(action.ActionType), params)
 	}
