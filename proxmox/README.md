@@ -96,4 +96,7 @@ pct exec <CTID> -- bash -c "cd /opt/alcazaba-edr && docker compose logs -f serve
 
 # Actualizar AlcazabaEDR (con GHCR + actualización 1-clic desde la UI)
 pct exec <CTID> -- bash -c "cd /opt/alcazaba-edr && git pull --ff-only && docker compose -f docker-compose.yml -f docker-compose.ghcr.yml -f docker-compose.override.yml pull && docker compose -f docker-compose.yml -f docker-compose.ghcr.yml -f docker-compose.override.yml up -d"
+
+# Cambiar la red/IP de acceso (p. ej. publicar por NetBird, Tailscale, WireGuard o LAN)
+pct exec <CTID> -- bash /opt/alcazaba-edr/proxmox/configure-network.sh
 ```
