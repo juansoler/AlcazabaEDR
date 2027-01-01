@@ -175,6 +175,7 @@ func (e *Engine) Evaluate(cand ProcessCandidate) Decision {
 
 	nameLower := strings.ToLower(strings.TrimSpace(cand.ProcessName))
 	parentLower := strings.ToLower(strings.TrimSpace(cand.ParentName))
+	cand.FilePath = ResolveExecutablePath(cand.FilePath)
 	pathNorm := normalizePath(cand.FilePath)
 	shaLower := strings.ToLower(strings.TrimSpace(cand.SHA256))
 	trustedPub := p.AllowSignedTrustedPublishers && cand.SignedValid && matchesAnyFold(cand.Signer, p.TrustedPublishers)
@@ -441,8 +442,33 @@ func isScriptProcess(nameLower string) bool {
 	return false
 }
 
+// TranslateNTDevicePath converts \Device\HarddiskVolumeN\... and \??\ prefixes
+// into Win32 drive paths using deviceMap (e.g. "\device\harddiskvolume2" -> "C:").
+// Kept cross-platform so unit tests execute on all OSes.
+func TranslateNTDevicePath(path string, deviceMap map[string]string) string {
+	p := strings.TrimSpace(path)
+	if strings.HasPrefix(p, `\??\`) {
+		return p[4:]
+	}
+	lower := strings.ToLower(p)
+	for dev, drive := range deviceMap {
+		if dev == "" {
+			continue
+		}
+		if strings.HasPrefix(lower, dev+`\`) {
+			return drive + p[len(dev):]
+		}
+		if lower == dev {
+			return drive + `\`
+		}
+	}
+	return p
+}
+
 func normalizePath(p string) string {
-	p = strings.ToLower(strings.TrimSpace(p))
+	p = strings.TrimSpace(p)
+	p = strings.TrimPrefix(p, `\??\`)
+	p = strings.ToLower(p)
 	p = strings.ReplaceAll(p, `\`, `/`)
 	return p
 }

@@ -5,6 +5,7 @@ package appcontrol
 import (
 	"path/filepath"
 	"strings"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
@@ -15,10 +16,45 @@ const (
 	driveCDROM     = 5
 )
 
+var (
+	ntDeviceMapOnce sync.Once
+	ntDeviceMap     map[string]string
+)
+
+func loadNTDeviceMap() map[string]string {
+	ntDeviceMapOnce.Do(func() {
+		m := make(map[string]string)
+		buf := make([]uint16, 1024)
+		for drive := 'A'; drive <= 'Z'; drive++ {
+			dosName := string(drive) + ":"
+			ptr, err := windows.UTF16PtrFromString(dosName)
+			if err != nil {
+				continue
+			}
+			n, err := windows.QueryDosDevice(ptr, &buf[0], uint32(len(buf)))
+			if err != nil || n == 0 {
+				continue
+			}
+			target := windows.UTF16ToString(buf[:n])
+			if target != "" {
+				m[strings.ToLower(target)] = dosName
+			}
+		}
+		ntDeviceMap = m
+	})
+	return ntDeviceMap
+}
+
+// ResolveExecutablePath translates Windows NT kernel device paths
+// (e.g. \Device\HarddiskVolume2\...) and \??\ prefixes into standard Win32 paths (C:\...).
+func ResolveExecutablePath(path string) string {
+	return TranslateNTDevicePath(path, loadNTDeviceMap())
+}
+
 // IsRemovableOrNetworkPath reports whether path resides on a USB/removable drive,
 // CD/DVD drive, mapped network drive, or UNC share.
 func IsRemovableOrNetworkPath(path string) bool {
-	p := strings.TrimSpace(path)
+	p := ResolveExecutablePath(strings.TrimSpace(path))
 	if p == "" {
 		return false
 	}

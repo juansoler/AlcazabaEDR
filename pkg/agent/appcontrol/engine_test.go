@@ -170,3 +170,17 @@ func TestEngine_StrictAllowlistAllowsLinuxSystemAndContainers(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslateNTDevicePath(t *testing.T) {
+	devMap := map[string]string{
+		`\device\harddiskvolume2`: "C:",
+	}
+	got := TranslateNTDevicePath(`\Device\HarddiskVolume2\Program Files\docker\docker.exe`, devMap)
+	want := `C:\Program Files\docker\docker.exe`
+	if got != want {
+		t.Fatalf("expected %q, got %q", want, got)
+	}
+	if got2 := TranslateNTDevicePath(`\??\C:\Users\Admin\Downloads\test.exe`, devMap); got2 != `C:\Users\Admin\Downloads\test.exe` {
+		t.Fatalf("expected stripped \\??\\ prefix, got %q", got2)
+	}
+}

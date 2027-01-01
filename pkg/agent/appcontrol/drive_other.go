@@ -4,6 +4,11 @@ package appcontrol
 
 import "strings"
 
+// ResolveExecutablePath returns the path unchanged on non-Windows platforms.
+func ResolveExecutablePath(path string) string {
+	return path
+}
+
 // IsRemovableOrNetworkPath reports whether path resides on typical removable or
 // external mount directories on Linux and macOS.
 func IsRemovableOrNetworkPath(path string) bool {

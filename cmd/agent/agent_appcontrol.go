@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"sentinel/pkg/agent/appcontrol"
@@ -16,10 +17,11 @@ import (
 )
 
 var (
-	appControlMu    sync.RWMutex
-	appControlEng   *appcontrol.Engine
-	appCtlDedupMu   sync.Mutex
-	appCtlDedupSeen = make(map[string]time.Time)
+	appControlMu       sync.RWMutex
+	appControlEng      *appcontrol.Engine
+	appCtlDedupMu      sync.Mutex
+	appCtlDedupSeen    = make(map[string]time.Time)
+	appCtlNotifyActive atomic.Bool
 )
 
 const appCtlDedupWindow = 15 * time.Second
@@ -105,10 +107,11 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		return
 	}
 
+	resolvedPath := appcontrol.ResolveExecutablePath(d.Path)
 	cand := appcontrol.ProcessCandidate{
 		PID:         uint32(d.ID),
 		ProcessName: d.Name,
-		FilePath:    d.Path,
+		FilePath:    resolvedPath,
 		CommandLine: d.CommandLine,
 		ParentName:  d.ParentName,
 		User:        d.Username,
@@ -116,8 +119,8 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		OS:          runtime.GOOS,
 		IsContainer: appcontrol.IsContainerProcess(uint32(d.ID)),
 	}
-	if runtime.GOOS == "windows" && d.Path != "" {
-		meta := lookupExeMeta(d.Path)
+	if runtime.GOOS == "windows" && resolvedPath != "" {
+		meta := lookupExeMeta(resolvedPath)
 		if cand.SHA256 == "" {
 			cand.SHA256 = meta.sha256
 		}
@@ -133,30 +136,39 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 
 	actionTaken := dec.Action
 	if dec.Enforce {
-		res := terminateTree(ActionParameters{
-			TargetID:        strconv.Itoa(d.ID),
-			QuarantineImage: policy.AutoQuarantineBlocked && d.Path != "",
-			AlertID:         "appcontrol",
-		})
-		if !res.Success && d.ID >= minUserPID && uint32(d.ID) != uint32(os.Getpid()) {
+		// Kill immediately (<5ms) BEFORE any slow snapshot, quarantine, or UI dialog.
+		if d.ID >= minUserPID && uint32(d.ID) != uint32(os.Getpid()) {
 			_ = killPID(uint32(d.ID))
 		}
-		if policy.AutoQuarantineBlocked && d.Path != "" && res.Success {
+		if policy.AutoQuarantineBlocked && resolvedPath != "" {
 			actionTaken = "quarantined"
+			go func(p string) {
+				time.Sleep(50 * time.Millisecond)
+				_ = quarantineFileWithMeta(p, "Cuarentena automática por Control de Aplicaciones", "appcontrol")
+			}(resolvedPath)
 		}
-		if sharedApex.bpf != nil && d.Path != "" {
-			sharedApex.bpf.BlockExecPath(d.Path)
+		if sharedApex.bpf != nil && resolvedPath != "" {
+			sharedApex.bpf.BlockExecPath(resolvedPath)
 		}
-		if policy.NotifyUser && shouldEmitAppControlEvent(d.Name, d.Path, dec.Category, time.Now()) {
-			notifyThreatFn(
-				"Software no autorizado bloqueado",
-				fmt.Sprintf("Se impidió ejecutar %s (%s). Contacte con TI si necesita autorización.", d.Name, dec.Reason),
-				"high",
-				d.Name,
-				strconv.Itoa(d.ID),
-			)
+		if !shouldEmitAppControlEvent(d.Name, resolvedPath, dec.Category, time.Now()) {
+			return
 		}
-	} else if !shouldEmitAppControlEvent(d.Name, d.Path, dec.Category, time.Now()) {
+		// NEVER block pumpEvents with WTSSendMessageW (60s modal wait!).
+		if policy.NotifyUser && appCtlNotifyActive.CompareAndSwap(false, true) {
+			procName := d.Name
+			reason := dec.Reason
+			go func() {
+				defer appCtlNotifyActive.Store(false)
+				notifyThreatFn(
+					"Software no autorizado bloqueado",
+					fmt.Sprintf("Se impidió ejecutar %s (%s). Contacte con TI si necesita autorización.", procName, reason),
+					"high",
+					procName,
+					"", // empty PID => informational OK box (already terminated)
+				)
+			}()
+		}
+	} else if !shouldEmitAppControlEvent(d.Name, resolvedPath, dec.Category, time.Now()) {
 		return
 	}
 
@@ -168,7 +180,7 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		Reason:      dec.Reason,
 		PID:         uint32(d.ID),
 		ProcessName: d.Name,
-		FilePath:    d.Path,
+		FilePath:    resolvedPath,
 		CommandLine: d.CommandLine,
 		ParentName:  d.ParentName,
 		User:        d.Username,
@@ -191,7 +203,7 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		Description: dec.Reason,
 		ProcessName: d.Name,
 		PID:         strconv.Itoa(d.ID),
-		FilePath:    d.Path,
+		FilePath:    resolvedPath,
 		Status:      status,
 	})
 
