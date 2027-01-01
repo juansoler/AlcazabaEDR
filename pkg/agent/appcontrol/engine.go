@@ -26,6 +26,7 @@ type ProcessCandidate struct {
 	ProductName     string
 	FileDescription string
 	OS              string
+	IsContainer     bool
 }
 
 // Decision represents the Application Control verdict for a ProcessCandidate.
@@ -173,6 +174,7 @@ func (e *Engine) Evaluate(cand ProcessCandidate) Decision {
 	}
 
 	nameLower := strings.ToLower(strings.TrimSpace(cand.ProcessName))
+	parentLower := strings.ToLower(strings.TrimSpace(cand.ParentName))
 	pathNorm := normalizePath(cand.FilePath)
 	shaLower := strings.ToLower(strings.TrimSpace(cand.SHA256))
 	trustedPub := p.AllowSignedTrustedPublishers && cand.SignedValid && matchesAnyFold(cand.Signer, p.TrustedPublishers)
@@ -209,6 +211,18 @@ func (e *Engine) Evaluate(cand ProcessCandidate) Decision {
 		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "binario base del sistema operativo"}
 	}
 
+	// 4b. Container workloads & runtimes (Docker, containerd, Podman, LXC, Proxmox).
+	// Allowed by default so strict_allowlist never kills postgres, node, python, watchtower, runc, etc.
+	if !p.BlockContainerWorkloads && (cand.IsContainer || isContainerRuntimeOrPath(nameLower, parentLower, pathNorm)) {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "carga de trabajo de contenedor autorizada"}
+	}
+
+	// 4c. Unknown / unresolvable exe path (e.g. short-lived runc init / cross-namespace helpers):
+	// fail open after denylist and installer checks.
+	if pathNorm == "" {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode}
+	}
+
 	// 5. Removable / USB / network share execution.
 	if p.BlockRemovableDrives && cand.FilePath != "" && e.removableFn != nil && e.removableFn(cand.FilePath) {
 		return deny("removable_drive", "ejecución desde unidad extraíble, USB o recurso de red no autorizada")
@@ -223,6 +237,11 @@ func (e *Engine) Evaluate(cand ProcessCandidate) Decision {
 	if mode == common.AppControlModeStrictAllowlist {
 		if trustedPub {
 			return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "editor firmado de confianza: " + cand.Signer}
+		}
+		// Linux ELF binaries do not carry Windows Authenticode signatures:
+		// allow root-owned system/package paths while strictly blocking user-writable/portable paths.
+		if isLinuxCandidate(cand, pathNorm) && isLinuxTrustedInstallPath(pathNorm) && !isPortableUserPath(pathNorm) {
+			return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "paquete/binario del sistema Linux instalado"}
 		}
 		return deny("untrusted_strict", "modo lista blanca estricta: aplicación no firmada por editor de confianza")
 	}
@@ -318,15 +337,68 @@ func isCoreOSBinary(nameLower, pathNorm string) bool {
 		"explorer.exe": true, "dwm.exe": true, "fontdrvhost.exe": true, "taskhostw.exe": true,
 		"sihost.exe": true, "conhost.exe": true, "sentinel-agent.exe": true, "sentinel-agent": true,
 		"systemd": true, "init": true, "sshd": true, "dbus-daemon": true, "launchd": true,
+		// Linux / Proxmox / Mail / Container runtime daemons
+		"runc": true, "crun": true, "containerd": true, "containerd-shim": true, "containerd-shim-runc-v2": true,
+		"dockerd": true, "docker-proxy": true, "podman": true, "conmon": true, "lxc-start": true,
+		"pvedaemon": true, "pveproxy": true, "pvestatd": true,
+		"pickup": true, "qmgr": true, "smtpd": true, "tlsmgr": true, "master": true,
+		"cron": true, "rsyslogd": true, "systemd-udevd": true, "systemd-journald": true,
+		"systemd-logind": true, "systemd-resolved": true, "systemd-timesyncd": true,
 	}
 	if protectedNames[nameLower] {
 		return true
 	}
 	for _, prefix := range []string{
 		"c:/windows/system32/", "c:/windows/syswow64/", "c:/windows/winsxs/",
-		"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/lib/", "/lib64/",
+		"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/local/sbin/",
+		"/usr/local/bin/", "/usr/share/", "/lib/", "/lib64/",
 		"/system/", "/usr/libexec/",
 	} {
+		if strings.HasPrefix(pathNorm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// ParseLinuxCgroupIsContainer parses /proc/<pid>/cgroup content and reports
+// whether the process belongs to a container namespace.
+func ParseLinuxCgroupIsContainer(content string) bool {
+	lower := strings.ToLower(content)
+	for _, marker := range []string{
+		"docker", "containerd", "kubepods", "libpod", "podman",
+		"lxc", "crio", "cri-containerd", "pve-container",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func isContainerRuntimeOrPath(nameLower, parentLower, pathNorm string) bool {
+	for _, rt := range []string{"runc", "crun", "containerd", "docker", "podman", "conmon", "lxc-"} {
+		if strings.HasPrefix(nameLower, rt) || strings.HasPrefix(parentLower, rt) {
+			return true
+		}
+	}
+	for _, prefix := range []string{"/var/lib/docker/", "/var/lib/containerd/", "/var/lib/containers/"} {
+		if strings.HasPrefix(pathNorm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isLinuxCandidate(cand ProcessCandidate, pathNorm string) bool {
+	if strings.EqualFold(cand.OS, "linux") {
+		return true
+	}
+	return strings.HasPrefix(pathNorm, "/") && !strings.HasPrefix(pathNorm, "/applications/") && !strings.HasPrefix(pathNorm, "/system/")
+}
+
+func isLinuxTrustedInstallPath(pathNorm string) bool {
+	for _, prefix := range []string{"/opt/", "/snap/", "/usr/local/", "/var/lib/docker/", "/var/lib/containerd/", "/var/lib/containers/"} {
 		if strings.HasPrefix(pathNorm, prefix) {
 			return true
 		}

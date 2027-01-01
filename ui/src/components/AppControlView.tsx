@@ -10,6 +10,7 @@ interface AppControlPolicy {
   block_portable_user_paths: boolean;
   block_removable_drives: boolean;
   block_unauthorized_scripts: boolean;
+  block_container_workloads: boolean;
   allow_signed_trusted_publishers: boolean;
   auto_quarantine_blocked: boolean;
   notify_user: boolean;
@@ -48,6 +49,7 @@ const DEFAULT_POLICY: AppControlPolicy = {
   block_portable_user_paths: true,
   block_removable_drives: true,
   block_unauthorized_scripts: false,
+  block_container_workloads: false,
   allow_signed_trusted_publishers: true,
   auto_quarantine_blocked: false,
   notify_user: true,
@@ -221,6 +223,7 @@ export function AppControlView() {
               ['block_portable_user_paths', 'Bloquear portables en Downloads/Desktop/Temp'],
               ['block_removable_drives', 'Bloquear ejecución desde USB / red'],
               ['block_unauthorized_scripts', 'Bloquear scripts desde carpetas de usuario'],
+              ['block_container_workloads', 'Bloquear también procesos dentro de contenedores Docker/LXC (avanzado)'],
               ['allow_signed_trusted_publishers', 'Permitir apps firmadas por editores de confianza'],
               ['auto_quarantine_blocked', 'Enviar a cuarentena automáticamente'],
               ['notify_user', 'Mostrar aviso al usuario al bloquear'],

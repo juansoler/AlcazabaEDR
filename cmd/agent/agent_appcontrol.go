@@ -16,9 +16,32 @@ import (
 )
 
 var (
-	appControlMu  sync.RWMutex
-	appControlEng *appcontrol.Engine
+	appControlMu    sync.RWMutex
+	appControlEng   *appcontrol.Engine
+	appCtlDedupMu   sync.Mutex
+	appCtlDedupSeen = make(map[string]time.Time)
 )
+
+const appCtlDedupWindow = 15 * time.Second
+
+func shouldEmitAppControlEvent(procName, filePath, category string, now time.Time) bool {
+	key := procName + "|" + filePath + "|" + category
+	appCtlDedupMu.Lock()
+	defer appCtlDedupMu.Unlock()
+	if last, ok := appCtlDedupSeen[key]; ok && now.Sub(last) < appCtlDedupWindow {
+		return false
+	}
+	appCtlDedupSeen[key] = now
+	if len(appCtlDedupSeen) > 512 {
+		cutoff := now.Add(-appCtlDedupWindow)
+		for k, ts := range appCtlDedupSeen {
+			if ts.Before(cutoff) {
+				delete(appCtlDedupSeen, k)
+			}
+		}
+	}
+	return true
+}
 
 func initLocalAppControl() {
 	eng := appcontrol.NewEngine(stateDirectory(), uint32(os.Getpid()))
@@ -91,6 +114,7 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		User:        d.Username,
 		SHA256:      d.Hash,
 		OS:          runtime.GOOS,
+		IsContainer: appcontrol.IsContainerProcess(uint32(d.ID)),
 	}
 	if runtime.GOOS == "windows" && d.Path != "" {
 		meta := lookupExeMeta(d.Path)
@@ -123,7 +147,7 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		if sharedApex.bpf != nil && d.Path != "" {
 			sharedApex.bpf.BlockExecPath(d.Path)
 		}
-		if policy.NotifyUser {
+		if policy.NotifyUser && shouldEmitAppControlEvent(d.Name, d.Path, dec.Category, time.Now()) {
 			notifyThreatFn(
 				"Software no autorizado bloqueado",
 				fmt.Sprintf("Se impidió ejecutar %s (%s). Contacte con TI si necesita autorización.", d.Name, dec.Reason),
@@ -132,6 +156,8 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 				strconv.Itoa(d.ID),
 			)
 		}
+	} else if !shouldEmitAppControlEvent(d.Name, d.Path, dec.Category, time.Now()) {
+		return
 	}
 
 	ev := common.AppControlEventPayload{

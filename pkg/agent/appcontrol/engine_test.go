@@ -120,3 +120,53 @@ func TestEngine_BlocksPortablesAndInstallersAndProtectsOS(t *testing.T) {
 		t.Fatalf("expected persisted audit mode, got %s", reloaded.GetPolicy().Mode)
 	}
 }
+
+func TestEngine_StrictAllowlistAllowsLinuxSystemAndContainers(t *testing.T) {
+	eng := NewEngine(t.TempDir(), 9999)
+	p := common.DefaultAppControlPolicy()
+	p.Mode = common.AppControlModeStrictAllowlist
+	p.BlockedNames = []string{"anydesk"}
+	if err := eng.SetPolicy(p); err != nil {
+		t.Fatal(err)
+	}
+
+	if !ParseLinuxCgroupIsContainer("0::/system.slice/docker-0123456789abcdef.scope\n") {
+		t.Fatalf("expected Docker cgroup to be recognized as container")
+	}
+	if ParseLinuxCgroupIsContainer("0::/user.slice/user-1000.slice/session-1.scope\n") {
+		t.Fatalf("expected host user slice NOT to be recognized as container")
+	}
+
+	allowed := []ProcessCandidate{
+		{PID: 10, ProcessName: "runc", FilePath: "", CommandLine: "runc init", OS: "linux"},
+		{PID: 11, ProcessName: "postgres", FilePath: "/usr/lib/postgresql/16/bin/postgres", CommandLine: "postgres: checkpointer", OS: "linux"},
+		{PID: 12, ProcessName: "postgres", FilePath: "/usr/local/bin/postgres", IsContainer: true, OS: "linux"},
+		{PID: 13, ProcessName: "node", FilePath: "/usr/local/bin/node", CommandLine: "node -e fetch('http://127.0.0.1:3000/')", IsContainer: true, OS: "linux"},
+		{PID: 14, ProcessName: "python3.13", FilePath: "/usr/local/bin/python3.13", IsContainer: true, OS: "linux"},
+		{PID: 15, ProcessName: "watchtower", FilePath: "/watchtower", CommandLine: "/watchtower --health-check", IsContainer: true, OS: "linux"},
+		{PID: 16, ProcessName: "valkey-cli", FilePath: "/usr/local/bin/valkey-cli", CommandLine: "redis-cli ping", IsContainer: true, OS: "linux"},
+		{PID: 17, ProcessName: "pickup", FilePath: "/usr/lib/postfix/sbin/pickup", CommandLine: "pickup -l -t unix -u -c", OS: "linux"},
+	}
+	for _, cand := range allowed {
+		dec := eng.Evaluate(cand)
+		if !dec.Allowed {
+			t.Fatalf("expected Linux/container process %s (%s) ALLOWED in strict_allowlist, got %+v", cand.ProcessName, cand.FilePath, dec)
+		}
+	}
+
+	blocked := []ProcessCandidate{
+		{PID: 20, ProcessName: "app_portable_test", FilePath: "/tmp/app_portable_test", OS: "linux"},
+		{PID: 21, ProcessName: "tool", FilePath: "/home/juan/Downloads/tool", OS: "linux"},
+		{PID: 22, ProcessName: "apt", FilePath: "/usr/bin/apt", CommandLine: "apt install nmap", OS: "linux"},
+		{PID: 23, ProcessName: "dpkg", FilePath: "/usr/bin/dpkg", CommandLine: "dpkg -i bad.deb", OS: "linux"},
+		{PID: 24, ProcessName: "putty.exe", FilePath: `C:\Users\alice\Downloads\putty.exe`, OS: "windows"},
+		{PID: 25, ProcessName: "winget.exe", FilePath: `C:\Users\alice\AppData\Local\Microsoft\WindowsApps\winget.exe`, CommandLine: "winget install 7zip.7zip", OS: "windows"},
+		{PID: 26, ProcessName: "anydesk", FilePath: "/usr/bin/anydesk", OS: "linux"},
+	}
+	for _, cand := range blocked {
+		dec := eng.Evaluate(cand)
+		if dec.Allowed || !dec.Enforce {
+			t.Fatalf("expected %s (%s) BLOCKED in strict_allowlist, got %+v", cand.ProcessName, cand.FilePath, dec)
+		}
+	}
+}

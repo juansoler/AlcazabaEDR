@@ -34,6 +34,7 @@ type AppControlPolicy struct {
 	BlockPortableUserPaths       bool     `json:"block_portable_user_paths"`
 	BlockRemovableDrives         bool     `json:"block_removable_drives"`
 	BlockUnauthorizedScripts     bool     `json:"block_unauthorized_scripts"`
+	BlockContainerWorkloads      bool     `json:"block_container_workloads"`
 	AllowSignedTrustedPublishers bool     `json:"allow_signed_trusted_publishers"`
 	AutoQuarantineBlocked        bool     `json:"auto_quarantine_blocked"`
 	NotifyUser                   bool     `json:"notify_user"`
@@ -56,6 +57,7 @@ func DefaultAppControlPolicy() AppControlPolicy {
 		BlockPortableUserPaths:       true,
 		BlockRemovableDrives:         true,
 		BlockUnauthorizedScripts:     false,
+		BlockContainerWorkloads:      false,
 		AllowSignedTrustedPublishers: true,
 		AutoQuarantineBlocked:        false,
 		NotifyUser:                   true,
