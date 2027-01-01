@@ -1452,3 +1452,146 @@ export interface WazuhActionAudit {
   message: string;
   created_at: string;
 }
+
+// ============================================
+// CENTRO DE SIMULACROS INTERACTIVOS (DRILLS)
+// ============================================
+
+export interface DrillStepPreview {
+  index: number;
+  phase: string;
+  title: string;
+  description: string;
+  telemetry_type: string;
+  mitre: string;
+  expected_engine: string;
+}
+
+export interface DrillCategorySummary {
+  id: string;
+  label: string;
+  count: number;
+}
+
+export interface DrillScenario {
+  id: string;
+  title: string;
+  category: string;
+  category_label: string;
+  severity: string;
+  mitre: string;
+  description: string;
+  target_os: string;
+  default_host: string;
+  engines_tested: string[];
+  telemetry_types: string[];
+  recommended_actions: string[];
+  steps: DrillStepPreview[];
+}
+
+export interface DrillTelemetryItem {
+  event_id: string;
+  timestamp: number;
+  host_id: string;
+  telemetry_type: string;
+  summary: string;
+  fields?: Record<string, unknown>;
+  pipeline_score: number;
+  score_factors?: string[];
+  correlation_id?: string;
+  duplicate?: boolean;
+}
+
+export interface DrillAlertSnapshot {
+  id: string;
+  rule_id: string;
+  rule_title: string;
+  severity: string;
+  description: string;
+  host_id: string;
+  engine: string;
+  detection_method: string;
+  source: string;
+  score: number;
+  mitre_tags?: string[];
+  timestamp: number;
+}
+
+export interface DrillStepExecution {
+  index: number;
+  phase: string;
+  title: string;
+  description: string;
+  telemetry_type: string;
+  mitre: string;
+  expected_engine: string;
+  status: 'pending' | 'emitting' | 'analyzing' | 'detected' | 'clean' | string;
+  started_at?: number;
+  completed_at?: number;
+  duration_ms?: number;
+  pipeline_stages?: string[];
+  telemetry?: DrillTelemetryItem[];
+  alerts?: DrillAlertSnapshot[];
+  predictive_hits?: string[];
+}
+
+export interface DrillResponseActionRecord {
+  id: string;
+  action_type: string;
+  label: string;
+  target?: string;
+  actor: string;
+  status: string;
+  details: string;
+  timestamp: number;
+}
+
+export interface DrillSession {
+  id: string;
+  scenario_id: string;
+  title: string;
+  category: string;
+  category_label: string;
+  severity: string;
+  mitre: string;
+  host_id: string;
+  mode: 'realtime' | 'step' | string;
+  speed: 'slow' | 'normal' | 'fast' | string;
+  status: 'running' | 'paused' | 'completed' | 'stopped' | string;
+  current_step: number;
+  total_steps: number;
+  events_sent: number;
+  alerts_triggered: number;
+  max_score: number;
+  passed: boolean;
+  contained: boolean;
+  engines_fired?: string[];
+  predictive_hits?: string[];
+  steps: DrillStepExecution[];
+  response_actions?: DrillResponseActionRecord[];
+  started_at: number;
+  completed_at?: number;
+  duration_ms?: number;
+  created_by?: string;
+}
+
+export interface DrillBatchResult {
+  scenario_id: string;
+  title: string;
+  category: string;
+  mitre: string;
+  events_sent: number;
+  alerts_triggered: number;
+  rule_ids?: string[];
+  predictive_hits?: string[];
+  passed: boolean;
+  duration_ms: number;
+}
+
+export interface DrillBatchResponse {
+  total_scenarios: number;
+  passed: number;
+  failed: number;
+  total_alerts: number;
+  results: DrillBatchResult[];
+}

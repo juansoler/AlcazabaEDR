@@ -60,7 +60,7 @@ async function parseJsonSafe(res: Response): Promise<Record<string, unknown>> {
   }
 }
 
-export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
+export function PredictiveDefenseView({ agents = [], onOpenDrills }: { agents?: Agent[]; onOpenDrills?: () => void }) {
   const [section, setSection] = useState<Section>('posture');
   const [loading, setLoading] = useState(false);
   const [posture, setPosture] = useState<PostureSummary | null>(null);
@@ -744,14 +744,25 @@ export function PredictiveDefenseView({ agents = [] }: { agents?: Agent[] }) {
                 Ejecuta pruebas benignas a través del pipeline real de ingesta, Sigma, correlación, engaño, CES, rutas de ataque y AI SOC.
               </p>
             </div>
-            <button
-              onClick={() => handleRunDrill('all')}
-              disabled={runningDrill !== null}
-              className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-sm text-white flex items-center gap-2 disabled:opacity-50"
-            >
-              <Play className="w-4 h-4" />
-              {runningDrill === 'all' ? 'Ejecutando batería...' : `Ejecutar batería completa (${scenarios.length || 11} amenazas)`}
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              {onOpenDrills && (
+                <button
+                  onClick={onOpenDrills}
+                  className="px-4 py-2 rounded-lg bg-cyan-600 hover:bg-cyan-500 text-sm text-white flex items-center gap-2"
+                >
+                  <FlaskConical className="w-4 h-4" />
+                  Abrir Centro Interactivo (Tiempo Real)
+                </button>
+              )}
+              <button
+                onClick={() => handleRunDrill('all')}
+                disabled={runningDrill !== null}
+                className="px-4 py-2 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-sm text-white flex items-center gap-2 disabled:opacity-50"
+              >
+                <Play className="w-4 h-4" />
+                {runningDrill === 'all' ? 'Ejecutando batería...' : `Ejecutar batería completa (${scenarios.length || 24} amenazas)`}
+              </button>
+            </div>
           </div>
 
           {drillSummary && (

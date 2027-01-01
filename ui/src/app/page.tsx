@@ -4,10 +4,10 @@ import React, { useState, useEffect, useRef } from 'react';
 import {
   Shield, ShieldCheck, Activity, AlertTriangle, Server, History, Settings,
   RefreshCw, ChevronDown, XCircle, LayoutDashboard, FileLock, Rocket, Volume2, VolumeX,
-  Package, Cpu, CalendarClock, Globe, Download, Bell, Users, LogOut, KeyRound, Loader2
+  Package, Cpu, CalendarClock, Globe, Download, Bell, Users, LogOut, KeyRound, Loader2, FlaskConical
 } from 'lucide-react';
 import type {
-  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, AuthSession, DashboardStats, HostGroup,
+  ActionBackendStatus, ActionResult, Agent, Alert, AllowlistEntry, AuthSession, DashboardStats, DrillSession, HostGroup,
   Notification, PendingActionRequest, PreventionMode, QuarantineRecord, SecurityEvent, SetupStatus, SystemStatus,
   SystemUpdateStatus, UserAccount
 } from '@/lib/types';
@@ -31,6 +31,7 @@ import { MaintenanceWindowsView } from '@/components/MaintenanceWindowsView';
 import { WebEmailProtectionView } from '@/components/WebEmailProtectionView';
 import { VirtualPatchingView } from '@/components/VirtualPatchingView';
 import { PredictiveDefenseView } from '@/components/PredictiveDefenseView';
+import { DrillsView } from '@/components/DrillsView';
 import { WazuhIntegrationView } from '@/components/WazuhIntegrationView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
 import { EventDetailModal } from '@/components/modals/EventDetailModal';
@@ -52,8 +53,9 @@ export default function SentinelDashboard() {
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
 
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'predictive' | 'wazuh' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'predictive' | 'drills' | 'wazuh' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [latestDrillUpdate, setLatestDrillUpdate] = useState<DrillSession | null>(null);
 
   // Estado de datos
   const [stats, setStats] = useState<DashboardStats | null>(null);
@@ -262,6 +264,8 @@ export default function SentinelDashboard() {
                 if (msg.payload.status === 'completed' || msg.payload.status === 'failed' || msg.payload.status === 'partial') {
                   addNotification(`Trabajo de software ${msg.payload.job_id}: ${msg.payload.status}`, msg.payload.status === 'completed' ? 'success' : 'warning');
                 }
+              } else if (kind === 'drill_session_update' && msg.payload.session) {
+                setLatestDrillUpdate(msg.payload.session as DrillSession);
               }
             }
           } catch {
@@ -998,6 +1002,7 @@ export default function SentinelDashboard() {
               { id: 'protection', icon: Globe, label: 'Web y Correo' },
               { id: 'vpatch', icon: ShieldCheck, label: 'Escudo CVE' },
               { id: 'predictive', icon: Activity, label: 'Defensa Predictiva' },
+              { id: 'drills', icon: FlaskConical, label: 'Simulacros' },
               { id: 'wazuh', icon: Shield, label: 'Wazuh SIEM/XDR' },
               { id: 'events', icon: History, label: 'Eventos' },
               { id: 'quarantine', icon: FileLock, label: 'Cuarentena' },
@@ -1261,7 +1266,20 @@ export default function SentinelDashboard() {
           )}
 
           {activeTab === 'predictive' && (
-            <PredictiveDefenseView agents={agents} />
+            <PredictiveDefenseView agents={agents} onOpenDrills={() => setActiveTab('drills')} />
+          )}
+
+          {activeTab === 'drills' && (
+            <DrillsView
+              currentUser={currentUser}
+              wsConnected={wsConnected}
+              latestDrillUpdate={latestDrillUpdate}
+              onNotify={addNotification}
+              onViewHostAlerts={(hId) => {
+                setHostFilter(hId);
+                setActiveTab('alerts');
+              }}
+            />
           )}
 
           {activeTab === 'wazuh' && (

@@ -123,7 +123,8 @@ import type {
   IntegrationStatus, PreventionMode, QuarantineRecord, SecurityEvent, SetupCompletePayload,
   SetupStatus, SystemStatus, ThreatIntelSettings, ThreatIntelSettingsUpdate, UpdateUserPayload,
   UserAccount, WazuhActionAudit, WazuhAgentMapping, WazuhConfigUpdate, WazuhConfigView,
-  WazuhConnectivityReport, WazuhCorrelatedIncident, WazuhStatus
+  WazuhConnectivityReport, WazuhCorrelatedIncident, WazuhStatus,
+  DrillBatchResponse, DrillCategorySummary, DrillResponseActionRecord, DrillScenario, DrillSession
 } from './types';
 
 export function normalizeStats(raw: Record<string, unknown>): DashboardStats {
@@ -1029,4 +1030,111 @@ export async function fetchWazuhActionAudit(): Promise<{ records: WazuhActionAud
   const res = await apiFetch('/wazuh/actions/audit');
   if (!res.ok) throw new Error(`Error cargando auditoría (${res.status})`);
   return res.json();
+}
+
+// ============================================
+// CENTRO DE SIMULACROS INTERACTIVOS (DRILLS)
+// ============================================
+
+export async function fetchDrillCatalog(): Promise<{
+  scenarios: DrillScenario[];
+  categories: DrillCategorySummary[];
+  total: number;
+}> {
+  const res = await apiFetch('/drills/catalog');
+  if (!res.ok) throw new Error(`Error cargando catálogo de simulacros (${res.status})`);
+  return res.json();
+}
+
+export async function fetchDrillSessions(): Promise<{ sessions: DrillSession[]; count: number }> {
+  const res = await apiFetch('/drills/sessions');
+  if (!res.ok) throw new Error(`Error cargando sesiones de simulacros (${res.status})`);
+  return res.json();
+}
+
+export async function fetchDrillSession(id: string): Promise<DrillSession> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}`);
+  if (!res.ok) throw new Error(`Error cargando sesión de simulacro (${res.status})`);
+  return res.json();
+}
+
+export async function startDrillSession(payload: {
+  scenario_id: string;
+  mode: 'realtime' | 'step';
+  speed?: 'slow' | 'normal' | 'fast';
+  host_id?: string;
+}): Promise<DrillSession> {
+  const res = await apiFetch('/drills/sessions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error iniciando simulacro (${res.status})`);
+  return data as DrillSession;
+}
+
+export async function stepDrillSession(id: string): Promise<DrillSession> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}/step`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error avanzando simulacro (${res.status})`);
+  return data as DrillSession;
+}
+
+export async function pauseDrillSession(id: string): Promise<DrillSession> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}/pause`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error pausando simulacro (${res.status})`);
+  return data as DrillSession;
+}
+
+export async function resumeDrillSession(id: string): Promise<DrillSession> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}/resume`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error reanudando simulacro (${res.status})`);
+  return data as DrillSession;
+}
+
+export async function stopDrillSession(id: string): Promise<DrillSession> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}/stop`, { method: 'POST' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error deteniendo simulacro (${res.status})`);
+  return data as DrillSession;
+}
+
+export async function respondDrillSession(
+  id: string,
+  payload: { action_type: string; target?: string }
+): Promise<{ session: DrillSession; action: DrillResponseActionRecord }> {
+  const res = await apiFetch(`/drills/sessions/${encodeURIComponent(id)}/respond`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error ejecutando respuesta (${res.status})`);
+  return data;
+}
+
+export async function runDrillBatch(scenario = 'all'): Promise<DrillBatchResponse> {
+  const res = await apiFetch('/predictive/drill/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ scenario }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error ejecutando batería de simulacros (${res.status})`);
+  return data as DrillBatchResponse;
+}
+
+export async function cleanupDrillData(): Promise<{
+  message: string;
+  events_cleared: number;
+  alerts_cleared: number;
+  sessions_removed: number;
+}> {
+  const res = await apiFetch('/drills/cleanup', { method: 'DELETE' });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data.error || `Error limpiando datos SIM-* (${res.status})`);
+  return data;
 }

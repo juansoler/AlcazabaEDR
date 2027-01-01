@@ -32,12 +32,13 @@ type PredictiveServer struct {
 	protection  *protection.Engine
 	aisocCoord  *aisoc.Coordinator
 	approvals   *enterprise.ApprovalManager
+	drillMgr    *DrillSessionManager
 }
 
 func NewPredictiveServer() *PredictiveServer {
 	coord := aisoc.NewCoordinator()
 	coord.SetConfigPath("data/aisoc_config.json")
-	return &PredictiveServer{
+	ps := &PredictiveServer{
 		vulnEngine:  vuln.NewEngine(),
 		surfaceEng:  surface.NewEngine(),
 		attackGraph: attackgraph.NewGraph(),
@@ -47,6 +48,8 @@ func NewPredictiveServer() *PredictiveServer {
 		aisocCoord:  coord,
 		approvals:   enterprise.NewApprovalManager(),
 	}
+	ps.drillMgr = NewDrillSessionManager(ps)
+	return ps
 }
 
 // SetServer links the main gRPC/ingest server so live drills flow through the real ingestion path.
@@ -134,6 +137,20 @@ func (ps *PredictiveServer) SetupRoutes(api *gin.RouterGroup) {
 		pred.POST("/mitigations/:id/rollback", requireAdmin(), ps.RollbackMitigation)
 		pred.GET("/drill/scenarios", ps.ListDrillScenarios)
 		pred.POST("/drill/run", requireAdmin(), ps.RunDrill)
+	}
+
+	drills := api.Group("/drills")
+	{
+		drills.GET("/catalog", ps.ListDrillCatalogV2)
+		drills.GET("/sessions", ps.ListDrillSessions)
+		drills.GET("/sessions/:id", ps.GetDrillSession)
+		drills.POST("/sessions", ps.StartDrillSession)
+		drills.POST("/sessions/:id/step", ps.StepDrillSession)
+		drills.POST("/sessions/:id/pause", ps.PauseDrillSession)
+		drills.POST("/sessions/:id/resume", ps.ResumeDrillSession)
+		drills.POST("/sessions/:id/stop", ps.StopDrillSession)
+		drills.POST("/sessions/:id/respond", ps.RespondDrillSession)
+		drills.DELETE("/cleanup", requireAdmin(), ps.CleanupDrills)
 	}
 
 	ai := api.Group("/aisoc")
