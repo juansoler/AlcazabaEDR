@@ -85,6 +85,7 @@ func runAgent(hooks agentHooks) {
 	initLocalSignatures()
 	initLocalMaintenanceWindows()
 	initLocalVPatch()
+	initLocalAppControl()
 	defer shutdownLocalVPatch()
 	hooks.agentID(hostID)
 
@@ -98,6 +99,7 @@ func runAgent(hooks agentHooks) {
 	events := make(chan *pb.Event, eventBufferSize)
 	go runCollectors(ctx, hostID, events)
 	go startBehaviorContainmentLoop(ctx)
+	go startApexDefenseLoops(ctx)
 	go startAutoUpdateLoop(ctx)
 	go startSignatureSyncLoop(ctx)
 	go startLocalUIServer(ctx)

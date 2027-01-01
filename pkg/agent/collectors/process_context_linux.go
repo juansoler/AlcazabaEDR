@@ -24,29 +24,29 @@ type ParentProcessEntry struct {
 // ProcessInspection is a read-only forensic snapshot captured from /proc for a
 // live PID when an alert triggers automated triage.
 type ProcessInspection struct {
-	PID          int                  `json:"pid"`
-	Alive        bool                 `json:"alive"`
-	Name         string               `json:"name,omitempty"`
-	Exe          string               `json:"exe,omitempty"`
-	DeletedExe   bool                 `json:"deleted_exe,omitempty"`
-	CommandLine  string               `json:"command_line,omitempty"`
-	CWD          string               `json:"cwd,omitempty"`
-	User         string               `json:"user,omitempty"`
-	ParentPID    int                  `json:"parent_pid,omitempty"`
-	ParentChain  []ParentProcessEntry `json:"parent_chain,omitempty"`
-	FDTargets    map[string]string    `json:"fd_targets,omitempty"`
-	StdinSocket  bool                 `json:"stdin_socket,omitempty"`
-	StdoutSocket bool                 `json:"stdout_socket,omitempty"`
-	StderrSocket bool                 `json:"stderr_socket,omitempty"`
-	StdioSocket    bool   `json:"stdio_socket,omitempty"`
-	SHA256         string `json:"sha256,omitempty"`
-	SignedChecked  bool   `json:"signed_checked,omitempty"`
-	SignedValid    bool   `json:"signed_valid,omitempty"`
-	CatalogSigned  bool   `json:"catalog_signed,omitempty"`
-	Signer         string `json:"signer,omitempty"`
-	ProductName    string `json:"product_name,omitempty"`
-	FileVersion    string `json:"file_version,omitempty"`
-	SignatureError string `json:"signature_error,omitempty"`
+	PID            int                  `json:"pid"`
+	Alive          bool                 `json:"alive"`
+	Name           string               `json:"name,omitempty"`
+	Exe            string               `json:"exe,omitempty"`
+	DeletedExe     bool                 `json:"deleted_exe,omitempty"`
+	CommandLine    string               `json:"command_line,omitempty"`
+	CWD            string               `json:"cwd,omitempty"`
+	User           string               `json:"user,omitempty"`
+	ParentPID      int                  `json:"parent_pid,omitempty"`
+	ParentChain    []ParentProcessEntry `json:"parent_chain,omitempty"`
+	FDTargets      map[string]string    `json:"fd_targets,omitempty"`
+	StdinSocket    bool                 `json:"stdin_socket,omitempty"`
+	StdoutSocket   bool                 `json:"stdout_socket,omitempty"`
+	StderrSocket   bool                 `json:"stderr_socket,omitempty"`
+	StdioSocket    bool                 `json:"stdio_socket,omitempty"`
+	SHA256         string               `json:"sha256,omitempty"`
+	SignedChecked  bool                 `json:"signed_checked,omitempty"`
+	SignedValid    bool                 `json:"signed_valid,omitempty"`
+	CatalogSigned  bool                 `json:"catalog_signed,omitempty"`
+	Signer         string               `json:"signer,omitempty"`
+	ProductName    string               `json:"product_name,omitempty"`
+	FileVersion    string               `json:"file_version,omitempty"`
+	SignatureError string               `json:"signature_error,omitempty"`
 }
 
 func readStdioSockets(pid int) (stdinSock, stdoutSock, stderrSock bool) {

@@ -1,0 +1,280 @@
+"use client";
+
+import React, { useEffect, useState } from 'react';
+import { ShieldBan, Save, RefreshCw, CheckCircle2, Ban, ShieldCheck } from 'lucide-react';
+import { apiFetch } from '@/lib/api';
+
+interface AppControlPolicy {
+  mode: 'off' | 'audit' | 'block_untrusted' | 'strict_allowlist';
+  block_installers: boolean;
+  block_portable_user_paths: boolean;
+  block_removable_drives: boolean;
+  block_unauthorized_scripts: boolean;
+  allow_signed_trusted_publishers: boolean;
+  auto_quarantine_blocked: boolean;
+  notify_user: boolean;
+  trusted_publishers: string[];
+  allowed_paths: string[];
+  allowed_hashes: string[];
+  allowed_names: string[];
+  blocked_hashes: string[];
+  blocked_names: string[];
+  version: number;
+}
+
+interface AppControlEvent {
+  event_id: string;
+  host_id: string;
+  action: string;
+  category: string;
+  reason: string;
+  process_name: string;
+  file_path?: string;
+  sha256?: string;
+  signer?: string;
+  timestamp: number;
+}
+
+const MODE_OPTIONS = [
+  { id: 'off', title: 'Desactivado', desc: 'Sin restricciones de ejecución ni instalación.' },
+  { id: 'audit', title: 'Solo Auditoría', desc: 'Registra y alerta intentos sin detener procesos.' },
+  { id: 'block_untrusted', title: 'Bloquear No Autorizado', desc: 'Bloquea portables, USB e instaladores no aprobados.' },
+  { id: 'strict_allowlist', title: 'Lista Blanca Estricta', desc: 'Solo permite editores firmados y hashes aprobados.' },
+] as const;
+
+export function AppControlView() {
+  const [policy, setPolicy] = useState<AppControlPolicy | null>(null);
+  const [events, setEvents] = useState<AppControlEvent[]>([]);
+  const [publishersText, setPublishersText] = useState('');
+  const [pathsText, setPathsText] = useState('');
+  const [hashesText, setHashesText] = useState('');
+  const [blockedNamesText, setBlockedNamesText] = useState('');
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [loading, setLoading] = useState(false);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const [pRes, eRes] = await Promise.all([
+        apiFetch('/api/v1/appcontrol/policy').then(r => r.json()),
+        apiFetch('/api/v1/appcontrol/events?limit=100').then(r => r.json()),
+      ]);
+      if (pRes && pRes.mode) {
+        setPolicy(pRes);
+        setPublishersText((pRes.trusted_publishers || []).join('\n'));
+        setPathsText((pRes.allowed_paths || []).join('\n'));
+        setHashesText((pRes.allowed_hashes || []).join('\n'));
+        setBlockedNamesText((pRes.blocked_names || []).join('\n'));
+      }
+      setEvents(eRes.events || []);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    load();
+  }, []);
+
+  const toList = (txt: string) => txt.split('\n').map(s => s.trim()).filter(Boolean);
+
+  const saveAndSync = async () => {
+    if (!policy) return;
+    setLoading(true);
+    setStatusMsg(null);
+    try {
+      const body: AppControlPolicy = {
+        ...policy,
+        trusted_publishers: toList(publishersText),
+        allowed_paths: toList(pathsText),
+        allowed_hashes: toList(hashesText),
+        blocked_names: toList(blockedNamesText),
+      };
+      const res = await apiFetch('/api/v1/appcontrol/policy', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await res.json();
+      if (res.ok) {
+        setPolicy(data.policy);
+        setStatusMsg(`Política v${data.policy.version} guardada y sincronizada en ${data.synced_hosts} equipo(s).`);
+      } else {
+        setStatusMsg(`Error: ${data.error || 'No se pudo guardar'}`);
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const approve = async (kind: 'sha256' | 'publisher', value: string) => {
+    if (!value) return;
+    const res = await apiFetch('/api/v1/appcontrol/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, value }),
+    });
+    if (res.ok) {
+      setStatusMsg(`Aprobado ${kind}: ${value}`);
+      await load();
+    }
+  };
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4 bg-slate-900/70 border border-slate-800 rounded-xl p-5">
+        <div>
+          <h2 className="text-xl font-semibold text-white flex items-center gap-2">
+            <ShieldBan className="w-6 h-6 text-rose-400" />
+            Control de Aplicaciones — Bloqueo de Portables e Instaladores
+          </h2>
+          <p className="text-sm text-slate-400 mt-1">
+            Impide instalar software o ejecutar aplicaciones portables no autorizadas en Windows, Linux y macOS. Los despliegues de Sentinel siempre están autorizados.
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            onClick={load}
+            className="px-3 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg text-sm flex items-center gap-2"
+          >
+            <RefreshCw className={`w-4 h-4 ${loading ? 'animate-spin' : ''}`} />
+            Actualizar
+          </button>
+          <button
+            onClick={saveAndSync}
+            disabled={!policy || loading}
+            className="px-4 py-2 bg-emerald-600 hover:bg-emerald-500 text-white rounded-lg text-sm font-medium flex items-center gap-2"
+          >
+            <Save className="w-4 h-4" />
+            Guardar y Sincronizar Flota
+          </button>
+        </div>
+      </div>
+
+      {statusMsg && (
+        <div className="text-sm text-emerald-300 bg-emerald-950/40 border border-emerald-800 rounded-lg px-4 py-2.5">
+          {statusMsg}
+        </div>
+      )}
+
+      {policy && (
+        <>
+          <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-4 gap-3">
+            {MODE_OPTIONS.map(opt => (
+              <button
+                key={opt.id}
+                onClick={() => setPolicy({ ...policy, mode: opt.id })}
+                className={`text-left p-4 rounded-xl border transition ${
+                  policy.mode === opt.id
+                    ? 'bg-emerald-500/15 border-emerald-500 text-white'
+                    : 'bg-slate-900/70 border-slate-800 text-slate-400 hover:text-white'
+                }`}
+              >
+                <div className="font-semibold text-sm flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4" />
+                  {opt.title}
+                </div>
+                <p className="text-xs mt-1 opacity-80">{opt.desc}</p>
+              </button>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 bg-slate-900/70 border border-slate-800 rounded-xl p-5">
+            {([
+              ['block_installers', 'Bloquear instaladores (MSI, Setup, winget, apt, brew)'],
+              ['block_portable_user_paths', 'Bloquear portables en Downloads/Desktop/Temp'],
+              ['block_removable_drives', 'Bloquear ejecución desde USB / red'],
+              ['block_unauthorized_scripts', 'Bloquear scripts desde carpetas de usuario'],
+              ['allow_signed_trusted_publishers', 'Permitir apps firmadas por editores de confianza'],
+              ['auto_quarantine_blocked', 'Enviar a cuarentena automáticamente'],
+              ['notify_user', 'Mostrar aviso al usuario al bloquear'],
+            ] as const).map(([key, label]) => (
+              <label key={key} className="flex items-center gap-2.5 text-sm text-slate-200 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={Boolean(policy[key])}
+                  onChange={e => setPolicy({ ...policy, [key]: e.target.checked })}
+                  className="rounded border-slate-600 bg-slate-950 text-emerald-500"
+                />
+                {label}
+              </label>
+            ))}
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 space-y-2">
+              <div className="text-sm font-medium text-white">Editores firmados de confianza (uno por línea)</div>
+              <textarea value={publishersText} onChange={e => setPublishersText(e.target.value)} rows={4}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-xs font-mono text-slate-200" />
+              <div className="text-sm font-medium text-white pt-2">Rutas autorizadas (prefijos, una por línea)</div>
+              <textarea value={pathsText} onChange={e => setPathsText(e.target.value)} rows={3}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-xs font-mono text-slate-200" />
+            </div>
+            <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-4 space-y-2">
+              <div className="text-sm font-medium text-white">Hashes SHA-256 autorizados (uno por línea)</div>
+              <textarea value={hashesText} onChange={e => setHashesText(e.target.value)} rows={4}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-xs font-mono text-slate-200" />
+              <div className="text-sm font-medium text-white pt-2">Aplicaciones prohibidas explícitamente (ej: anydesk.exe)</div>
+              <textarea value={blockedNamesText} onChange={e => setBlockedNamesText(e.target.value)} rows={3}
+                className="w-full bg-slate-950 border border-slate-700 rounded-lg p-2.5 text-xs font-mono text-rose-200" />
+            </div>
+          </div>
+        </>
+      )}
+
+      <div className="bg-slate-900/70 border border-slate-800 rounded-xl p-5 space-y-3">
+        <h3 className="text-white font-semibold flex items-center gap-2">
+          <Ban className="w-4 h-4 text-rose-400" />
+          Intentos Bloqueados / Auditados ({events.length})
+        </h3>
+        {events.length === 0 ? (
+          <p className="text-sm text-slate-400">Sin intentos registrados todavía.</p>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs text-slate-300">
+              <thead className="text-slate-400 border-b border-slate-800">
+                <tr>
+                  <th className="py-2 pr-3">Host</th>
+                  <th className="py-2 pr-3">Acción</th>
+                  <th className="py-2 pr-3">Categoría</th>
+                  <th className="py-2 pr-3">Proceso / Ruta</th>
+                  <th className="py-2 pr-3">Motivo</th>
+                  <th className="py-2">Aprobación rápida</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/70">
+                {events.map(ev => (
+                  <tr key={ev.event_id}>
+                    <td className="py-2 pr-3 font-mono">{ev.host_id}</td>
+                    <td className="py-2 pr-3">
+                      <span className={`px-2 py-0.5 rounded ${ev.action === 'audited' ? 'bg-amber-500/20 text-amber-300' : 'bg-rose-500/20 text-rose-300'}`}>
+                        {ev.action}
+                      </span>
+                    </td>
+                    <td className="py-2 pr-3">{ev.category}</td>
+                    <td className="py-2 pr-3 font-mono max-w-xs truncate" title={ev.file_path}>{ev.process_name}</td>
+                    <td className="py-2 pr-3 text-slate-400">{ev.reason}</td>
+                    <td className="py-2 flex gap-1.5">
+                      {ev.sha256 && (
+                        <button onClick={() => approve('sha256', ev.sha256!)}
+                          className="px-2 py-1 rounded bg-emerald-600/20 hover:bg-emerald-600/40 text-emerald-300 flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" /> Hash
+                        </button>
+                      )}
+                      {ev.signer && (
+                        <button onClick={() => approve('publisher', ev.signer!)}
+                          className="px-2 py-1 rounded bg-sky-600/20 hover:bg-sky-600/40 text-sky-300 flex items-center gap-1">
+                          <CheckCircle2 className="w-3 h-3" /> Editor
+                        </button>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}

@@ -1175,6 +1175,16 @@ func registerRoutes(router *gin.Engine, server *Server, chClient *storage.ClickH
 			server.predictiveServer.SetupRoutes(api)
 		}
 
+		// Sentinel v2.0 Apex APIs (S-KQL SIEM, Storylines, SOAR, ITDR, Cloud/K8s XDR, Zero Trust, Rollouts, Audit Chain, Compliance, Benchmark)
+		if server != nil && server.apexServer != nil {
+			server.apexServer.SetupRoutes(api)
+		}
+
+		// Application Control (prevent unauthorized installs and portable executables)
+		if server != nil && server.appControlServer != nil {
+			server.appControlServer.SetupRoutes(api)
+		}
+
 		// Geo-IP Country Blocking & Real-time SSH Alerts
 		registerGeoBlockAndSSHRoutes(api, server)
 

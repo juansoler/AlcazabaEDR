@@ -363,6 +363,9 @@ func main() {
 		if server.predictiveServer != nil {
 			server.predictiveServer.IngestAlert(alert)
 		}
+		if server.apexServer != nil {
+			server.apexServer.ObserveAlert(alert)
+		}
 		if server.wazuhManager != nil {
 			var hostname, hostIP string
 			server.agentsMu.RLock()
@@ -905,6 +908,9 @@ func main() {
 	server.predictiveServer = NewPredictiveServer()
 	server.predictiveServer.SetServer(server)
 	server.predictiveServer.SetResponseServer(responseServer)
+	server.apexServer = NewApexServer(server, responseServer, chClient, tlsEnabled, strings.TrimSpace(os.Getenv("SENTINEL_SIGNING_KEY")) != "", pgClient != nil)
+	appControlServer := NewAppControlServer("data", streamManager, responseServer, wsHub)
+	server.appControlServer = appControlServer
 	responseServer.isDrillSafeSuppress = server.predictiveServer.ShouldSuppressAutoPrevention
 	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
 
@@ -936,6 +942,7 @@ func main() {
 		maintenanceServer.SyncHost(hostID)
 		protectionServer.SyncHost(hostID)
 		_ = vpatchServer.SyncHost(hostID)
+		appControlServer.SyncHost(hostID)
 		endpointAuthMgr.SyncHost(hostID)
 	}
 

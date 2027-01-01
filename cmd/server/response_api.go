@@ -654,6 +654,7 @@ type actionDispatchParams struct {
 	Packages         []string                    `json:"packages,omitempty"`
 	URLBlocklistSync *pb.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
 	VPatchSync       *pb.VirtualPatchSyncPayload `json:"vpatch_sync,omitempty"`
+	AppControlSync   *pb.AppControlSyncPayload   `json:"appcontrol_sync,omitempty"`
 	EndpointAuthSync *pb.EndpointAuthSyncPayload `json:"endpoint_auth_sync,omitempty"`
 	DrillProbe       *pb.DrillProbeRequest       `json:"drill_probe,omitempty"`
 }

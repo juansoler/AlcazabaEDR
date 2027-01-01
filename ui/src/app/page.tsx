@@ -31,6 +31,8 @@ import { MaintenanceWindowsView } from '@/components/MaintenanceWindowsView';
 import { WebEmailProtectionView } from '@/components/WebEmailProtectionView';
 import { VirtualPatchingView } from '@/components/VirtualPatchingView';
 import { PredictiveDefenseView } from '@/components/PredictiveDefenseView';
+import { ApexCommandView } from '@/components/ApexCommandView';
+import { AppControlView } from '@/components/AppControlView';
 import { DrillsView } from '@/components/DrillsView';
 import { WazuhIntegrationView } from '@/components/WazuhIntegrationView';
 import { AlertDetailModal } from '@/components/modals/AlertDetailModal';
@@ -53,7 +55,7 @@ export default function SentinelDashboard() {
   const [showChangePasswordModal, setShowChangePasswordModal] = useState(false);
 
   // Estado de navegación
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'predictive' | 'drills' | 'wazuh' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'alerts' | 'agents' | 'apps' | 'appcontrol' | 'fleet' | 'preavisos' | 'protection' | 'vpatch' | 'predictive' | 'apex' | 'drills' | 'wazuh' | 'events' | 'quarantine' | 'deploy' | 'users' | 'settings'>('dashboard');
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [latestDrillUpdate, setLatestDrillUpdate] = useState<DrillSession | null>(null);
 
@@ -1002,6 +1004,8 @@ export default function SentinelDashboard() {
               { id: 'protection', icon: Globe, label: 'Web y Correo' },
               { id: 'vpatch', icon: ShieldCheck, label: 'Escudo CVE' },
               { id: 'predictive', icon: Activity, label: 'Defensa Predictiva' },
+              { id: 'apex', icon: ShieldCheck, label: 'Apex Command v2' },
+              { id: 'appcontrol', icon: Shield, label: 'Control de Apps' },
               { id: 'drills', icon: FlaskConical, label: 'Simulacros' },
               { id: 'wazuh', icon: Shield, label: 'Wazuh SIEM/XDR' },
               { id: 'events', icon: History, label: 'Eventos' },
@@ -1267,6 +1271,12 @@ export default function SentinelDashboard() {
 
           {activeTab === 'predictive' && (
             <PredictiveDefenseView agents={agents} onOpenDrills={() => setActiveTab('drills')} />
+          )}
+          {activeTab === 'apex' && (
+            <ApexCommandView />
+          )}
+          {activeTab === 'appcontrol' && (
+            <AppControlView />
           )}
 
           {activeTab === 'drills' && (

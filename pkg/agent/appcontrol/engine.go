@@ -1,0 +1,409 @@
+package appcontrol
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"sentinel/pkg/common"
+)
+
+// ProcessCandidate holds normalized facts about a newly started process.
+type ProcessCandidate struct {
+	PID             uint32
+	ProcessName     string
+	FilePath        string
+	CommandLine     string
+	ParentName      string
+	User            string
+	SHA256          string
+	SignedValid     bool
+	Signer          string
+	ProductName     string
+	FileDescription string
+	OS              string
+}
+
+// Decision represents the Application Control verdict for a ProcessCandidate.
+type Decision struct {
+	Allowed  bool   `json:"allowed"`
+	Enforce  bool   `json:"enforce"`
+	Action   string `json:"action"`   // allowed | audited | blocked
+	Category string `json:"category"` // "" | portable | installer | removable_drive | denylist | untrusted_strict
+	Reason   string `json:"reason"`
+	Mode     string `json:"mode"`
+}
+
+// Status summarizes local Application Control readiness and counters.
+type Status struct {
+	Mode         string `json:"mode"`
+	Version      int64  `json:"version"`
+	BlockedCount int64  `json:"blocked_count"`
+	AuditedCount int64  `json:"audited_count"`
+}
+
+// Engine evaluates process executions against a persisted AppControlPolicy.
+type Engine struct {
+	mu           sync.RWMutex
+	policy       common.AppControlPolicy
+	persistPath  string
+	selfPID      uint32
+	authDepth    atomic.Int32
+	blockedCount atomic.Int64
+	auditedCount atomic.Int64
+	removableFn  func(string) bool
+}
+
+// NewEngine creates an Engine persisting policy JSON to stateDir/appcontrol_policy.json.
+func NewEngine(stateDir string, selfPID uint32) *Engine {
+	path := ""
+	if strings.TrimSpace(stateDir) != "" {
+		path = filepath.Join(stateDir, "appcontrol_policy.json")
+	}
+	return &Engine{
+		policy:      common.DefaultAppControlPolicy(),
+		persistPath: path,
+		selfPID:     selfPID,
+		removableFn: IsRemovableOrNetworkPath,
+	}
+}
+
+// LoadPersisted restores the last policy saved to disk if available.
+func (e *Engine) LoadPersisted() error {
+	if e.persistPath == "" {
+		return nil
+	}
+	raw, err := os.ReadFile(e.persistPath)
+	if err != nil {
+		return err
+	}
+	var p common.AppControlPolicy
+	if err := json.Unmarshal(raw, &p); err != nil {
+		return err
+	}
+	if !common.IsValidAppControlMode(p.Mode) {
+		p.Mode = common.AppControlModeOff
+	}
+	e.mu.Lock()
+	e.policy = p
+	e.mu.Unlock()
+	return nil
+}
+
+// GetPolicy returns a copy of the active policy.
+func (e *Engine) GetPolicy() common.AppControlPolicy {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return e.policy
+}
+
+// SetPolicy validates, applies, and persists the new policy to disk.
+func (e *Engine) SetPolicy(p common.AppControlPolicy) error {
+	if !common.IsValidAppControlMode(p.Mode) {
+		p.Mode = common.AppControlModeOff
+	}
+	if p.UpdatedAt == 0 {
+		p.UpdatedAt = time.Now().Unix()
+	}
+	e.mu.Lock()
+	e.policy = p
+	e.mu.Unlock()
+
+	if e.persistPath == "" {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(e.persistPath), 0700); err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(p, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(e.persistPath, raw, 0600)
+}
+
+// BeginAuthorizedInstall temporarily permits installs initiated by Sentinel sysmgmt.
+func (e *Engine) BeginAuthorizedInstall() {
+	e.authDepth.Add(1)
+}
+
+// EndAuthorizedInstall ends a Sentinel-authorized install window.
+func (e *Engine) EndAuthorizedInstall() {
+	if e.authDepth.Add(-1) < 0 {
+		e.authDepth.Store(0)
+	}
+}
+
+// Status returns current mode and hit counters.
+func (e *Engine) Status() Status {
+	p := e.GetPolicy()
+	return Status{
+		Mode:         p.Mode,
+		Version:      p.Version,
+		BlockedCount: e.blockedCount.Load(),
+		AuditedCount: e.auditedCount.Load(),
+	}
+}
+
+// Evaluate determines whether cand is allowed to run under the active policy.
+func (e *Engine) Evaluate(cand ProcessCandidate) Decision {
+	p := e.GetPolicy()
+	mode := strings.ToLower(strings.TrimSpace(p.Mode))
+	if mode == "" || mode == common.AppControlModeOff {
+		return Decision{Allowed: true, Action: "allowed", Mode: common.AppControlModeOff}
+	}
+	if e.authDepth.Load() > 0 {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "authorized Sentinel software deployment"}
+	}
+	if e.selfPID != 0 && cand.PID == e.selfPID {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode}
+	}
+
+	deny := func(category, reason string) Decision {
+		if mode == common.AppControlModeAudit {
+			e.auditedCount.Add(1)
+			return Decision{Allowed: false, Enforce: false, Action: "audited", Category: category, Reason: reason, Mode: mode}
+		}
+		e.blockedCount.Add(1)
+		return Decision{Allowed: false, Enforce: true, Action: "blocked", Category: category, Reason: reason, Mode: mode}
+	}
+
+	nameLower := strings.ToLower(strings.TrimSpace(cand.ProcessName))
+	pathNorm := normalizePath(cand.FilePath)
+	shaLower := strings.ToLower(strings.TrimSpace(cand.SHA256))
+	trustedPub := p.AllowSignedTrustedPublishers && cand.SignedValid && matchesAnyFold(cand.Signer, p.TrustedPublishers)
+
+	// 1. Explicit denylist (always wins over allowlist/OS install dirs).
+	if shaLower != "" && containsExactFold(p.BlockedHashes, shaLower) {
+		return deny("denylist", "hash bloqueado explícitamente por política")
+	}
+	if nameLower != "" && containsExactFold(p.BlockedNames, nameLower) {
+		return deny("denylist", "aplicación bloqueada explícitamente por política: "+cand.ProcessName)
+	}
+
+	// 2. Explicit allowlist (hash, path prefix, or exact name).
+	if shaLower != "" && containsExactFold(p.AllowedHashes, shaLower) {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "hash autorizado"}
+	}
+	if pathNorm != "" && matchesPathPrefix(pathNorm, p.AllowedPaths) {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "ruta autorizada"}
+	}
+	if nameLower != "" && containsExactFold(p.AllowedNames, nameLower) {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "nombre autorizado"}
+	}
+
+	// 3. Unauthorized software installers & package managers (checked before OS allowlist
+	// because msiexec, winget, apt, brew, etc. live in System32 / /usr/bin!).
+	if p.BlockInstallers {
+		if reason, isInst := detectInstaller(cand, trustedPub); isInst {
+			return deny("installer", reason)
+		}
+	}
+
+	// 4. Core OS safety allowlist (never break booting or basic OS administration).
+	if isCoreOSBinary(nameLower, pathNorm) {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "binario base del sistema operativo"}
+	}
+
+	// 5. Removable / USB / network share execution.
+	if p.BlockRemovableDrives && cand.FilePath != "" && e.removableFn != nil && e.removableFn(cand.FilePath) {
+		return deny("removable_drive", "ejecución desde unidad extraíble, USB o recurso de red no autorizada")
+	}
+
+	// 6. Unauthorized script execution from user-writable paths.
+	if p.BlockUnauthorizedScripts && isScriptProcess(nameLower) && isPortableUserPath(normalizePath(cand.CommandLine)) {
+		return deny("portable", "ejecución de script no autorizado desde carpeta de usuario")
+	}
+
+	// 7. Mode-specific evaluation.
+	if mode == common.AppControlModeStrictAllowlist {
+		if trustedPub {
+			return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "editor firmado de confianza: " + cand.Signer}
+		}
+		return deny("untrusted_strict", "modo lista blanca estricta: aplicación no firmada por editor de confianza")
+	}
+
+	// block_untrusted / audit:
+	if p.BlockPortableUserPaths && isPortableUserPath(pathNorm) && !trustedPub {
+		return deny("portable", "aplicación portable o no autorizada ejecutada desde carpeta de usuario")
+	}
+	if isStandardInstallPath(pathNorm) {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "instalada en directorio estándar del sistema"}
+	}
+	if trustedPub {
+		return Decision{Allowed: true, Action: "allowed", Mode: mode, Reason: "editor firmado de confianza: " + cand.Signer}
+	}
+	if pathNorm == "" {
+		// Unknown path with no installer/denylist hit: fail open to avoid false positives.
+		return Decision{Allowed: true, Action: "allowed", Mode: mode}
+	}
+	return deny("portable", "ejecutable no autorizado fuera de directorios instalados y sin firma de confianza")
+}
+
+func detectInstaller(cand ProcessCandidate, trustedPub bool) (string, bool) {
+	nameLower := strings.ToLower(strings.TrimSpace(cand.ProcessName))
+	pathLower := normalizePath(cand.FilePath)
+	cmdLower := strings.ToLower(strings.TrimSpace(cand.CommandLine))
+
+	// msiexec.exe installing MSI/MSP packages
+	if nameLower == "msiexec.exe" || nameLower == "msiexec" {
+		for _, flag := range []string{" /i ", " /i\"", " /a ", " /p ", "/package", ".msi", ".msp"} {
+			if strings.Contains(" "+cmdLower, flag) {
+				return "instalación de paquete MSI/MSP no autorizada (msiexec)", true
+			}
+		}
+	}
+
+	// CLI package managers
+	pkgPatterns := []struct {
+		substr string
+		reason string
+	}{
+		{"winget install", "instalación no autorizada vía winget"},
+		{"winget.exe install", "instalación no autorizada vía winget"},
+		{"choco install", "instalación no autorizada vía Chocolatey"},
+		{"scoop install", "instalación no autorizada vía Scoop"},
+		{"apt install", "instalación no autorizada vía apt"},
+		{"apt-get install", "instalación no autorizada vía apt-get"},
+		{"dpkg -i", "instalación no autorizada vía dpkg"},
+		{"rpm -i", "instalación no autorizada vía rpm"},
+		{"rpm -u", "actualización/instalación no autorizada vía rpm"},
+		{"dnf install", "instalación no autorizada vía dnf"},
+		{"yum install", "instalación no autorizada vía yum"},
+		{"brew install", "instalación no autorizada vía Homebrew"},
+		{"installer -pkg", "instalación no autorizada vía macOS installer"},
+		{"pip install", "instalación no autorizada vía pip"},
+		{"pip3 install", "instalación no autorizada vía pip3"},
+		{"npm install -g", "instalación global no autorizada vía npm"},
+	}
+	for _, pat := range pkgPatterns {
+		if strings.Contains(cmdLower, pat.substr) {
+			return pat.reason, true
+		}
+	}
+
+	// Installer file extensions
+	for _, ext := range []string{".msi", ".msix", ".appx", ".deb", ".rpm", ".pkg", ".dmg", ".appimage"} {
+		if strings.HasSuffix(pathLower, ext) || strings.HasSuffix(nameLower, ext) {
+			return "instalador no autorizado (" + ext + ")", true
+		}
+	}
+
+	// Standalone installer executables (unless explicitly trusted publisher).
+	if !trustedPub {
+		base := strings.TrimSuffix(nameLower, ".exe")
+		if strings.HasPrefix(base, "setup") || strings.HasSuffix(base, "_setup") || strings.HasSuffix(base, "-setup") ||
+			strings.Contains(base, "installer") || strings.Contains(base, "_install") || strings.Contains(base, "-install") {
+			return "instalador ejecutable no autorizado: " + cand.ProcessName, true
+		}
+		meta := strings.ToLower(cand.ProductName + " " + cand.FileDescription)
+		for _, hint := range []string{"inno setup", "nullsoft", "installshield", "wix toolset", "squirrel setup"} {
+			if strings.Contains(meta, hint) {
+				return "instalador detectado por metadatos PE (" + hint + ")", true
+			}
+		}
+	}
+
+	return "", false
+}
+
+func isCoreOSBinary(nameLower, pathNorm string) bool {
+	protectedNames := map[string]bool{
+		"system": true, "smss.exe": true, "csrss.exe": true, "wininit.exe": true,
+		"services.exe": true, "lsass.exe": true, "svchost.exe": true, "winlogon.exe": true,
+		"explorer.exe": true, "dwm.exe": true, "fontdrvhost.exe": true, "taskhostw.exe": true,
+		"sihost.exe": true, "conhost.exe": true, "sentinel-agent.exe": true, "sentinel-agent": true,
+		"systemd": true, "init": true, "sshd": true, "dbus-daemon": true, "launchd": true,
+	}
+	if protectedNames[nameLower] {
+		return true
+	}
+	for _, prefix := range []string{
+		"c:/windows/system32/", "c:/windows/syswow64/", "c:/windows/winsxs/",
+		"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/lib/", "/lib64/",
+		"/system/", "/usr/libexec/",
+	} {
+		if strings.HasPrefix(pathNorm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isStandardInstallPath(pathNorm string) bool {
+	for _, prefix := range []string{
+		"c:/program files/", "c:/program files (x86)/", "c:/windows/",
+		"/opt/", "/usr/local/bin/", "/applications/",
+	} {
+		if strings.HasPrefix(pathNorm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPortableUserPath(pathNorm string) bool {
+	if pathNorm == "" {
+		return false
+	}
+	for _, seg := range []string{
+		"/downloads/", "/desktop/", "/documents/", "/appdata/local/temp/", "/appdata/roaming/",
+		"/temp/", "/tmp/", "/var/tmp/", "/dev/shm/", "/users/shared/", "portable",
+	} {
+		if strings.Contains(pathNorm, seg) {
+			return true
+		}
+	}
+	return false
+}
+
+func isScriptProcess(nameLower string) bool {
+	switch nameLower {
+	case "powershell.exe", "pwsh.exe", "pwsh", "wscript.exe", "cscript.exe", "mshta.exe", "python.exe", "python3", "bash", "sh":
+		return true
+	}
+	return false
+}
+
+func normalizePath(p string) string {
+	p = strings.ToLower(strings.TrimSpace(p))
+	p = strings.ReplaceAll(p, `\`, `/`)
+	return p
+}
+
+func containsExactFold(list []string, target string) bool {
+	for _, item := range list {
+		if strings.EqualFold(strings.TrimSpace(item), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesAnyFold(value string, list []string) bool {
+	v := strings.ToLower(strings.TrimSpace(value))
+	if v == "" {
+		return false
+	}
+	for _, item := range list {
+		t := strings.ToLower(strings.TrimSpace(item))
+		if t != "" && strings.Contains(v, t) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesPathPrefix(pathNorm string, prefixes []string) bool {
+	for _, p := range prefixes {
+		np := normalizePath(p)
+		if np != "" && strings.HasPrefix(pathNorm, np) {
+			return true
+		}
+	}
+	return false
+}

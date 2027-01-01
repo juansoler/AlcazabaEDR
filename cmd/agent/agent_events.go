@@ -41,6 +41,8 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 
 	switch d := item.(type) {
 	case *collectors.ProcessData:
+		enforceAppControlOnProcess(d)
+		inspectCommandWithAMSIAndShadowGuard(d)
 		return &pb.Event{
 			EventId:   eventID("proc"),
 			HostId:    hostID,
@@ -109,6 +111,9 @@ func buildEvent(hostID string, item interface{}) (*pb.Event, bool) {
 			if encoded, err := common.EncodeFileDropMetadata(meta); err == nil {
 				procField = encoded
 			}
+		}
+		if d.FilePath != "" && collectors.IsInterestingFile(filepath.Base(d.FilePath)) {
+			go inspectDroppedFileWithMLAV(d.FilePath, meta.SigChecked, meta.SignedValid, meta.CatalogSigned, meta.Signer)
 		}
 		return &pb.Event{
 			EventId:   eventID("hash"),

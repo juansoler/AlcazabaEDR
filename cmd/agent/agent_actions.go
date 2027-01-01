@@ -63,6 +63,7 @@ type ActionParameters struct {
 	MaintenanceSync  *common.MaintenanceSyncPayload  `json:"maintenance_sync,omitempty"`
 	URLBlocklistSync *common.URLBlocklistSyncPayload `json:"url_blocklist_sync,omitempty"`
 	VPatchSync       *common.VirtualPatchSyncPayload `json:"vpatch_sync,omitempty"`
+	AppControlSync   *common.AppControlSyncPayload   `json:"appcontrol_sync,omitempty"`
 	EndpointAuthSync *common.EndpointAuthSyncPayload `json:"endpoint_auth_sync,omitempty"`
 	DrillProbe       *common.DrillProbeRequest       `json:"drill_probe,omitempty"`
 }
@@ -108,6 +109,7 @@ var supportedActions = map[string]bool{
 	"set_policy":               true,
 	"sync_maintenance_windows": true,
 	"sync_vpatch_rules":        true,
+	"sync_appcontrol_policy":   true,
 	"vpatch_status":            true,
 	"sync_endpoint_auth":       true,
 	"live_query":               true,
@@ -125,6 +127,9 @@ var supportedActions = map[string]bool{
 	"power_control":            true,
 	"run_drill_probe":          true,
 	"cleanup_drill_sandbox":    true,
+	"apex_status":              true,
+	"memory_scan":              true,
+	"rollback_ransomware":      true,
 }
 
 // parseAction validates an action and decodes its parameters.
@@ -145,10 +150,11 @@ func parseAction(action *pb.Action) (ActionParameters, error) {
 	params.TargetID = strings.TrimSpace(params.TargetID)
 	if params.TargetID == "" {
 		switch kind {
-		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "sync_vpatch_rules", "vpatch_status", "sync_endpoint_auth", "live_query", "posture_scan", "software_inventory",
+		case "update", "update_rules", "unisolate", "isolate", "set_policy", "sync_maintenance_windows", "sync_url_blocklist", "sync_vpatch_rules", "sync_appcontrol_policy", "vpatch_status", "sync_endpoint_auth", "live_query", "posture_scan", "software_inventory",
 			"system_resources", "software_install", "software_update", "software_uninstall",
 			"list_services", "service_control", "check_os_updates", "apply_os_updates", "power_control",
-			"run_drill_probe", "cleanup_drill_sandbox":
+			"run_drill_probe", "cleanup_drill_sandbox",
+			"apex_status", "memory_scan", "rollback_ransomware":
 			params.TargetID = globalState.HostID()
 		case "restore_quarantine", "delete_quarantine":
 			if params.QuarantineID != "" {
@@ -310,6 +316,8 @@ func executeAction(action *pb.Action) actionResult {
 		if params.Software == nil {
 			return actionFail("missing software parameters")
 		}
+		beginAuthorizedAppControlInstall()
+		defer endAuthorizedAppControlInstall()
 		req := *params.Software
 		if req.Operation == "" {
 			req.Operation = strings.TrimPrefix(strings.ToLower(action.ActionType), "software_")
@@ -366,6 +374,8 @@ func executeAction(action *pb.Action) actionResult {
 		}
 		return actionResult{Success: true, Message: string(raw)}
 	case "apply_os_updates":
+		beginAuthorizedAppControlInstall()
+		defer endAuthorizedAppControlInstall()
 		uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		msg, err := sysmgmt.ApplyOSUpdates(uCtx, params.Packages)
@@ -392,6 +402,10 @@ func executeAction(action *pb.Action) actionResult {
 		return runDrillProbeAction(params.DrillProbe)
 	case "cleanup_drill_sandbox":
 		return cleanupDrillSandboxAction(params.DrillProbe, params.TargetID)
+	case "sync_appcontrol_policy":
+		return applyAppControlSync(params.AppControlSync)
+	case "apex_status", "memory_scan", "rollback_ransomware":
+		return handleApexAction(strings.ToLower(action.ActionType), params)
 	}
 	return actionFail("unsupported action type %q", action.ActionType)
 }

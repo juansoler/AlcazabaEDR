@@ -168,6 +168,8 @@ type Server struct {
 	protectionServer  *ProtectionServer
 	vpatchServer      *VPatchServer
 	predictiveServer  *PredictiveServer
+	apexServer        *ApexServer
+	appControlServer  *AppControlServer
 	updateManager     *UpdateManager
 	endpointAuth      *EndpointAuthManager
 	userManager       *UserManager
@@ -234,6 +236,18 @@ func (s *Server) processEvent(ctx context.Context, event *pb.Event) {
 	// under high event rates.
 	if n := s.eventCount.Add(1); n%1000 == 0 {
 		log.Printf("Events processed: %d", n)
+	}
+
+	if s.appControlServer != nil && event != nil {
+		if h := event.GetHash(); h != nil && strings.HasPrefix(h.ProcessName, common.AppControlPrefix) {
+			if ev, ok := common.DecodeAppControlEvent(h.ProcessName); ok {
+				if ev.HostID == "" {
+					ev.HostID = event.HostId
+				}
+				s.appControlServer.HandleAgentEvent(ctx, s, ev)
+				return
+			}
+		}
 	}
 
 	result := s.ingest.Process(ctx, event)
