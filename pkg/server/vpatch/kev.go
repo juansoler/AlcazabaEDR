@@ -345,6 +345,13 @@ func (k *KEVClient) AssessFleetExposure(inventories []fleet.CachedInventory, rul
 		Items:          []ExposureItem{},
 	}
 
+	validRules := make([]common.VirtualPatchRule, 0, len(rules))
+	for _, r := range rules {
+		if common.ValidateVirtualPatchRule(r) == nil {
+			validRules = append(validRules, r)
+		}
+	}
+
 	seen := make(map[string]bool)
 
 	for _, inv := range inventories {
@@ -371,7 +378,7 @@ func (k *KEVClient) AssessFleetExposure(inventories []fleet.CachedInventory, rul
 					report.KEVMatches++
 				}
 
-				recRule := findMatchingRule(rules, inv.HostID, upperID, v.Package)
+				recRule := findMatchingRule(validRules, inv.HostID, upperID, v.Package)
 				status := shieldStatusForRule(recRule, inv.HostID)
 				item := ExposureItem{
 					HostID:           inv.HostID,
@@ -400,8 +407,8 @@ func (k *KEVClient) AssessFleetExposure(inventories []fleet.CachedInventory, rul
 			if pkgLower == "" {
 				continue
 			}
-			for i := range rules {
-				r := &rules[i]
+			for i := range validRules {
+				r := &validRules[i]
 				if len(r.TargetProducts) == 0 {
 					continue
 				}

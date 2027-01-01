@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/gin-gonic/gin"
@@ -181,5 +183,99 @@ func TestAutoShieldAPI_EndToEnd(t *testing.T) {
 	_ = json.Unmarshal(w.Body.Bytes(), &expResp)
 	if expResp.TotalExposed != 1 || expResp.TotalShielded < 2 {
 		t.Fatalf("expected 1 exposed (dash) and >=2 shielded after auto-shield, got %+v", expResp)
+	}
+}
+
+func TestVPatchAPI_PrunesEmptyParentLegacyAutoRules(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	dir := t.TempDir()
+
+	legacy := []common.VirtualPatchRule{
+		{
+			ID:           "vp-auto-debian13-127215c-7zip",
+			Name:         "Escudo CVE: 7zip (debian13-127215c440dc)",
+			Severity:     "high",
+			Category:     "runtime_guard",
+			Enabled:      false,
+			Mode:         "enforce",
+			TargetHosts:  []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{ParentProcesses: []string{}, ForbiddenChildren: []string{"sh"}},
+		},
+		{
+			ID:           "vp-auto-debian13-127215c-aide",
+			Name:         "Escudo CVE: aide (debian13-127215c440dc)",
+			Severity:     "high",
+			Category:     "runtime_guard",
+			Enabled:      false,
+			Mode:         "enforce",
+			TargetHosts:  []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{ParentProcesses: []string{}, ForbiddenChildren: []string{"sh"}},
+		},
+		{
+			ID:           "vp-auto-debian13-127215c-anacron",
+			Name:         "Escudo CVE: anacron (debian13-127215c440dc)",
+			Severity:     "high",
+			Category:     "runtime_guard",
+			Enabled:      false,
+			Mode:         "enforce",
+			TargetHosts:  []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{ParentProcesses: []string{}, ForbiddenChildren: []string{"sh"}},
+		},
+		{
+			ID:           "vp-auto-debian13-127215c-dash",
+			Name:         "Escudo CVE: dash (debian13-127215c440dc)",
+			Severity:     "high",
+			Category:     "runtime_guard",
+			Enabled:      false,
+			Mode:         "enforce",
+			TargetHosts:  []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{ParentProcesses: []string{}, ForbiddenChildren: []string{"sh"}},
+		},
+	}
+	raw, err := json.MarshalIndent(legacy, "", "  ")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "vpatch_rules.json"), raw, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr := vpatch.NewManager(dir)
+	kev := vpatch.NewKEVClient(dir, "", nil)
+	vs := NewVPatchServer(mgr, kev, fleet.NewManager(dir), NewAgentStreamManager(), nil)
+	router := gin.New()
+	vs.SetupRoutes(router.Group("/api/v1"))
+
+	w := httptest.NewRecorder()
+	req, _ := http.NewRequest(http.MethodGet, "/api/v1/vpatch/rules", nil)
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("GET /rules returned %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Rules []common.VirtualPatchRule `json:"rules"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode rules failed: %v", err)
+	}
+	for _, r := range resp.Rules {
+		if err := common.ValidateVirtualPatchRule(r); err != nil {
+			t.Fatalf("GET /rules returned invalid rule %q: %v", r.ID, err)
+		}
+	}
+
+	// Verify a remaining rule can be updated via PUT without validation errors.
+	if len(resp.Rules) == 0 {
+		t.Fatal("expected built-in rules to remain")
+	}
+	target := resp.Rules[0]
+	target.Enabled = true
+	body, _ := json.Marshal(target)
+	w = httptest.NewRecorder()
+	req, _ = http.NewRequest(http.MethodPut, "/api/v1/vpatch/rules/"+target.ID, bytes.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	router.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("PUT /rules/%s returned %d: %s", target.ID, w.Code, w.Body.String())
 	}
 }

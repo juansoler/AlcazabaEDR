@@ -391,7 +391,7 @@ var legacyUnsafeParents = map[string]bool{
 	"anacron": true, "cron": true, "crond": true, "atd": true, "aide": true,
 	"sshd": true, "python": true, "python3": true, "node": true, "nodejs": true,
 	"perl": true, "ruby": true, "git": true, "curl": true, "wget": true,
-	"tar": true, "7z": true, "7zz": true, "7za": true, "7zr": true, "7z.exe": true,
+	"tar": true, "7z": true, "7zz": true, "7za": true, "7zr": true, "7z.exe": true, "7zip": true,
 	"dockerd": true, "containerd": true, "systemd": true, "sudo": true,
 }
 
@@ -411,28 +411,24 @@ func (m *Manager) sanitizeLegacyAutoRulesLocked() {
 		if r.RuntimeGuard != nil && len(r.RuntimeGuard.ParentProcesses) > 0 {
 			filtered := make([]string, 0, len(r.RuntimeGuard.ParentProcesses))
 			for _, p := range r.RuntimeGuard.ParentProcesses {
-				if legacyUnsafeParents[strings.ToLower(strings.TrimSpace(p))] {
+				pl := strings.ToLower(strings.TrimSpace(p))
+				if pl == "" || legacyUnsafeParents[pl] || isShellOrCLITool(pl) {
 					ruleChanged = true
 					continue
 				}
 				filtered = append(filtered, p)
 			}
 			r.RuntimeGuard.ParentProcesses = filtered
-			if len(filtered) == 0 {
-				if r.Enabled {
-					r.Enabled = false
-					ruleChanged = true
-				}
-				if r.RuntimeGuard.AutoContain {
-					r.RuntimeGuard.AutoContain = false
-					ruleChanged = true
-				}
-				const note = " [Desactivada automáticamente: el bloqueo de procesos hijos sobre shells/herramientas CLI no es un parche virtual válido para este CVE.]"
-				if !strings.Contains(r.Description, "Desactivada automáticamente:") {
-					r.Description += note
-					ruleChanged = true
-				}
-			}
+		}
+		isRuntimeOnly := strings.EqualFold(strings.TrimSpace(r.Category), "runtime_guard")
+		if isRuntimeOnly && (r.RuntimeGuard == nil || len(r.RuntimeGuard.ParentProcesses) == 0) {
+			delete(m.rules, id)
+			changed = true
+			continue
+		}
+		if !isRuntimeOnly && r.RuntimeGuard != nil && len(r.RuntimeGuard.ParentProcesses) == 0 {
+			r.RuntimeGuard = nil
+			ruleChanged = true
 		}
 		if ruleChanged {
 			r.UpdatedAt = time.Now().Unix()

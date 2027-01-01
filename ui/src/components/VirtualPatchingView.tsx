@@ -121,6 +121,8 @@ export function VirtualPatchingView({
   const [loading, setLoading] = useState(false);
 
   const [editingRule, setEditingRule] = useState<VirtualPatchRule | null>(null);
+  const [editParentsText, setEditParentsText] = useState('');
+  const [editChildrenText, setEditChildrenText] = useState('');
   const [showCreate, setShowCreate] = useState(false);
   const [newName, setNewName] = useState('');
   const [newCVE, setNewCVE] = useState('');
@@ -238,7 +240,28 @@ export function VirtualPatchingView({
     loadAll();
   }, []);
 
+  const openEditModal = (rule: VirtualPatchRule) => {
+    setEditingRule({
+      ...rule,
+      runtime_guard: rule.runtime_guard ? { ...rule.runtime_guard } : undefined,
+    });
+    setEditParentsText((rule.runtime_guard?.parent_processes || []).join(', '));
+    setEditChildrenText((rule.runtime_guard?.forbidden_children || []).join(', '));
+  };
+
   const handleToggleRule = async (rule: VirtualPatchRule) => {
+    if (
+      !rule.enabled &&
+      rule.category === 'runtime_guard' &&
+      (!rule.runtime_guard?.parent_processes || rule.runtime_guard.parent_processes.length === 0)
+    ) {
+      openEditModal(rule);
+      onNotify?.(
+        'Configura al menos un proceso padre antes de activar esta guardia runtime, o elimínala si ya no aplica.',
+        'warning'
+      );
+      return;
+    }
     setLoading(true);
     try {
       await updateVPatchRule(rule.id, { ...rule, enabled: !rule.enabled });
@@ -269,9 +292,17 @@ export function VirtualPatchingView({
 
   const handleSaveEdit = async () => {
     if (!editingRule) return;
+    const payload: VirtualPatchRule = { ...editingRule };
+    if (payload.runtime_guard || payload.category === 'runtime_guard') {
+      payload.runtime_guard = {
+        ...(payload.runtime_guard || {}),
+        parent_processes: editParentsText.split(',').map(s => s.trim()).filter(Boolean),
+        forbidden_children: editChildrenText.split(',').map(s => s.trim()).filter(Boolean),
+      };
+    }
     setLoading(true);
     try {
-      await updateVPatchRule(editingRule.id, editingRule as unknown as Record<string, unknown>);
+      await updateVPatchRule(payload.id, payload as unknown as Record<string, unknown>);
       onNotify?.('Configuración del escudo guardada y sincronizada', 'success');
       setEditingRule(null);
       await loadAll();
@@ -661,11 +692,23 @@ export function VirtualPatchingView({
                       <span className={`px-2 py-0.5 text-xs uppercase rounded border ${sevBadge(rule.severity)}`}>
                         {rule.severity}
                       </span>
+                      {rule.category === 'runtime_guard' &&
+                        (!rule.runtime_guard?.parent_processes || rule.runtime_guard.parent_processes.length === 0) && (
+                          <span className="px-2 py-0.5 text-xs rounded border bg-amber-500/20 text-amber-300 border-amber-500/40 flex items-center gap-1">
+                            <AlertTriangle className="w-3 h-3" /> Sin proceso padre
+                          </span>
+                        )}
                     </div>
                     <p className="text-xs text-slate-400">{rule.description}</p>
-                    {rule.target_products && rule.target_products.length > 0 && (
-                      <div className="text-[11px] text-slate-500">
-                        Servicios objetivo: {rule.target_products.join(', ')}
+                    {((rule.target_products && rule.target_products.length > 0) ||
+                      (rule.runtime_guard?.parent_processes && rule.runtime_guard.parent_processes.length > 0)) && (
+                      <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-4 gap-y-0.5">
+                        {rule.target_products && rule.target_products.length > 0 && (
+                          <span>Servicios objetivo: {rule.target_products.join(', ')}</span>
+                        )}
+                        {rule.runtime_guard?.parent_processes && rule.runtime_guard.parent_processes.length > 0 && (
+                          <span>Procesos protegidos: {rule.runtime_guard.parent_processes.join(', ')}</span>
+                        )}
                       </div>
                     )}
                   </div>
@@ -679,7 +722,7 @@ export function VirtualPatchingView({
                       <option value="enforce">Bloquear (Enforce)</option>
                     </select>
                     <button
-                      onClick={() => setEditingRule(rule)}
+                      onClick={() => openEditModal(rule)}
                       className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300"
                       title="Configurar parámetros"
                     >
@@ -751,6 +794,39 @@ export function VirtualPatchingView({
                       })}
                       className="w-full bg-slate-800 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white"
                     />
+                  </div>
+                )}
+                {(editingRule.category === 'runtime_guard' || editingRule.runtime_guard) && (
+                  <div className="space-y-2">
+                    <label className="block text-xs text-slate-400">Procesos padre protegidos (separados por coma)</label>
+                    <input
+                      value={editParentsText}
+                      onChange={e => setEditParentsText(e.target.value)}
+                      placeholder="nginx, apache2, postgres"
+                      className="w-full bg-slate-800 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white"
+                    />
+                    <label className="block text-xs text-slate-400">Procesos hijo prohibidos (separados por coma)</label>
+                    <input
+                      value={editChildrenText}
+                      onChange={e => setEditChildrenText(e.target.value)}
+                      placeholder="sh, bash, curl, wget"
+                      className="w-full bg-slate-800 border border-slate-600 rounded-lg px-3 py-2 text-sm text-white"
+                    />
+                    <label className="flex items-center gap-2 text-xs text-slate-300 pt-1">
+                      <input
+                        type="checkbox"
+                        checked={editingRule.runtime_guard?.auto_contain ?? false}
+                        onChange={e => setEditingRule({
+                          ...editingRule,
+                          runtime_guard: {
+                            ...(editingRule.runtime_guard || {}),
+                            auto_contain: e.target.checked,
+                          },
+                        })}
+                        className="rounded border-slate-600 bg-slate-800 text-emerald-500"
+                      />
+                      Auto-contención (terminar proceso hijo en modo Enforce)
+                    </label>
                   </div>
                 )}
                 <div className="space-y-2">

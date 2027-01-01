@@ -343,18 +343,13 @@ func TestManagerLoad_SanitizesLegacyDashAutoRule(t *testing.T) {
 	}
 
 	mgr := NewManager(dir)
-	r, ok := mgr.GetRule("vp-auto-debian13-127215c-dash")
-	if !ok {
-		t.Fatal("expected legacy rule to remain present for audit")
+	if r, ok := mgr.GetRule("vp-auto-debian13-127215c-dash"); ok {
+		t.Fatalf("expected legacy dash rule to be pruned on load, got %+v", r)
 	}
-	if r.Enabled {
-		t.Fatalf("expected legacy dash rule to be automatically disabled, got %+v", r)
-	}
-	if r.RuntimeGuard == nil || r.RuntimeGuard.AutoContain {
-		t.Fatalf("expected legacy dash rule AutoContain=false, got %+v", r)
-	}
-	if r.ShieldKind != "compensating_guard" {
-		t.Fatalf("expected legacy dash rule ShieldKind=compensating_guard, got %q", r.ShieldKind)
+	for _, r := range mgr.ListRules() {
+		if err := common.ValidateVirtualPatchRule(r); err != nil {
+			t.Fatalf("persisted rule %q failed validation: %v", r.ID, err)
+		}
 	}
 }
 
@@ -364,7 +359,7 @@ func TestManagerLoad_SanitizesLegacyAnacronAndAideAutoRules(t *testing.T) {
 		{
 			ID:          "vp-auto-debian13-127215c-anacron",
 			Name:        "Escudo CVE: anacron",
-			Severity:    "medium",
+			Severity:    "high",
 			Category:    "runtime_guard",
 			Enabled:     true,
 			Mode:        "enforce",
@@ -378,7 +373,7 @@ func TestManagerLoad_SanitizesLegacyAnacronAndAideAutoRules(t *testing.T) {
 		{
 			ID:          "vp-auto-debian13-127215c-aide",
 			Name:        "Escudo CVE: aide",
-			Severity:    "medium",
+			Severity:    "high",
 			Category:    "runtime_guard",
 			Enabled:     true,
 			Mode:        "enforce",
@@ -387,6 +382,34 @@ func TestManagerLoad_SanitizesLegacyAnacronAndAideAutoRules(t *testing.T) {
 				ParentProcesses:   []string{"aide"},
 				ForbiddenChildren: []string{"bash"},
 				AutoContain:       true,
+			},
+		},
+		{
+			ID:          "vp-auto-debian13-127215c-7zip",
+			Name:        "Escudo CVE: 7zip",
+			Severity:    "high",
+			Category:    "runtime_guard",
+			Enabled:     false,
+			Mode:        "enforce",
+			TargetHosts: []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{
+				ParentProcesses:   []string{},
+				ForbiddenChildren: []string{"sh", "bash"},
+				AutoContain:       false,
+			},
+		},
+		{
+			ID:          "vp-auto-debian13-127215c-mixed",
+			Name:        "Guardia Mixta",
+			Severity:    "high",
+			Category:    "runtime_guard",
+			Enabled:     true,
+			Mode:        "enforce",
+			TargetHosts: []string{"debian13-127215c440dc"},
+			RuntimeGuard: &common.RuntimeGuardConfig{
+				ParentProcesses:   []string{"sshd", "python3", "nginx", "postgres"},
+				ForbiddenChildren: []string{"sh", "bash"},
+				AutoContain:       false,
 			},
 		},
 	}
@@ -399,13 +422,40 @@ func TestManagerLoad_SanitizesLegacyAnacronAndAideAutoRules(t *testing.T) {
 	}
 
 	mgr := NewManager(dir)
-	for _, id := range []string{"vp-auto-debian13-127215c-anacron", "vp-auto-debian13-127215c-aide"} {
-		r, ok := mgr.GetRule(id)
-		if !ok {
-			t.Fatalf("expected legacy rule %s to remain present", id)
+	for _, id := range []string{"vp-auto-debian13-127215c-anacron", "vp-auto-debian13-127215c-aide", "vp-auto-debian13-127215c-7zip"} {
+		if r, ok := mgr.GetRule(id); ok {
+			t.Fatalf("expected legacy rule %s to be pruned, got %+v", id, r)
 		}
-		if r.Enabled {
-			t.Fatalf("expected legacy rule %s to be automatically disabled, got %+v", id, r)
+	}
+
+	// Verify mixed rule kept safe parents and remains valid + updatable.
+	mixed, ok := mgr.GetRule("vp-auto-debian13-127215c-mixed")
+	if !ok {
+		t.Fatal("expected mixed rule to be retained")
+	}
+	wantParents := []string{"nginx", "postgres"}
+	if len(mixed.RuntimeGuard.ParentProcesses) != len(wantParents) {
+		t.Fatalf("expected parents %v, got %v", wantParents, mixed.RuntimeGuard.ParentProcesses)
+	}
+	for i, p := range wantParents {
+		if mixed.RuntimeGuard.ParentProcesses[i] != p {
+			t.Fatalf("expected parents %v, got %v", wantParents, mixed.RuntimeGuard.ParentProcesses)
+		}
+	}
+	if _, err := mgr.UpdateRule(mixed.ID, mixed); err != nil {
+		t.Fatalf("expected UpdateRule on sanitized mixed rule to succeed: %v", err)
+	}
+
+	// Reload from disk and verify pruned rules stay gone and all rules validate.
+	mgr2 := NewManager(dir)
+	for _, id := range []string{"vp-auto-debian13-127215c-anacron", "vp-auto-debian13-127215c-aide", "vp-auto-debian13-127215c-7zip"} {
+		if _, ok := mgr2.GetRule(id); ok {
+			t.Fatalf("expected legacy rule %s to remain pruned after reload", id)
+		}
+	}
+	for _, r := range mgr2.ListRules() {
+		if err := common.ValidateVirtualPatchRule(r); err != nil {
+			t.Fatalf("rule %q failed validation after reload: %v", r.ID, err)
 		}
 	}
 }

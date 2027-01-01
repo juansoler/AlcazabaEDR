@@ -349,6 +349,11 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 
 		// 1b. Skip creating runtime child-process guards for DoS/info-disclosure-only CVEs.
 		if nonShieldable, reason := isNonRuntimeShieldableCVE(v.Details); nonShieldable {
+			staleID := fmt.Sprintf("vp-auto-%s-%s", hostShort, sanitizeIDSegment(pkgName))
+			if existing, ok := m.rules[staleID]; ok && !existing.BuiltIn {
+				delete(m.rules, staleID)
+				changed = true
+			}
 			result.PatchRequiredPackages++
 			result.Items = append(result.Items, AutoShieldItemResult{
 				Package:        pkgName,
@@ -364,6 +369,11 @@ func (m *Manager) AutoShieldHost(inv fleet.CachedInventory, req AutoShieldReques
 		// 2. Determine process profile for this package.
 		profile := resolvePackageProfile(pkgName)
 		if profile.PatchOnly {
+			staleID := fmt.Sprintf("vp-auto-%s-%s", hostShort, sanitizeIDSegment(pkgName))
+			if existing, ok := m.rules[staleID]; ok && !existing.BuiltIn {
+				delete(m.rules, staleID)
+				changed = true
+			}
 			result.PatchRequiredPackages++
 			result.Items = append(result.Items, AutoShieldItemResult{
 				Package:        pkgName,
