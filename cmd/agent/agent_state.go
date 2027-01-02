@@ -625,6 +625,9 @@ func (s *agentRuntimeState) PauseProtection(duration time.Duration, reason strin
 	s.pausedUntil = until
 	s.pausedReason = strings.TrimSpace(reason)
 	s.mu.Unlock()
+	if runtime.GOOS == "linux" {
+		_ = os.WriteFile(filepath.Join(stateDirectory(), ".authorized_stop"), []byte(strconv.FormatInt(until, 10)), 0600)
+	}
 	return until
 }
 
@@ -636,6 +639,9 @@ func (s *agentRuntimeState) ResumeProtection() {
 	s.pausedUntil = 0
 	s.pausedReason = ""
 	s.mu.Unlock()
+	if runtime.GOOS == "linux" {
+		_ = os.Remove(filepath.Join(stateDirectory(), ".authorized_stop"))
+	}
 }
 
 // --- Persistent local detections & quarantine -------------------------------

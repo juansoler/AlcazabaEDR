@@ -179,3 +179,51 @@ func TestManager_PreauthorizeHashAndUpsertManagedDeploy(t *testing.T) {
 		t.Fatalf("expected in-place update to mesh_sha_v2, got %+v", p2.BaselineEntries)
 	}
 }
+
+func TestManager_BlockAppAndApproveUnblocks(t *testing.T) {
+	m := NewManager(t.TempDir())
+	gp := common.DefaultAppControlPolicy()
+	gp.Mode = common.AppControlModeBlockUntrusted
+	gp.AllowedNames = []string{"steam.exe"}
+	gp.AllowedHashes = []string{"sha_steam_1"}
+	gp.BaselineEntries = []common.AppControlBaselineEntry{
+		{Path: `C:\Program Files (x86)\Steam\steam.exe`, Name: "steam.exe", SHA256: "sha_steam_1"},
+		{Path: `C:\Apps\good.exe`, Name: "good.exe", SHA256: "sha_good_1"},
+	}
+	if _, err := m.SetPolicy(gp); err != nil {
+		t.Fatal(err)
+	}
+
+	hp := common.DefaultAppControlPolicy()
+	hp.Mode = common.AppControlModeStrictAllowlist
+	hp.AllowedNames = []string{"steam.exe"}
+	if _, err := m.SetHostPolicy("WS-1", hp); err != nil {
+		t.Fatal(err)
+	}
+
+	saved, added := m.BlockApp([]string{"Steam.exe"}, []string{"SHA_STEAM_1"})
+	if added != 2 {
+		t.Fatalf("expected 2 rules added, got %d", added)
+	}
+	if !containsFold(saved.BlockedNames, "steam.exe") || !containsFold(saved.BlockedHashes, "sha_steam_1") {
+		t.Fatalf("expected steam.exe and sha_steam_1 blocked: %+v", saved)
+	}
+	if containsFold(saved.AllowedNames, "steam.exe") || containsFold(saved.AllowedHashes, "sha_steam_1") {
+		t.Fatalf("expected steam.exe removed from allowlists: %+v", saved)
+	}
+	if len(saved.BaselineEntries) != 1 || saved.BaselineEntries[0].Name != "good.exe" {
+		t.Fatalf("expected steam.exe removed from BaselineEntries, got %+v", saved.BaselineEntries)
+	}
+	if !containsFold(m.EffectivePolicy("WS-1").BlockedNames, "steam.exe") {
+		t.Fatalf("expected host override updated with blocked steam.exe")
+	}
+
+	// Approve cleanly unblocks.
+	unblocked, err := m.Approve("name", "steam.exe")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if containsFold(unblocked.BlockedNames, "steam.exe") || !containsFold(unblocked.AllowedNames, "steam.exe") {
+		t.Fatalf("expected Approve to unblock steam.exe, got %+v", unblocked)
+	}
+}

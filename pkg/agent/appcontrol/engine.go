@@ -282,6 +282,12 @@ func (e *Engine) EndAuthorizedInstall() {
 	}
 }
 
+// IsAuthorizedInstall reports whether Sentinel is currently running an
+// authorized software deployment/update.
+func (e *Engine) IsAuthorizedInstall() bool {
+	return e.authDepth.Load() > 0
+}
+
 // Status returns current mode and hit counters.
 func (e *Engine) Status() Status {
 	p := e.GetPolicy()
@@ -703,4 +709,109 @@ func matchesPathPrefix(pathNorm string, prefixes []string) bool {
 		}
 	}
 	return false
+}
+
+// DetectAgentTamperAttempt detects process executions attempting to terminate,
+// disable, stop, or remove the Sentinel EDR agent on Windows or Linux.
+func DetectAgentTamperAttempt(cand ProcessCandidate, agentPID uint32) (string, bool) {
+	if agentPID != 0 && cand.PID == agentPID {
+		return "", false
+	}
+	name := strings.ToLower(strings.TrimSpace(cand.ProcessName))
+	if name == "sentinel-agent" || name == "sentinel-agent.exe" {
+		return "", false
+	}
+	cmd := strings.ToLower(strings.TrimSpace(cand.CommandLine))
+	if cmd == "" {
+		return "", false
+	}
+
+	containsPIDToken := func(cmdline string, pid uint32) bool {
+		if pid == 0 {
+			return false
+		}
+		target := formatUint(pid)
+		fields := strings.Fields(strings.NewReplacer(",", " ", ";", " ", ":", " ", "=", " ", "\"", " ", "'", " ").Replace(cmdline))
+		for _, f := range fields {
+			if f == target {
+				return true
+			}
+		}
+		return false
+	}
+
+	containsAny := func(s string, subs ...string) bool {
+		for _, sub := range subs {
+			if strings.Contains(s, sub) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Windows tamper tools
+	switch name {
+	case "taskkill", "taskkill.exe":
+		if strings.Contains(cmd, "sentinel-agent") || (strings.Contains(cmd, "/pid") && containsPIDToken(cmd, agentPID)) {
+			return "intento bloqueado de terminar sentinel-agent con taskkill", true
+		}
+	case "schtasks", "schtasks.exe":
+		if strings.Contains(cmd, "sentineledr") && containsAny(cmd, "/end", "/delete", "/change") {
+			return "intento bloqueado de detener o eliminar la tarea SentinelEDRAgent", true
+		}
+	case "sc", "sc.exe":
+		if strings.Contains(cmd, "sentinel") && containsAny(cmd, " stop", " delete", " config") {
+			return "intento bloqueado de detener o modificar el servicio Sentinel", true
+		}
+	case "net", "net.exe", "net1", "net1.exe":
+		if strings.Contains(cmd, " stop") && strings.Contains(cmd, "sentinel") {
+			return "intento bloqueado de detener el servicio Sentinel con net stop", true
+		}
+	case "powershell", "powershell.exe", "pwsh", "pwsh.exe", "cmd", "cmd.exe":
+		hasTarget := containsAny(cmd, "sentinel-agent", "sentineledr", `sentinel\`)
+		hasAction := containsAny(cmd, "stop-process", "kill", "stop-scheduledtask", "disable-scheduledtask", "unregister-scheduledtask", "stop-service", "remove-item", "taskkill", "schtasks")
+		if hasTarget && hasAction {
+			return "intento bloqueado de manipular o detener Sentinel EDR desde consola", true
+		}
+	}
+
+	// Linux tamper tools
+	switch name {
+	case "systemctl":
+		if containsAny(cmd, "sentinel-agent", "sentinel-watchdog") && containsAny(cmd, " stop", " disable", " mask", " kill", " reset-failed") {
+			return "intento bloqueado de detener o deshabilitar sentinel-agent con systemctl", true
+		}
+	case "service":
+		if strings.Contains(cmd, "sentinel-agent") && strings.Contains(cmd, " stop") {
+			return "intento bloqueado de detener sentinel-agent con service", true
+		}
+	case "pkill", "killall":
+		if strings.Contains(cmd, "sentinel-agent") {
+			return "intento bloqueado de terminar sentinel-agent con " + name, true
+		}
+	case "kill":
+		if containsPIDToken(cmd, agentPID) {
+			return "intento bloqueado de enviar señal de terminación al PID de sentinel-agent", true
+		}
+	case "rm", "unlink", "mv":
+		if containsAny(cmd, "/opt/sentinel/sentinel-agent", "/etc/systemd/system/sentinel-agent.service", "sentinel-watchdog") {
+			return "intento bloqueado de eliminar o mover archivos protegidos de Sentinel EDR", true
+		}
+	}
+
+	return "", false
+}
+
+func formatUint(v uint32) string {
+	if v == 0 {
+		return "0"
+	}
+	var buf [12]byte
+	i := len(buf)
+	for v > 0 {
+		i--
+		buf[i] = byte('0' + v%10)
+		v /= 10
+	}
+	return string(buf[i:])
 }

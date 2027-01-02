@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -235,6 +236,111 @@ func (a *AppControlServer) SetupRoutes(api *gin.RouterGroup) {
 		c.JSON(http.StatusOK, gin.H{"policy": saved, "synced_hosts": synced})
 	})
 
+	api.POST("/appcontrol/block-app", func(c *gin.Context) {
+		var req struct {
+			AppName         string `json:"app_name"`
+			ProcessName     string `json:"process_name"`
+			InstallLocation string `json:"install_location"`
+			SHA256          string `json:"sha256"`
+			HostID          string `json:"host_id"`
+			PID             uint32 `json:"pid"`
+			KillRunning     *bool  `json:"kill_running"`
+		}
+		if err := c.ShouldBindJSON(&req); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
+
+		procNorm := strings.ToLower(strings.TrimSpace(req.ProcessName))
+		appNorm := strings.ToLower(strings.TrimSpace(req.AppName))
+		if isProtectedBlockAppName(procNorm) || isProtectedBlockAppName(appNorm) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "cannot block protected OS or Sentinel agent process"})
+			return
+		}
+
+		var names []string
+		var hashes []string
+		if procNorm != "" {
+			names = append(names, procNorm)
+		}
+		if sha := strings.ToLower(strings.TrimSpace(req.SHA256)); sha != "" {
+			hashes = append(hashes, sha)
+		}
+
+		// Collect known executables from BaselineEntries under install_location.
+		if loc := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(req.InstallLocation), `\`, "/")); loc != "" {
+			for _, e := range a.mgr.GetPolicy().BaselineEntries {
+				ep := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(e.Path), `\`, "/"))
+				if strings.HasPrefix(ep, loc) {
+					if base := strings.ToLower(filepath.Base(ep)); base != "" && !isProtectedBlockAppName(base) {
+						names = append(names, base)
+					}
+					if sha := strings.ToLower(strings.TrimSpace(e.SHA256)); sha != "" {
+						hashes = append(hashes, sha)
+					}
+				}
+			}
+		}
+
+		// Inspect the endpoint's installed directory/inventory when available.
+		if strings.TrimSpace(req.HostID) != "" && a.responseServer != nil && (strings.TrimSpace(req.InstallLocation) != "" || (procNorm == "" && appNorm != "")) {
+			actionID := fmt.Sprintf("appctl_insp_%d", time.Now().UnixNano())
+			status, msg := a.responseServer.dispatchConfirmedAndWait(c.Request.Context(), actionID, strings.TrimSpace(req.HostID), "inspect_app_binaries", actionDispatchParams{
+				TargetID:   strings.TrimSpace(req.HostID),
+				TargetType: "host",
+				AlertID:    "appcontrol",
+				TargetPath: strings.TrimSpace(req.InstallLocation),
+				Query:      strings.TrimSpace(req.AppName),
+			}, "Inspect installed application binaries for blocking", 10*time.Second)
+			if status == "completed" {
+				var insp struct {
+					Names  []string `json:"names"`
+					Hashes []string `json:"hashes"`
+				}
+				if err := json.Unmarshal([]byte(msg), &insp); err == nil {
+					for _, n := range insp.Names {
+						nl := strings.ToLower(strings.TrimSpace(n))
+						if nl != "" && !isProtectedBlockAppName(nl) {
+							names = append(names, nl)
+						}
+					}
+					for _, h := range insp.Hashes {
+						if hl := strings.ToLower(strings.TrimSpace(h)); hl != "" {
+							hashes = append(hashes, hl)
+						}
+					}
+				}
+			}
+		}
+
+		if len(names) == 0 && len(hashes) == 0 && appNorm != "" {
+			names = append(names, appNorm)
+		}
+
+		saved, added := a.mgr.BlockApp(names, hashes)
+		synced := a.SyncAllConnected()
+
+		killRunning := req.KillRunning == nil || *req.KillRunning
+		if killRunning && strings.TrimSpace(req.HostID) != "" && req.PID > 0 && a.responseServer != nil &&
+			(saved.Mode == common.AppControlModeOff || saved.Mode == common.AppControlModeAudit) {
+			actionID := fmt.Sprintf("appctl_kill_%d", time.Now().UnixNano())
+			_, _ = a.responseServer.dispatchConfirmedAndWait(c.Request.Context(), actionID, strings.TrimSpace(req.HostID), "terminate", actionDispatchParams{
+				TargetID:   strconv.FormatUint(uint64(req.PID), 10),
+				TargetType: "process",
+				AlertID:    "appcontrol",
+			}, "Terminate blocked application process", 5*time.Second)
+		}
+
+		c.JSON(http.StatusOK, gin.H{
+			"policy":         saved,
+			"blocked_names":  names,
+			"blocked_hashes": hashes,
+			"added_rules":    added,
+			"synced_hosts":   synced,
+			"mode":           saved.Mode,
+		})
+	})
+
 	// Export 24h (or ?hours=N) audit events as portable JSON for learning.
 	api.GET("/appcontrol/audit/export", func(c *gin.Context) {
 		hours, _ := strconv.Atoi(c.Query("hours"))
@@ -364,4 +470,15 @@ func (a *AppControlServer) captureHostBaseline(ctx context.Context, hostID strin
 	}
 	_, added := a.mgr.MergeBaselineReport(report)
 	return report, added, nil
+}
+
+func isProtectedBlockAppName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "sentinel-agent", "sentinel-agent.exe",
+		"svchost.exe", "explorer.exe", "lsass.exe", "csrss.exe",
+		"wininit.exe", "winlogon.exe", "services.exe", "smss.exe",
+		"system", "systemd", "init", "sshd":
+		return true
+	}
+	return false
 }

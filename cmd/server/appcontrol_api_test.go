@@ -182,3 +182,34 @@ func TestFleetUploadAndDeploy_PreauthorizesAppControl(t *testing.T) {
 		t.Fatalf("expected managed_deploy BaselineEntry recorded, got %+v", pol.BaselineEntries)
 	}
 }
+
+func TestAppControlAPI_BlockAppAndProtectCore(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	api := r.Group("/api/v1")
+
+	srv := NewAppControlServer(t.TempDir(), nil, nil, nil)
+	srv.SetupRoutes(api)
+
+	// Reject blocking sentinel-agent.exe
+	reqProt := httptest.NewRequest(http.MethodPost, "/api/v1/appcontrol/block-app", bytes.NewBufferString(`{"process_name":"sentinel-agent.exe"}`))
+	reqProt.Header.Set("Content-Type", "application/json")
+	wProt := httptest.NewRecorder()
+	r.ServeHTTP(wProt, reqProt)
+	if wProt.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 blocking sentinel-agent.exe, got %d: %s", wProt.Code, wProt.Body.String())
+	}
+
+	// Block running process/app by name + hash
+	reqBlk := httptest.NewRequest(http.MethodPost, "/api/v1/appcontrol/block-app", bytes.NewBufferString(`{"app_name":"Steam","process_name":"steam.exe","sha256":"deadbeef1234"}`))
+	reqBlk.Header.Set("Content-Type", "application/json")
+	wBlk := httptest.NewRecorder()
+	r.ServeHTTP(wBlk, reqBlk)
+	if wBlk.Code != http.StatusOK {
+		t.Fatalf("expected 200 blocking steam.exe, got %d: %s", wBlk.Code, wBlk.Body.String())
+	}
+	pol := srv.mgr.GetPolicy()
+	if len(pol.BlockedNames) != 1 || pol.BlockedNames[0] != "steam.exe" || len(pol.BlockedHashes) != 1 || pol.BlockedHashes[0] != "deadbeef1234" {
+		t.Fatalf("unexpected policy after block-app: %+v", pol)
+	}
+}

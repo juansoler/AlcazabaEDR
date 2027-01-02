@@ -44,3 +44,12 @@ func TestParseLinuxTracerPID(t *testing.T) {
 		t.Fatalf("expected TracerPid=9876, got %d", pid)
 	}
 }
+
+func TestGuard_Harden(t *testing.T) {
+	g := NewGuard(nil, nil)
+	g.Harden()
+	st := g.Status()
+	if !st.DACLHardened {
+		t.Fatalf("expected DACLHardened=true on supported host OS, got %+v", st)
+	}
+}

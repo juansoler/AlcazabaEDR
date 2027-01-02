@@ -5,8 +5,10 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -231,7 +233,161 @@ func applyAppControlSync(payload *common.AppControlSyncPayload) actionResult {
 		return actionFail("failed saving appcontrol policy: %v", err)
 	}
 	log.Printf("appcontrol: policy synced mode=%s version=%d", payload.Policy.Mode, payload.Policy.Version)
+	mode := strings.ToLower(strings.TrimSpace(payload.Policy.Mode))
+	if (mode == common.AppControlModeBlockUntrusted || mode == common.AppControlModeStrictAllowlist) &&
+		(len(payload.Policy.BlockedNames) > 0 || len(payload.Policy.BlockedHashes) > 0) {
+		go enforceDenylistOnRunningProcesses(eng)
+	}
 	return actionOK("appcontrol policy applied (mode=%s, version=%d)", payload.Policy.Mode, payload.Policy.Version)
+}
+
+func enforceDenylistOnRunningProcesses(eng *appcontrol.Engine) {
+	if eng == nil || globalState.IsProtectionPaused() {
+		return
+	}
+	policy := eng.GetPolicy()
+	if len(policy.BlockedNames) == 0 && len(policy.BlockedHashes) == 0 {
+		return
+	}
+	procs, err := snapshotProcessesLight()
+	if err != nil {
+		return
+	}
+	blockedNames := make(map[string]bool, len(policy.BlockedNames))
+	for _, n := range policy.BlockedNames {
+		if nl := strings.ToLower(strings.TrimSpace(n)); nl != "" {
+			blockedNames[nl] = true
+		}
+	}
+	blockedHashes := make(map[string]bool, len(policy.BlockedHashes))
+	for _, h := range policy.BlockedHashes {
+		if hl := strings.ToLower(strings.TrimSpace(h)); hl != "" {
+			blockedHashes[hl] = true
+		}
+	}
+	selfPID := uint32(os.Getpid())
+	for _, p := range procs {
+		if p.ProcessID < minUserPID || p.ProcessID == selfPID || isProtectedProcess(p) {
+			continue
+		}
+		resolved := appcontrol.ResolveExecutablePath(p.ExePath)
+		nameLower := strings.ToLower(strings.TrimSpace(p.Name))
+		baseLower := strings.ToLower(filepath.Base(strings.ReplaceAll(resolved, `\`, "/")))
+		matched := blockedNames[nameLower] || (baseLower != "" && blockedNames[baseLower])
+		sha := ""
+		if !matched && len(blockedHashes) > 0 && resolved != "" {
+			sha = strings.ToLower(strings.TrimSpace(computeFileSHA256(resolved)))
+			if sha != "" && blockedHashes[sha] {
+				matched = true
+			}
+		}
+		if !matched {
+			continue
+		}
+		_ = killPID(p.ProcessID)
+		reason := "aplicación bloqueada explícitamente por política (terminada en ejecución)"
+		globalState.AddDetection(LocalDetection{
+			Severity:    "high",
+			Source:      "appcontrol",
+			RuleID:      "appcontrol/denylist",
+			Title:       fmt.Sprintf("Control de Apps [blocked]: %s", p.Name),
+			Description: reason,
+			ProcessName: p.Name,
+			PID:         strconv.FormatUint(uint64(p.ProcessID), 10),
+			FilePath:    resolved,
+			Status:      "mitigated",
+		})
+		emitAppControlEvent(common.AppControlEventPayload{
+			EventID:     eventID("appctl"),
+			HostID:      globalState.HostID(),
+			Action:      "blocked",
+			Category:    "denylist",
+			Reason:      reason,
+			PID:         p.ProcessID,
+			ProcessName: p.Name,
+			FilePath:    resolved,
+			SHA256:      sha,
+			PolicyMode:  policy.Mode,
+			Timestamp:   time.Now().Unix(),
+		})
+	}
+}
+
+func inspectInstalledAppBinaries(installLoc, appName string) actionResult {
+	dir := strings.TrimSpace(installLoc)
+	if dir == "" && strings.TrimSpace(appName) != "" {
+		target := strings.ToLower(strings.TrimSpace(appName))
+		inv := posture.CollectInventory()
+		var matched *posture.PackageInfo
+		for i := range inv {
+			if strings.EqualFold(strings.TrimSpace(inv[i].Name), target) {
+				matched = &inv[i]
+				break
+			}
+		}
+		if matched == nil {
+			for i := range inv {
+				if strings.Contains(strings.ToLower(inv[i].Name), target) {
+					matched = &inv[i]
+					break
+				}
+			}
+		}
+		if matched != nil {
+			if dirs := posture.CollectInventoryInstallDirs([]posture.PackageInfo{*matched}); len(dirs) > 0 {
+				dir = dirs[0]
+			}
+		}
+	}
+	if dir == "" || isUnsafeInspectRoot(dir) {
+		raw, _ := json.Marshal(map[string]interface{}{
+			"names":       []string{},
+			"hashes":      []string{},
+			"paths":       []string{},
+			"install_dir": dir,
+		})
+		return actionResult{Success: true, Message: string(raw)}
+	}
+
+	report := appcontrol.CaptureBaselineDirs(globalState.HostID(), runtime.GOOS, nil, []string{dir}, 100, resolveAppControlSig)
+	nameSet := make(map[string]bool)
+	hashSet := make(map[string]bool)
+	var names []string
+	var hashes []string
+	var paths []string
+	for _, e := range report.Entries {
+		base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(e.Path), `\`, "/")))
+		if base != "" && !nameSet[base] {
+			nameSet[base] = true
+			names = append(names, base)
+		}
+		sha := strings.ToLower(strings.TrimSpace(e.SHA256))
+		if sha != "" && !hashSet[sha] {
+			hashSet[sha] = true
+			hashes = append(hashes, sha)
+		}
+		paths = append(paths, e.Path)
+	}
+	raw, err := json.Marshal(map[string]interface{}{
+		"names":       names,
+		"hashes":      hashes,
+		"paths":       paths,
+		"install_dir": dir,
+	})
+	if err != nil {
+		return actionFail("inspect_app_binaries encode failed: %v", err)
+	}
+	return actionResult{Success: true, Message: string(raw)}
+}
+
+func isUnsafeInspectRoot(dir string) bool {
+	norm := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(dir), `\`, "/")), "/")
+	switch norm {
+	case "", "c:", "c:/windows", "c:/windows/system32", "c:/program files", "c:/program files (x86)",
+		"/", "/usr", "/usr/bin", "/usr/local", "/usr/local/bin", "/bin", "/sbin", "/lib", "/opt":
+		return true
+	}
+	return false
 }
 
 func enforceAppControlOnProcess(d *collectors.ProcessData) {
@@ -242,11 +398,6 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 	if eng == nil {
 		return
 	}
-	policy := eng.GetPolicy()
-	if policy.Mode == "" || policy.Mode == common.AppControlModeOff {
-		return
-	}
-
 	resolvedPath := appcontrol.ResolveExecutablePath(d.Path)
 	cand := appcontrol.ProcessCandidate{
 		PID:         uint32(d.ID),
@@ -258,6 +409,31 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		SHA256:      d.Hash,
 		OS:          runtime.GOOS,
 		IsContainer: d.IsContainer || appcontrol.IsContainerProcess(uint32(d.ID)),
+	}
+	// Active Anti-Tamper: block attempts to stop/kill/delete Sentinel even if AppControl mode is off.
+	if os.Getenv("SENTINEL_TAMPER_PROTECT") != "false" && !eng.IsAuthorizedInstall() {
+		if reason, isTamper := appcontrol.DetectAgentTamperAttempt(cand, uint32(os.Getpid())); isTamper {
+			if d.ID >= minUserPID && uint32(d.ID) != uint32(os.Getpid()) {
+				_ = killPID(uint32(d.ID))
+			}
+			globalState.AddDetection(LocalDetection{
+				Severity:    "critical",
+				Source:      "anti_tamper",
+				RuleID:      "tamper/stop_attempt",
+				Title:       "Intento de detener Sentinel bloqueado",
+				Description: reason,
+				ProcessName: d.Name,
+				PID:         strconv.Itoa(d.ID),
+				FilePath:    resolvedPath,
+				Status:      "mitigated",
+			})
+			emitApexTelemetryEvent("tamper", "critical", "Intento de detener Sentinel bloqueado", reason, "T1562.001", uint32(d.ID), resolvedPath, 100)
+			return
+		}
+	}
+	policy := eng.GetPolicy()
+	if policy.Mode == "" || policy.Mode == common.AppControlModeOff {
+		return
 	}
 	if runtime.GOOS == "windows" && resolvedPath != "" {
 		meta := lookupExeMeta(resolvedPath)

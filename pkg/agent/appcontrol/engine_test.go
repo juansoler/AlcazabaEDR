@@ -209,3 +209,38 @@ func TestTranslateNTDevicePath(t *testing.T) {
 		t.Fatalf("expected stripped \\??\\ prefix, got %q", got2)
 	}
 }
+
+func TestDetectAgentTamperAttempt(t *testing.T) {
+	const agentPID = uint32(4321)
+
+	tamperCases := []ProcessCandidate{
+		{PID: 100, ProcessName: "taskkill.exe", CommandLine: "taskkill /f /im sentinel-agent.exe"},
+		{PID: 101, ProcessName: "taskkill", CommandLine: "taskkill /F /PID 4321"},
+		{PID: 102, ProcessName: "schtasks.exe", CommandLine: `schtasks /delete /tn SentinelEDRAgent /f`},
+		{PID: 103, ProcessName: "powershell.exe", CommandLine: "Stop-ScheduledTask -TaskName SentinelEDRAgent"},
+		{PID: 104, ProcessName: "sc.exe", CommandLine: "sc stop sentinel-agent"},
+		{PID: 105, ProcessName: "systemctl", CommandLine: "systemctl stop sentinel-agent"},
+		{PID: 106, ProcessName: "systemctl", CommandLine: "systemctl disable sentinel-agent.service"},
+		{PID: 107, ProcessName: "pkill", CommandLine: "pkill -9 sentinel-agent"},
+		{PID: 108, ProcessName: "kill", CommandLine: "kill -9 4321"},
+		{PID: 109, ProcessName: "rm", CommandLine: "rm -f /opt/sentinel/sentinel-agent"},
+	}
+	for _, tc := range tamperCases {
+		if reason, hit := DetectAgentTamperAttempt(tc, agentPID); !hit || reason == "" {
+			t.Fatalf("expected tamper detected for %s (%s), got hit=%v reason=%q", tc.ProcessName, tc.CommandLine, hit, reason)
+		}
+	}
+
+	benignCases := []ProcessCandidate{
+		{PID: agentPID, ProcessName: "sentinel-agent.exe", CommandLine: "sentinel-agent.exe"},
+		{PID: 200, ProcessName: "kill", CommandLine: "kill -9 99999"},
+		{PID: 201, ProcessName: "systemctl", CommandLine: "systemctl status nginx"},
+		{PID: 202, ProcessName: "taskkill.exe", CommandLine: "taskkill /f /im notepad.exe"},
+		{PID: 203, ProcessName: "powershell.exe", CommandLine: "Get-Process"},
+	}
+	for _, bc := range benignCases {
+		if reason, hit := DetectAgentTamperAttempt(bc, agentPID); hit {
+			t.Fatalf("expected benign NOT flagged for %s (%s), got %q", bc.ProcessName, bc.CommandLine, reason)
+		}
+	}
+}

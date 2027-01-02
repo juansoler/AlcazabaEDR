@@ -1,7 +1,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   Package, RefreshCw, Upload, Rocket, ShieldAlert, ShieldCheck, ListChecks, Search,
-  Trash2, ArrowUpCircle, Plus, CheckCircle2, XCircle, Clock, Play, ChevronDown, ChevronRight
+  Trash2, ArrowUpCircle, Plus, CheckCircle2, XCircle, Clock, Play, ChevronDown, ChevronRight, Ban
 } from 'lucide-react';
 import type {
   Agent, AggregatedApp, DeploymentJob, HostGroup, PolicyViolation,
@@ -40,6 +40,32 @@ export function SoftwareView({
   const [hostFilter, setHostFilter] = useState('');
   const [groupFilter, setGroupFilter] = useState('');
   const [expandedApp, setExpandedApp] = useState<string | null>(null);
+  const [blockedInventoryApps, setBlockedInventoryApps] = useState<Record<string, boolean>>({});
+
+  const blockInventoryApp = async (app: AggregatedApp) => {
+    if (!confirm(`¿Bloquear el uso de "${app.name}" en toda la flota y terminar sus procesos en ejecución?`)) return;
+    setLoading(true);
+    try {
+      const r = await apiFetch('/appcontrol/block-app', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app_name: app.name,
+          host_id: app.hosts[0]?.host_id || '',
+          kill_running: true,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setBlockedInventoryApps(prev => ({ ...prev, [app.name]: true }));
+        onNotify(`Uso bloqueado para "${app.name}" (${d.added_rules ?? 0} regla(s) añadidas, sincronizado con ${d.synced_hosts ?? 0} equipo(s))`, 'success');
+      } else {
+        onNotify(d.error || `Error bloqueando "${app.name}"`, 'error');
+      }
+    } finally {
+      setLoading(false);
+    }
+  };
 
   // Catalog
   const [packages, setPackages] = useState<SoftwarePackage[]>([]);
@@ -442,7 +468,20 @@ export function SoftwareView({
                         <td className="p-3 text-xs text-slate-300">{app.ecosystem}</td>
                         <td className="p-3 text-xs font-mono text-slate-300">{app.versions.join(', ') || '-'}</td>
                         <td className="p-3 text-right font-semibold text-emerald-400">{app.host_count}</td>
-                        <td className="p-3 text-right space-x-1.5">
+                        <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
+                          {blockedInventoryApps[app.name] ? (
+                            <span className="px-2.5 py-1 rounded bg-red-500/15 text-red-300 border border-red-500/40 text-xs inline-flex items-center gap-1">
+                              <Ban className="w-3 h-3" /> Bloqueada
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => blockInventoryApp(app)}
+                              disabled={loading}
+                              className="px-2.5 py-1 rounded bg-amber-900/40 hover:bg-amber-800/70 text-amber-300 text-xs inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Ban className="w-3 h-3" /> Bloquear uso
+                            </button>
+                          )}
                           <button
                             onClick={() => setDeployModal({
                               open: true,

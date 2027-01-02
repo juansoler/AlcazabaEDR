@@ -5,12 +5,10 @@ import (
 	"fmt"
 	"log"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"google.golang.org/grpc"
@@ -77,7 +75,7 @@ func (h agentHooks) eventSent() {
 // recovered by reconnecting with exponential back-off instead of leaving the
 // agent silently disconnected.
 func runAgent(hooks agentHooks) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := setupAgentSignalContext(context.Background())
 	defer stop()
 
 	hostID := loadAgentID()

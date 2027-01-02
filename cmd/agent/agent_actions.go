@@ -409,6 +409,8 @@ func executeAction(action *pb.Action) actionResult {
 		return applyAppControlSync(params.AppControlSync)
 	case "baseline_appcontrol":
 		return captureAndApplyLocalBaseline(params.Packages)
+	case "inspect_app_binaries":
+		return inspectInstalledAppBinaries(params.TargetPath, params.Query)
 	case "apex_status", "memory_scan", "rollback_ransomware":
 		return handleApexAction(strings.ToLower(action.ActionType), params)
 	}

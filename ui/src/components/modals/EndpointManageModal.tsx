@@ -2,7 +2,7 @@ import { useState, useEffect, useCallback, useRef } from 'react';
 import {
   X, Cpu, Package, Wrench, ShieldCheck, Power, RefreshCw, Play, Square,
   RotateCw, Trash2, ArrowUpCircle, Download, AlertTriangle, CheckCircle2,
-  Skull, Terminal, Database
+  Skull, Terminal, Database, Ban
 } from 'lucide-react';
 import {
   ResponsiveContainer, AreaChart, Area, XAxis, YAxis, Tooltip, CartesianGrid
@@ -65,6 +65,54 @@ export function EndpointManageModal({
   const [appCtlBusy, setAppCtlBusy] = useState(false);
   const [appCtlMsg, setAppCtlMsg] = useState<string | null>(null);
   const [approvedApps, setApprovedApps] = useState<Record<string, boolean>>({});
+  const [blockedApps, setBlockedApps] = useState<Record<string, boolean>>({});
+
+  const blockApp = async (req: {
+    label: string;
+    app_name?: string;
+    process_name?: string;
+    install_location?: string;
+    pid?: number;
+  }) => {
+    if (!confirm(`¿Bloquear permanentemente el uso de "${req.label}" en la flota y terminarlo si está en ejecución?`)) return;
+    setAppCtlBusy(true);
+    setAppCtlMsg(null);
+    try {
+      const r = await apiFetch('/appcontrol/block-app', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          app_name: req.app_name || '',
+          process_name: req.process_name || '',
+          install_location: req.install_location || '',
+          host_id: agent.hostId,
+          pid: req.pid || 0,
+          kill_running: true,
+        }),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        setBlockedApps(prev => ({ ...prev, [req.label]: true }));
+        setApprovedApps(prev => {
+          const next = { ...prev };
+          delete next[req.label];
+          return next;
+        });
+        const modeNote = d.mode === 'off' || d.mode === 'audit'
+          ? ' (activa Bloquear No Autorizado o Lista Blanca Estricta para impedir ejecuciones futuras)'
+          : '';
+        const msg = `Bloqueada "${req.label}" (${d.added_rules ?? 0} regla(s) añadidas, sincronizado con ${d.synced_hosts ?? 0} equipo(s))${modeNote}.`;
+        setAppCtlMsg(msg);
+        onNotify(msg, 'success');
+      } else {
+        const msg = `Error bloqueando "${req.label}": ${d.error || 'rechazado'}`;
+        setAppCtlMsg(msg);
+        onNotify(msg, 'error');
+      }
+    } finally {
+      setAppCtlBusy(false);
+    }
+  };
 
   const legitimizeHostApps = async () => {
     setAppCtlBusy(true);
@@ -99,6 +147,11 @@ export function EndpointManageModal({
     });
     if (r.ok) {
       setApprovedApps(prev => ({ ...prev, [app.name]: true }));
+      setBlockedApps(prev => {
+        const next = { ...prev };
+        delete next[app.name];
+        return next;
+      });
       setAppCtlMsg(`Autorizada "${app.name}" por ${kind === 'path' ? 'ruta' : 'editor'}: ${value}`);
     } else {
       const d = await r.json().catch(() => ({}));
@@ -749,7 +802,21 @@ export function EndpointManageModal({
                           <td className="p-2.5 text-right font-mono">{p.memory_mb.toFixed(1)} MB</td>
                           <td className="p-2.5 text-right font-mono">{p.mem_percent.toFixed(1)}%</td>
                           <td className="p-2.5 text-right font-mono">{p.threads ?? '-'}</td>
-                          <td className="p-2.5 text-right">
+                          <td className="p-2.5 text-right space-x-1 whitespace-nowrap">
+                            {blockedApps[p.name] ? (
+                              <span className="px-2 py-1 rounded bg-red-500/15 text-red-300 border border-red-500/40 inline-flex items-center gap-1 text-[11px]">
+                                <Ban className="w-3 h-3" /> Bloqueada
+                              </span>
+                            ) : (
+                              <button
+                                onClick={() => blockApp({ label: p.name, process_name: p.name, pid: p.pid })}
+                                disabled={appCtlBusy}
+                                title={`Bloquear permanentemente ${p.name} en Control de Apps y terminar su ejecución`}
+                                className="px-2 py-1 rounded bg-amber-900/40 hover:bg-amber-800/70 text-amber-300 inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <Ban className="w-3 h-3" /> Bloquear
+                              </button>
+                            )}
                             <button
                               onClick={() => onQuickAction({
                                 alertId: 'test',
@@ -1069,6 +1136,24 @@ export function EndpointManageModal({
                               <ShieldCheck className="w-3 h-3" /> Autorizar
                             </button>
                           ) : null}
+                          {blockedApps[app.name] ? (
+                            <span className="px-2 py-1 rounded bg-red-500/15 text-red-300 border border-red-500/40 inline-flex items-center gap-1 text-[11px]">
+                              <Ban className="w-3 h-3" /> Bloqueada
+                            </span>
+                          ) : (
+                            <button
+                              onClick={() => blockApp({
+                                label: app.name,
+                                app_name: app.name,
+                                install_location: app.install_location || '',
+                              })}
+                              disabled={appCtlBusy}
+                              title={`Bloquear el uso de "${app.name}" en Control de Apps (sin desinstalar)`}
+                              className="px-2 py-1 rounded bg-amber-900/40 hover:bg-amber-800/70 text-amber-300 inline-flex items-center gap-1 disabled:opacity-50"
+                            >
+                              <Ban className="w-3 h-3" /> Bloquear
+                            </button>
+                          )}
                           <button
                             onClick={() => runSoftwareOp('update', {
                               package_name: app.name,

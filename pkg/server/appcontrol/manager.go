@@ -138,7 +138,8 @@ func (m *Manager) ListEvents(hostID string, limit int) []common.AppControlEventP
 	return out
 }
 
-// Approve adds a hash, publisher, path, or process name to the global allowlist.
+// Approve adds a hash, publisher, path, or process name to the global allowlist
+// and removes any conflicting denylist entry for hashes or names.
 func (m *Manager) Approve(kind, value string) (common.AppControlPolicy, error) {
 	value = strings.TrimSpace(value)
 	if value == "" {
@@ -149,13 +150,30 @@ func (m *Manager) Approve(kind, value string) (common.AppControlPolicy, error) {
 	p := m.policy
 	switch strings.ToLower(strings.TrimSpace(kind)) {
 	case "sha256", "hash":
-		p.AllowedHashes = appendUniqueFold(p.AllowedHashes, strings.ToLower(value))
+		v := strings.ToLower(value)
+		p.AllowedHashes = appendUniqueFold(p.AllowedHashes, v)
+		p.BlockedHashes = removeFold(p.BlockedHashes, v)
+		for hostID, hp := range m.hostPolicies {
+			hp.BlockedHashes = removeFold(hp.BlockedHashes, v)
+			hp.AllowedHashes = appendUniqueFold(hp.AllowedHashes, v)
+			hp.Version++
+			hp.UpdatedAt = time.Now().Unix()
+			m.hostPolicies[hostID] = hp
+		}
 	case "publisher", "signer":
 		p.TrustedPublishers = appendUniqueFold(p.TrustedPublishers, value)
 	case "path":
 		p.AllowedPaths = appendUniqueFold(p.AllowedPaths, value)
 	case "name":
 		p.AllowedNames = appendUniqueFold(p.AllowedNames, value)
+		p.BlockedNames = removeFold(p.BlockedNames, value)
+		for hostID, hp := range m.hostPolicies {
+			hp.BlockedNames = removeFold(hp.BlockedNames, value)
+			hp.AllowedNames = appendUniqueFold(hp.AllowedNames, value)
+			hp.Version++
+			hp.UpdatedAt = time.Now().Unix()
+			m.hostPolicies[hostID] = hp
+		}
 	default:
 		return common.AppControlPolicy{}, errors.New("invalid approve kind (expected sha256, publisher, path, or name)")
 	}
@@ -190,7 +208,111 @@ func (m *Manager) Block(kind, value string) (common.AppControlPolicy, error) {
 	return p, nil
 }
 
-// ExportAudit builds a portable JSON learning document from events recorded in
+// BlockApp adds executable names and SHA-256 hashes to the denylist across the
+// global policy and every host override policy, removing matching entries from
+// AllowedNames, AllowedHashes, and BaselineEntries.
+func (m *Manager) BlockApp(names, hashes []string) (common.AppControlPolicy, int) {
+	normNames := make([]string, 0, len(names))
+	seenNames := make(map[string]bool)
+	for _, n := range names {
+		v := strings.ToLower(strings.TrimSpace(n))
+		if v == "" || seenNames[v] {
+			continue
+		}
+		seenNames[v] = true
+		normNames = append(normNames, v)
+	}
+	normHashes := make([]string, 0, len(hashes))
+	seenHashes := make(map[string]bool)
+	for _, h := range hashes {
+		v := strings.ToLower(strings.TrimSpace(h))
+		if v == "" || seenHashes[v] {
+			continue
+		}
+		seenHashes[v] = true
+		normHashes = append(normHashes, v)
+	}
+	if len(normNames) == 0 && len(normHashes) == 0 {
+		return m.GetPolicy(), 0
+	}
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	added := applyBlockAppToPolicy(&m.policy, normNames, normHashes, seenNames, seenHashes)
+	changed := added > 0
+	for hostID, hp := range m.hostPolicies {
+		if applyBlockAppToPolicy(&hp, normNames, normHashes, seenNames, seenHashes) > 0 {
+			m.hostPolicies[hostID] = hp
+			changed = true
+		}
+	}
+	if changed {
+		m.saveLocked()
+	}
+	return m.policy, added
+}
+
+func applyBlockAppToPolicy(p *common.AppControlPolicy, names, hashes []string, nameSet, hashSet map[string]bool) int {
+	added := 0
+	changed := false
+	for _, n := range names {
+		if !containsFold(p.BlockedNames, n) {
+			p.BlockedNames = append(p.BlockedNames, n)
+			added++
+			changed = true
+		}
+		if next := removeFold(p.AllowedNames, n); len(next) != len(p.AllowedNames) {
+			p.AllowedNames = next
+			changed = true
+		}
+	}
+	for _, h := range hashes {
+		if !containsFold(p.BlockedHashes, h) {
+			p.BlockedHashes = append(p.BlockedHashes, h)
+			added++
+			changed = true
+		}
+		if next := removeFold(p.AllowedHashes, h); len(next) != len(p.AllowedHashes) {
+			p.AllowedHashes = next
+			changed = true
+		}
+	}
+	if len(p.BaselineEntries) > 0 {
+		kept := make([]common.AppControlBaselineEntry, 0, len(p.BaselineEntries))
+		for _, e := range p.BaselineEntries {
+			base := strings.ToLower(filepath.Base(strings.ReplaceAll(strings.TrimSpace(e.Path), `\`, "/")))
+			sha := strings.ToLower(strings.TrimSpace(e.SHA256))
+			if (sha != "" && hashSet[sha]) || (base != "" && nameSet[base]) {
+				changed = true
+				continue
+			}
+			kept = append(kept, e)
+		}
+		if len(kept) != len(p.BaselineEntries) {
+			p.BaselineEntries = kept
+		}
+	}
+	if changed {
+		p.Version++
+		p.UpdatedAt = time.Now().Unix()
+	}
+	return added
+}
+
+func removeFold(list []string, target string) []string {
+	if len(list) == 0 {
+		return list
+	}
+	out := make([]string, 0, len(list))
+	for _, s := range list {
+		if strings.EqualFold(strings.TrimSpace(s), strings.TrimSpace(target)) {
+			continue
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
 // the last `hours` (default 24h), deduplicating apps and suggesting allowlist rules.
 func (m *Manager) ExportAudit(hours int, hostID string, now time.Time) common.AppControlAuditExport {
 	if hours <= 0 {
