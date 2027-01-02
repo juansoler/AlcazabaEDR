@@ -1,7 +1,6 @@
 package posture
 
 import (
-	"path/filepath"
 	"strings"
 
 	"sentinel/pkg/agent/trust"
@@ -14,14 +13,22 @@ func InferInstallDir(installLoc, displayIcon, uninstallStr string) string {
 		return dir
 	}
 	if exe := extractExePath(displayIcon); exe != "" {
-		if dir := cleanSafeInstallDir(filepath.Dir(exe)); dir != "" {
+		if dir := cleanSafeInstallDir(parentDirCross(exe)); dir != "" {
 			return dir
 		}
 	}
 	if exe := extractExePath(uninstallStr); exe != "" {
-		if dir := cleanSafeInstallDir(filepath.Dir(exe)); dir != "" {
+		if dir := cleanSafeInstallDir(parentDirCross(exe)); dir != "" {
 			return dir
 		}
+	}
+	return ""
+}
+
+func parentDirCross(p string) string {
+	p = strings.TrimRight(strings.TrimSpace(p), `\/`)
+	if idx := strings.LastIndexAny(p, `\/`); idx > 0 {
+		return p[:idx]
 	}
 	return ""
 }
