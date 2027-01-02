@@ -325,7 +325,7 @@ export function AppControlView({ agents = [] }: { agents?: Agent[] }) {
               Línea Base (&quot;Legitimizar&quot;) y Aprendizaje de Auditoría
             </h3>
             <p className="text-xs text-slate-400 mt-1">
-              Hashea todo lo instalado y en ejecución ahora mismo como legítimo, o exporta/aprende de los datos de auditoría de 24h. Cuando una app legitimizada se actualice legítimamente, su hash se refresca solo.
+              Combina automáticamente el inventario de <strong>Apps Instaladas</strong> (HKLM + apps por usuario HKU, dpkg/rpm/snap, /Applications), los procesos en ejecución y <code>Program Files</code>. Cuando una app legitimizada se actualice legítimamente, su hash se refresca solo.
             </p>
           </div>
           <span className="text-xs px-2.5 py-1 rounded-full bg-sky-500/20 text-sky-300 border border-sky-500/30 font-mono">

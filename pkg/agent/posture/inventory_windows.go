@@ -8,17 +8,37 @@ import (
 	"golang.org/x/sys/windows/registry"
 )
 
-// CollectInventory enumerates installed Windows applications from Uninstall registry keys.
+// CollectInventory enumerates installed Windows applications from HKLM,
+// HKCU, and HKU\<SID> Uninstall registry keys (so per-user apps are visible
+// even when sentinel-agent runs as LocalSystem).
 func CollectInventory() []PackageInfo {
-	roots := []struct {
+	type regRoot struct {
 		key   registry.Key
 		path  string
 		scope string
-	}{
+	}
+	roots := []regRoot{
 		{registry.LOCAL_MACHINE, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, "machine"},
 		{registry.LOCAL_MACHINE, `SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall`, "machine"},
 		{registry.CURRENT_USER, `SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`, "user"},
 	}
+	if usersKey, err := registry.OpenKey(registry.USERS, "", registry.READ); err == nil {
+		if sids, err := usersKey.ReadSubKeyNames(-1); err == nil {
+			for _, sid := range sids {
+				if sid == ".DEFAULT" || strings.HasSuffix(sid, "_Classes") ||
+					sid == "S-1-5-18" || sid == "S-1-5-19" || sid == "S-1-5-20" {
+					continue
+				}
+				roots = append(roots, regRoot{
+					key:   registry.USERS,
+					path:  sid + `\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`,
+					scope: "user",
+				})
+			}
+		}
+		usersKey.Close()
+	}
+
 	seen := make(map[string]bool)
 	var pkgs []PackageInfo
 
@@ -50,6 +70,7 @@ func CollectInventory() []PackageInfo {
 			publisher, _, _ := sk.GetStringValue("Publisher")
 			installDate, _, _ := sk.GetStringValue("InstallDate")
 			installLoc, _, _ := sk.GetStringValue("InstallLocation")
+			displayIcon, _, _ := sk.GetStringValue("DisplayIcon")
 			uninst, _, _ := sk.GetStringValue("UninstallString")
 			quietUninst, _, _ := sk.GetStringValue("QuietUninstallString")
 			estSize, _, sizeErr := sk.GetIntegerValue("EstimatedSize")
@@ -75,6 +96,8 @@ func CollectInventory() []PackageInfo {
 				sizeKB = int64(estSize)
 			}
 
+			resolvedDir := InferInstallDir(installLoc, displayIcon, uninst)
+
 			pkgs = append(pkgs, PackageInfo{
 				Name:                 name,
 				Version:              ver,
@@ -82,7 +105,7 @@ func CollectInventory() []PackageInfo {
 				Source:               "registry",
 				Publisher:            strings.TrimSpace(publisher),
 				InstallDate:          strings.TrimSpace(installDate),
-				InstallLocation:      strings.TrimSpace(installLoc),
+				InstallLocation:      resolvedDir,
 				UninstallString:      strings.TrimSpace(uninst),
 				QuietUninstallString: strings.TrimSpace(quietUninst),
 				ProductCode:          productCode,

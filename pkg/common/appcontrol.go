@@ -127,13 +127,16 @@ type AppControlBaselineEntry struct {
 // AppControlBaselineReport is returned by an endpoint after capturing a
 // golden baseline of running processes and installed executables.
 type AppControlBaselineReport struct {
-	HostID            string                    `json:"host_id"`
-	OS                string                    `json:"os"`
-	CapturedAt        int64                     `json:"captured_at"`
-	TotalRunning      int                       `json:"total_running"`
-	TotalInstalled    int                       `json:"total_installed"`
-	TotalUniqueHashes int                       `json:"total_unique_hashes"`
-	Entries           []AppControlBaselineEntry `json:"entries"`
+	HostID              string                    `json:"host_id"`
+	OS                  string                    `json:"os"`
+	CapturedAt          int64                     `json:"captured_at"`
+	TotalRunning        int                       `json:"total_running"`
+	TotalInstalled      int                       `json:"total_installed"`
+	TotalUniqueHashes   int                       `json:"total_unique_hashes"`
+	InventoryAppsCount  int                       `json:"inventory_apps_count,omitempty"`
+	InventoryDirs       []string                  `json:"inventory_dirs,omitempty"`
+	InventoryPublishers []string                  `json:"inventory_publishers,omitempty"`
+	Entries             []AppControlBaselineEntry `json:"entries"`
 }
 
 // AuditLearnedApp summarizes a unique executable observed during an audit window.

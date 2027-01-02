@@ -13,6 +13,7 @@ import (
 
 	"sentinel/pkg/agent/appcontrol"
 	"sentinel/pkg/agent/collectors"
+	"sentinel/pkg/agent/posture"
 	"sentinel/pkg/common"
 	pb "sentinel/pkg/common"
 )
@@ -119,14 +120,24 @@ func captureAndApplyLocalBaseline(extraDirs []string) actionResult {
 			}
 		}
 	}
-	report := appcontrol.CaptureBaseline(globalState.HostID(), runtime.GOOS, running, extraDirs, 2500, resolveAppControlSig)
+	inv := posture.CollectInventory()
+	invDirs := posture.CollectInventoryInstallDirs(inv)
+	invPubs := posture.CollectInventoryPublishers(inv)
+	allDirs := make([]string, 0, len(extraDirs)+len(invDirs))
+	allDirs = append(allDirs, extraDirs...)
+	allDirs = append(allDirs, invDirs...)
+
+	report := appcontrol.CaptureBaseline(globalState.HostID(), runtime.GOOS, running, allDirs, 3000, resolveAppControlSig)
+	report.InventoryAppsCount = len(inv)
+	report.InventoryDirs = invDirs
+	report.InventoryPublishers = invPubs
 	eng.MergeBaseline(report.Entries)
 	raw, err := json.Marshal(report)
 	if err != nil {
 		return actionFail("baseline encode failed: %v", err)
 	}
-	log.Printf("appcontrol: baseline captured running=%d installed=%d unique_hashes=%d",
-		report.TotalRunning, report.TotalInstalled, report.TotalUniqueHashes)
+	log.Printf("appcontrol: baseline captured inventory=%d dirs=%d running=%d installed=%d unique_hashes=%d",
+		report.InventoryAppsCount, len(invDirs), report.TotalRunning, report.TotalInstalled, report.TotalUniqueHashes)
 	return actionResult{Success: true, Message: string(raw)}
 }
 

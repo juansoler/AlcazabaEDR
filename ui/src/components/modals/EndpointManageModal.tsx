@@ -62,6 +62,49 @@ export function EndpointManageModal({
     output?: string;
   } | null>(null);
   const [adhocPkg, setAdhocPkg] = useState({ name: '', pkgId: '', provider: 'auto', version: '' });
+  const [appCtlBusy, setAppCtlBusy] = useState(false);
+  const [appCtlMsg, setAppCtlMsg] = useState<string | null>(null);
+  const [approvedApps, setApprovedApps] = useState<Record<string, boolean>>({});
+
+  const legitimizeHostApps = async () => {
+    setAppCtlBusy(true);
+    setAppCtlMsg(null);
+    try {
+      const r = await apiFetch(`/appcontrol/hosts/${encodeURIComponent(agent.hostId)}/baseline`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      const d = await r.json().catch(() => ({}));
+      if (r.ok) {
+        const invCount = d.report?.inventory_apps_count ?? apps.length;
+        setAppCtlMsg(`Línea base actualizada: ${invCount} apps del inventario analizadas, ${d.added_hashes ?? 0} hashes nuevos legitimados.`);
+      } else {
+        setAppCtlMsg(`Error: ${d.error || 'No se pudo legitimizar este equipo'}`);
+      }
+    } finally {
+      setAppCtlBusy(false);
+    }
+  };
+
+  const approveSingleApp = async (app: InstalledApp) => {
+    const usePath = Boolean(app.install_location && app.install_location.trim().length > 3);
+    const kind = usePath ? 'path' : 'publisher';
+    const value = usePath ? app.install_location!.trim() : (app.publisher || '').trim();
+    if (!value || value === '-') return;
+    const r = await apiFetch('/appcontrol/approve', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ kind, value }),
+    });
+    if (r.ok) {
+      setApprovedApps(prev => ({ ...prev, [app.name]: true }));
+      setAppCtlMsg(`Autorizada "${app.name}" por ${kind === 'path' ? 'ruta' : 'editor'}: ${value}`);
+    } else {
+      const d = await r.json().catch(() => ({}));
+      setAppCtlMsg(`Error autorizando "${app.name}": ${d.error || 'rechazado'}`);
+    }
+  };
 
   // Services
   const [services, setServices] = useState<ServiceInfo[]>([]);
@@ -757,6 +800,15 @@ export function EndpointManageModal({
                     Comprobar CVEs (OSV.dev)
                   </label>
                   <button
+                    onClick={legitimizeHostApps}
+                    disabled={appCtlBusy || loading}
+                    title="Hashea el inventario de Apps Instaladas y los procesos en ejecución para autorizarlos en Control de Apps"
+                    className="px-3 py-2 rounded-lg text-xs font-medium bg-sky-600 hover:bg-sky-500 text-white flex items-center gap-1.5 disabled:opacity-50"
+                  >
+                    <ShieldCheck className={`w-3.5 h-3.5 ${appCtlBusy ? 'animate-spin' : ''}`} />
+                    {appCtlBusy ? 'Legitimizando...' : 'Legitimizar Apps'}
+                  </button>
+                  <button
                     onClick={() => fetchInventory(checkCVEs)}
                     disabled={loading}
                     className="px-3 py-2 rounded-lg text-xs font-medium bg-emerald-600 hover:bg-emerald-700 text-white flex items-center gap-1.5"
@@ -766,6 +818,15 @@ export function EndpointManageModal({
                   </button>
                 </div>
               </div>
+
+              {appCtlMsg && (
+                <div className="bg-sky-950/40 border border-sky-700/60 text-sky-200 rounded-xl p-3 text-xs flex items-center justify-between gap-2">
+                  <span>{appCtlMsg}</span>
+                  <button onClick={() => setAppCtlMsg(null)} className="opacity-70 hover:opacity-100">
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
 
               {inventoryError && (
                 <div className="bg-red-950/40 border border-red-700/60 text-red-200 rounded-xl p-3.5 text-xs flex items-center gap-2">
@@ -993,6 +1054,19 @@ export function EndpointManageModal({
                               className="px-2 py-1 rounded bg-emerald-900/40 hover:bg-emerald-800/70 text-emerald-300 inline-flex items-center gap-1 disabled:opacity-50"
                             >
                               <ShieldCheck className="w-3 h-3" /> Blindar
+                            </button>
+                          ) : null}
+                          {approvedApps[app.name] ? (
+                            <span className="px-2 py-1 rounded bg-sky-500/15 text-sky-300 border border-sky-500/40 inline-flex items-center gap-1 text-[11px]">
+                              <CheckCircle2 className="w-3 h-3" /> Autorizada
+                            </span>
+                          ) : (app.install_location || (app.publisher && app.publisher !== '-' && !app.publisher.startsWith('http'))) ? (
+                            <button
+                              onClick={() => approveSingleApp(app)}
+                              title={app.install_location ? `Autorizar ruta: ${app.install_location}` : `Autorizar editor: ${app.publisher}`}
+                              className="px-2 py-1 rounded bg-sky-900/40 hover:bg-sky-800/70 text-sky-300 inline-flex items-center gap-1"
+                            >
+                              <ShieldCheck className="w-3 h-3" /> Autorizar
                             </button>
                           ) : null}
                           <button
