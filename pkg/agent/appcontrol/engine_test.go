@@ -146,6 +146,9 @@ func TestEngine_StrictAllowlistAllowsLinuxSystemAndContainers(t *testing.T) {
 		{PID: 15, ProcessName: "watchtower", FilePath: "/watchtower", CommandLine: "/watchtower --health-check", IsContainer: true, OS: "linux"},
 		{PID: 16, ProcessName: "valkey-cli", FilePath: "/usr/local/bin/valkey-cli", CommandLine: "redis-cli ping", IsContainer: true, OS: "linux"},
 		{PID: 17, ProcessName: "pickup", FilePath: "/usr/lib/postfix/sbin/pickup", CommandLine: "pickup -l -t unix -u -c", OS: "linux"},
+		// Real-world v2.1.1 audit export cases: full path parent_name & Debian dracut-install
+		{PID: 18, ProcessName: "watchtower", FilePath: "/watchtower", ParentName: "/usr/bin/containerd-shim-runc-v2", CommandLine: "/watchtower --health-check", OS: "linux"},
+		{PID: 19, ProcessName: "dracut-install", FilePath: "/usr/lib/dracut/dracut-install", OS: "linux"},
 	}
 	for _, cand := range allowed {
 		dec := eng.Evaluate(cand)

@@ -97,3 +97,26 @@ func TestManager_ExportLearnBaselineAndHashUpdate(t *testing.T) {
 		t.Fatalf("expected new_sha in AllowedHashes: %+v", updatedPolicy.AllowedHashes)
 	}
 }
+
+func TestManager_RejectsCAsAndEphemeralBuildPaths(t *testing.T) {
+	m := NewManager(t.TempDir())
+	now := m.GetPolicyTimeForTest().Unix()
+	m.RecordEvent(common.AppControlEventPayload{
+		EventID: "ca1", HostID: "WS-1", Action: "blocked", Category: "portable",
+		ProcessName: "tcmd.exe", FilePath: `C:\Users\Admin\Downloads\tcmd.exe`,
+		SHA256: "sha_tcmd", SignedValid: true, Signer: "Sectigo Public Code Signing CA E36", Timestamp: now,
+	})
+	m.RecordEvent(common.AppControlEventPayload{
+		EventID: "tmp1", HostID: "WS-1", Action: "blocked", Category: "portable",
+		ProcessName: "agent.test.exe", FilePath: `C:\Users\Admin\AppData\Local\Temp\go-build123\b001\agent.test.exe`,
+		Timestamp: now,
+	})
+
+	exp := m.ExportAudit(24, "", m.GetPolicyTimeForTest())
+	if len(exp.SuggestedPublishers) != 0 {
+		t.Fatalf("expected CA signer rejected from SuggestedPublishers, got %v", exp.SuggestedPublishers)
+	}
+	if len(exp.SuggestedPaths) != 0 {
+		t.Fatalf("expected ephemeral go-build path rejected from SuggestedPaths, got %v", exp.SuggestedPaths)
+	}
+}

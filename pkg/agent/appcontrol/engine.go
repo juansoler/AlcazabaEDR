@@ -486,8 +486,8 @@ func detectInstaller(cand ProcessCandidate, trustedPub bool) (string, bool) {
 		}
 	}
 
-	// Standalone installer executables (unless explicitly trusted publisher).
-	if !trustedPub {
+	// Standalone installer executables (unless explicitly trusted publisher or core OS dir).
+	if !trustedPub && !isCoreSystemDir(pathLower) {
 		base := strings.TrimSuffix(nameLower, ".exe")
 		if strings.HasPrefix(base, "setup") || strings.HasSuffix(base, "_setup") || strings.HasSuffix(base, "-setup") ||
 			strings.Contains(base, "installer") || strings.Contains(base, "_install") || strings.Contains(base, "-install") {
@@ -550,9 +550,26 @@ func ParseLinuxCgroupIsContainer(content string) bool {
 	return false
 }
 
+func isCoreSystemDir(pathNorm string) bool {
+	for _, prefix := range []string{
+		"c:/windows/system32/", "c:/windows/syswow64/", "c:/windows/winsxs/",
+		"/bin/", "/sbin/", "/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/libexec/",
+		"/lib/", "/lib64/", "/system/",
+	} {
+		if strings.HasPrefix(pathNorm, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
 func isContainerRuntimeOrPath(nameLower, parentLower, pathNorm string) bool {
+	parentBase := baseNameCross(parentLower)
+	if strings.Contains(parentLower, "containerd-shim") {
+		return true
+	}
 	for _, rt := range []string{"runc", "crun", "containerd", "docker", "podman", "conmon", "lxc-"} {
-		if strings.HasPrefix(nameLower, rt) || strings.HasPrefix(parentLower, rt) {
+		if strings.HasPrefix(nameLower, rt) || strings.HasPrefix(parentBase, rt) {
 			return true
 		}
 	}
@@ -562,6 +579,14 @@ func isContainerRuntimeOrPath(nameLower, parentLower, pathNorm string) bool {
 		}
 	}
 	return false
+}
+
+func baseNameCross(p string) string {
+	p = strings.ReplaceAll(p, `\`, "/")
+	if idx := strings.LastIndex(p, "/"); idx >= 0 && idx+1 < len(p) {
+		return p[idx+1:]
+	}
+	return p
 }
 
 func isLinuxCandidate(cand ProcessCandidate, pathNorm string) bool {

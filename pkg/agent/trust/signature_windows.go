@@ -4,6 +4,7 @@ package trust
 
 import (
 	"crypto/sha1"
+	"crypto/x509"
 	"encoding/hex"
 	"fmt"
 	"os"
@@ -300,6 +301,10 @@ func readEmbeddedSignerInfo(filePath string) (publisher, issuer, thumbprint stri
 		defer procCryptMsgClose.Call(msg)
 	}
 
+	var parsedCerts []*x509.Certificate
+	var rawByCert = make(map[*x509.Certificate][]byte)
+	var fallbackPublisher, fallbackIssuer, fallbackThumb string
+
 	var prev *windows.CertContext
 	for {
 		ctx, err := windows.CertEnumCertificatesInStore(store, prev)
@@ -309,21 +314,41 @@ func readEmbeddedSignerInfo(filePath string) (publisher, issuer, thumbprint stri
 		prev = ctx
 		subj := certGetNameString(ctx, 0)
 		iss := certGetNameString(ctx, certNameIssuerFlag)
-		if subj == "" {
-			continue
+		var rawCopy []byte
+		if ctx.EncodedCert != nil && ctx.Length > 0 {
+			raw := unsafe.Slice(ctx.EncodedCert, ctx.Length)
+			rawCopy = make([]byte, len(raw))
+			copy(rawCopy, raw)
+			if parsed, pErr := x509.ParseCertificate(rawCopy); pErr == nil {
+				parsedCerts = append(parsedCerts, parsed)
+				rawByCert[parsed] = rawCopy
+			}
 		}
-		// Skip CA intermediates when a leaf publisher cert is present
-		if publisher == "" || (!strings.Contains(strings.ToLower(subj), "authority") && !strings.Contains(strings.ToLower(subj), "root")) {
-			publisher = subj
-			issuer = iss
-			if ctx.EncodedCert != nil && ctx.Length > 0 {
-				raw := unsafe.Slice(ctx.EncodedCert, ctx.Length)
-				sum := sha1.Sum(raw)
-				thumbprint = strings.ToUpper(hex.EncodeToString(sum[:]))
+		if subj != "" && !IsCertificateAuthorityName(subj) && fallbackPublisher == "" {
+			fallbackPublisher = subj
+			fallbackIssuer = iss
+			if len(rawCopy) > 0 {
+				sum := sha1.Sum(rawCopy)
+				fallbackThumb = strings.ToUpper(hex.EncodeToString(sum[:]))
 			}
 		}
 	}
-	return publisher, issuer, thumbprint
+
+	if leaf := SelectLeafCodeSigningCert(parsedCerts); leaf != nil {
+		publisher = leaf.Subject.CommonName
+		if publisher == "" && len(leaf.Subject.Organization) > 0 {
+			publisher = leaf.Subject.Organization[0]
+		}
+		issuer = leaf.Issuer.CommonName
+		if raw := rawByCert[leaf]; len(raw) > 0 {
+			sum := sha1.Sum(raw)
+			thumbprint = strings.ToUpper(hex.EncodeToString(sum[:]))
+		}
+		if publisher != "" {
+			return publisher, issuer, thumbprint
+		}
+	}
+	return fallbackPublisher, fallbackIssuer, fallbackThumb
 }
 
 func certGetNameString(ctx *windows.CertContext, flags uint32) string {

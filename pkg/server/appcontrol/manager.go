@@ -10,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"sentinel/pkg/agent/trust"
 	"sentinel/pkg/common"
 )
 
@@ -230,8 +231,9 @@ func (m *Manager) ExportAudit(hours int, hostID string, now time.Time) common.Ap
 		}
 		a, ok := byKey[key]
 		if !ok {
+			validPublisher := ev.SignedValid && strings.TrimSpace(ev.Signer) != "" && !trust.IsCertificateAuthorityName(ev.Signer)
 			recRule := "hash"
-			if ev.SignedValid && strings.TrimSpace(ev.Signer) != "" {
+			if validPublisher {
 				recRule = "publisher"
 			} else if sha == "" && ev.FilePath != "" {
 				recRule = "path"
@@ -265,10 +267,10 @@ func (m *Manager) ExportAudit(hours int, hostID string, now time.Time) common.Ap
 		if sha != "" {
 			hashSet[sha] = true
 		}
-		if ev.SignedValid && strings.TrimSpace(ev.Signer) != "" {
+		if ev.SignedValid && strings.TrimSpace(ev.Signer) != "" && !trust.IsCertificateAuthorityName(ev.Signer) {
 			pubSet[strings.TrimSpace(ev.Signer)] = true
 		}
-		if ev.FilePath != "" && sha == "" {
+		if ev.FilePath != "" && sha == "" && !isEphemeralBuildPath(ev.FilePath) {
 			pathSet[ev.FilePath] = true
 		}
 	}
@@ -320,6 +322,9 @@ func (m *Manager) ApplyLearned(exp common.AppControlAuditExport, approveHashes, 
 	}
 	if approvePublishers {
 		for _, pub := range exp.SuggestedPublishers {
+			if trust.IsCertificateAuthorityName(pub) {
+				continue
+			}
 			if !containsFold(p.TrustedPublishers, pub) {
 				p.TrustedPublishers = append(p.TrustedPublishers, strings.TrimSpace(pub))
 				added++
@@ -328,6 +333,9 @@ func (m *Manager) ApplyLearned(exp common.AppControlAuditExport, approveHashes, 
 	}
 	if approvePaths {
 		for _, pt := range exp.SuggestedPaths {
+			if isEphemeralBuildPath(pt) {
+				continue
+			}
 			if !containsFold(p.AllowedPaths, pt) {
 				p.AllowedPaths = append(p.AllowedPaths, strings.TrimSpace(pt))
 				added++
@@ -429,6 +437,11 @@ func (m *Manager) ApplyHashUpdate(hostID, filePath, oldSHA, newSHA, signer strin
 		m.saveLocked()
 	}
 	return p, changed
+}
+
+func isEphemeralBuildPath(p string) bool {
+	lower := strings.ToLower(strings.ReplaceAll(p, `\`, "/"))
+	return strings.Contains(lower, "/go-build") || strings.Contains(lower, "/appdata/local/temp/") || strings.HasPrefix(lower, "/tmp/")
 }
 
 func containsFold(list []string, target string) bool {
