@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"sentinel/pkg/common"
 )
@@ -70,5 +71,77 @@ func TestBaseline_CaptureAutoRefreshAndTamperBlock(t *testing.T) {
 	evs := eng.RefreshModifiedBaselinePaths("WKSTN-01", resolver)
 	if len(evs) != 1 || evs[0].Action != "hash_updated" || evs[0].SHA256 != "sha_v3_333" {
 		t.Fatalf("expected RefreshModifiedBaselinePaths event for sha_v3_333, got %+v", evs)
+	}
+}
+
+func TestCapturePostInstallDelta_CapturesNewDirWithOldMtimeAndNewSubdir(t *testing.T) {
+	root := t.TempDir()
+	existingDir := filepath.Join(root, "existing")
+	newAppDir := filepath.Join(root, "newapp")
+	newSubdir := filepath.Join(existingDir, "fresh-subdir")
+	if err := os.MkdirAll(existingDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(newAppDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(newSubdir, 0755); err != nil {
+		t.Fatal(err)
+	}
+
+	startedAt := time.Now()
+	oldMtime := startedAt.Add(-365 * 24 * time.Hour)
+
+	// Old executable inside existing watched dir (should NOT be recaptured).
+	oldExe := filepath.Join(existingDir, "old.exe")
+	if err := os.WriteFile(oldExe, []byte("old"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(oldExe, oldMtime, oldMtime)
+	_ = os.Chtimes(existingDir, oldMtime, oldMtime)
+
+	// Brand-new app dir with an executable whose build mtime is 1 year old (MSI behavior).
+	newAppExe := filepath.Join(newAppDir, "mesh.exe")
+	if err := os.WriteFile(newAppExe, []byte("mesh-v1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(newAppExe, oldMtime, oldMtime)
+
+	// Newly created subdir inside existing watched dir with an old-mtime executable.
+	subdirExe := filepath.Join(newSubdir, "helper.exe")
+	if err := os.WriteFile(subdirExe, []byte("helper-v1"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.Chtimes(subdirExe, oldMtime, oldMtime)
+
+	resolver := func(path string) (string, bool, string) {
+		switch filepath.Base(path) {
+		case "mesh.exe":
+			return "sha_mesh_001", false, ""
+		case "helper.exe":
+			return "sha_helper_001", false, ""
+		default:
+			return "sha_old_000", false, ""
+		}
+	}
+
+	entries := CapturePostInstallDeltaDirs("WKSTN-01", "windows", []string{existingDir}, []string{existingDir, newAppDir}, []string{existingDir, newAppDir}, startedAt, 100, resolver)
+	if len(entries) != 2 {
+		t.Fatalf("expected 2 delta entries (mesh.exe + helper.exe), got %d: %+v", len(entries), entries)
+	}
+
+	eng := NewEngine(filepath.Join(root, "state"), 9999)
+	p := common.DefaultAppControlPolicy()
+	p.Mode = common.AppControlModeStrictAllowlist
+	if err := eng.SetPolicy(p); err != nil {
+		t.Fatal(err)
+	}
+	eng.MergeBaseline(entries)
+
+	dec := eng.Evaluate(ProcessCandidate{
+		PID: 42, ProcessName: "mesh.exe", FilePath: newAppExe, SHA256: "sha_mesh_001",
+	})
+	if !dec.Allowed {
+		t.Fatalf("expected newly installed mesh.exe allowed in strict_allowlist after delta merge, got %+v", dec)
 	}
 }

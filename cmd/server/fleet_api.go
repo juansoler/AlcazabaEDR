@@ -39,6 +39,7 @@ type FleetServer struct {
 	manager        *fleet.Manager
 	server         *Server
 	responseServer *ResponseServer
+	appControl     *AppControlServer
 	wsHub          *WebSocketHub
 	apiKey         string
 
@@ -63,6 +64,36 @@ func NewFleetServer(manager *fleet.Manager, server *Server, responseServer *Resp
 		applyWaitTimeout: 20 * time.Second,
 		policyAlertSeen:  make(map[string]time.Time),
 	}
+}
+
+// SetAppControl links the Application Control server so catalog uploads and
+// software deployments are automatically pre-authorized before reaching agents.
+func (fs *FleetServer) SetAppControl(ac *AppControlServer) {
+	if fs == nil {
+		return
+	}
+	fs.appControl = ac
+}
+
+// PreauthorizeExistingCatalog ensures every custom installer already stored in
+// the software catalog has its SHA-256 pre-authorized in Application Control.
+func (fs *FleetServer) PreauthorizeExistingCatalog() int {
+	if fs == nil || fs.manager == nil || fs.appControl == nil {
+		return 0
+	}
+	added := 0
+	for _, pkg := range fs.manager.ListPackages() {
+		if strings.TrimSpace(pkg.SHA256) == "" {
+			continue
+		}
+		if wasAdded, _ := fs.appControl.PreauthorizeInstaller(pkg.SHA256, nil, false); wasAdded {
+			added++
+		}
+	}
+	if added > 0 {
+		log.Printf("APPCONTROL: pre-authorized %d existing catalog installer(s)", added)
+	}
+	return added
 }
 
 func (fs *FleetServer) SetupRoutes(api *gin.RouterGroup) {
@@ -231,7 +262,13 @@ func (fs *FleetServer) UploadPackage(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
 		return
 	}
-	c.JSON(http.StatusCreated, gin.H{"package": pkg})
+	preauth := false
+	if fs.appControl != nil && strings.TrimSpace(pkg.SHA256) != "" {
+		_, synced := fs.appControl.PreauthorizeInstaller(pkg.SHA256, nil, true)
+		preauth = true
+		log.Printf("APPCONTROL: pre-authorized uploaded installer %s (sha256=%s, synced=%d)", pkg.FileName, pkg.SHA256, synced)
+	}
+	c.JSON(http.StatusCreated, gin.H{"package": pkg, "appcontrol_preauthorized": preauth})
 }
 
 func (fs *FleetServer) DownloadPackage(c *gin.Context) {
@@ -693,6 +730,10 @@ func (fs *FleetServer) executeJobCreation(c *gin.Context, req jobCreateRequest) 
 		return
 	}
 
+	if (sw.Operation == "install" || sw.Operation == "update") && fs.appControl != nil && strings.TrimSpace(sw.SHA256) != "" {
+		fs.appControl.PreauthorizeInstaller(sw.SHA256, nil, false)
+	}
+
 	serverURL := deriveServerURL(c)
 	for _, hostID := range targets {
 		fs.dispatchJobTarget(job, hostID, sw, serverURL)
@@ -701,8 +742,9 @@ func (fs *FleetServer) executeJobCreation(c *gin.Context, req jobCreateRequest) 
 	latest, _ := fs.manager.GetJob(job.ID)
 	fs.broadcastJobUpdate(latest)
 	c.JSON(http.StatusOK, gin.H{
-		"status": latest.Status,
-		"job":    latest,
+		"status":                   latest.Status,
+		"job":                      latest,
+		"appcontrol_preauthorized": fs.appControl != nil && (sw.Operation == "install" || sw.Operation == "update"),
 	})
 }
 
@@ -750,6 +792,10 @@ func (fs *FleetServer) dispatchJobTarget(job fleet.DeploymentJob, hostID string,
 	}
 	if _, online := fs.server.streamManager.GetStream(hostID); !online {
 		return // Remains "queued" until agent reconnects
+	}
+
+	if (job.Operation == "install" || job.Operation == "update") && fs.appControl != nil {
+		fs.appControl.PreauthorizeInstaller(sw.SHA256, []string{hostID}, false)
 	}
 
 	actionType := "software_" + job.Operation

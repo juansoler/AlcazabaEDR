@@ -65,17 +65,91 @@ func getAppControlEngine() *appcontrol.Engine {
 	return appControlEng
 }
 
-func beginAuthorizedAppControlInstall() {
-	if eng := getAppControlEngine(); eng != nil {
-		eng.BeginAuthorizedInstall()
-	}
+type appControlInstallSnapshot struct {
+	startedAt  time.Time
+	beforeDirs []string
+	captureNew bool
 }
 
-func endAuthorizedAppControlInstall() {
-	if eng := getAppControlEngine(); eng != nil {
-		eng.EndAuthorizedInstall()
-		go refreshBaselineAfterAuthorizedUpdate()
+func beginAuthorizedAppControlInstall(captureNew bool) appControlInstallSnapshot {
+	snap := appControlInstallSnapshot{
+		startedAt:  time.Now(),
+		captureNew: captureNew,
 	}
+	eng := getAppControlEngine()
+	if eng == nil {
+		return snap
+	}
+	eng.BeginAuthorizedInstall()
+	if captureNew && eng.GetPolicy().Mode != common.AppControlModeOff {
+		snap.beforeDirs = posture.CollectInventoryInstallDirs(posture.CollectInventory())
+	}
+	return snap
+}
+
+func endAuthorizedAppControlInstall(snap appControlInstallSnapshot) {
+	eng := getAppControlEngine()
+	if eng == nil {
+		return
+	}
+	defer eng.EndAuthorizedInstall()
+	if eng.GetPolicy().Mode == common.AppControlModeOff {
+		return
+	}
+	if snap.captureNew {
+		capturePostInstallAppControlDelta(eng, snap)
+	}
+	refreshBaselineAfterAuthorizedUpdate()
+}
+
+func capturePostInstallAppControlDelta(eng *appcontrol.Engine, snap appControlInstallSnapshot) {
+	afterDirs := posture.CollectInventoryInstallDirs(posture.CollectInventory())
+	candidates := appcontrol.CapturePostInstallDelta(
+		globalState.HostID(),
+		runtime.GOOS,
+		snap.beforeDirs,
+		afterDirs,
+		snap.startedAt,
+		500,
+		resolveAppControlSig,
+	)
+	if len(candidates) == 0 {
+		return
+	}
+	existing := make(map[string]string)
+	for _, e := range eng.GetPolicy().BaselineEntries {
+		existing[e.Path] = e.SHA256
+	}
+	var changed []common.AppControlBaselineEntry
+	for _, entry := range candidates {
+		if prevSHA, ok := existing[entry.Path]; !ok || prevSHA != entry.SHA256 {
+			changed = append(changed, entry)
+		}
+	}
+	if len(changed) == 0 {
+		return
+	}
+	eng.MergeBaseline(changed)
+	mode := eng.GetPolicy().Mode
+	now := time.Now().Unix()
+	for _, entry := range changed {
+		emitAppControlEvent(common.AppControlEventPayload{
+			EventID:     eventID("appctl"),
+			HostID:      globalState.HostID(),
+			Action:      "hash_updated",
+			Category:    "managed_deploy",
+			Reason:      "ejecutable legitimizado automáticamente tras despliegue autorizado por Sentinel",
+			ProcessName: entry.Name,
+			FilePath:    entry.Path,
+			SHA256:      entry.SHA256,
+			OldSHA256:   existing[entry.Path],
+			SignedValid: entry.SignedValid,
+			Signer:      entry.Signer,
+			PolicyMode:  mode,
+			Timestamp:   now,
+		})
+	}
+	log.Printf("appcontrol: post-install delta legitimized %d new/updated executable(s)", len(changed))
 }
 
 func resolveAppControlSig(path string) (string, bool, string) {

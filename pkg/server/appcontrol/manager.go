@@ -391,28 +391,145 @@ func (m *Manager) MergeBaselineReport(report common.AppControlBaselineReport) (c
 	return p, added
 }
 
+// PreauthorizeHash adds a catalog/installer SHA-256 to the global policy and
+// every host override policy, removing it from BlockedHashes if present.
+// Returns the updated global policy and whether any policy was modified.
+func (m *Manager) PreauthorizeHash(sha256 string) (common.AppControlPolicy, bool) {
+	sha := strings.ToLower(strings.TrimSpace(sha256))
+	if sha == "" {
+		return m.GetPolicy(), false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	changed := ensureHashAllowed(&m.policy, sha)
+	for hostID, hp := range m.hostPolicies {
+		if ensureHashAllowed(&hp, sha) {
+			m.hostPolicies[hostID] = hp
+			changed = true
+		}
+	}
+	if changed {
+		m.saveLocked()
+	}
+	return m.policy, changed
+}
+
+func ensureHashAllowed(p *common.AppControlPolicy, sha string) bool {
+	changed := false
+	if len(p.BlockedHashes) > 0 {
+		filtered := p.BlockedHashes[:0]
+		removed := false
+		for _, h := range p.BlockedHashes {
+			if strings.EqualFold(strings.TrimSpace(h), sha) {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, h)
+		}
+		if removed {
+			p.BlockedHashes = append([]string(nil), filtered...)
+			changed = true
+		}
+	}
+	if !containsFold(p.AllowedHashes, sha) {
+		p.AllowedHashes = append(p.AllowedHashes, sha)
+		changed = true
+	}
+	if changed {
+		p.Version++
+		p.UpdatedAt = time.Now().Unix()
+	}
+	return changed
+}
+
 // ApplyHashUpdate replaces oldSHA with newSHA when a legitimized app updates legitimately.
 func (m *Manager) ApplyHashUpdate(hostID, filePath, oldSHA, newSHA, signer string) (common.AppControlPolicy, bool) {
+	return m.UpsertHashUpdate(hostID, filePath, filepath.Base(filePath), oldSHA, newSHA, signer, signer != "", "baseline_update")
+}
+
+// UpsertHashUpdate updates an existing baseline entry or inserts a new one
+// (for example after a managed Fleet deployment) and allows newSHA in both
+// the global policy and any host override policy for hostID.
+func (m *Manager) UpsertHashUpdate(hostID, filePath, processName, oldSHA, newSHA, signer string, signedValid bool, source string) (common.AppControlPolicy, bool) {
 	newSHA = strings.ToLower(strings.TrimSpace(newSHA))
 	if newSHA == "" {
 		return m.GetPolicy(), false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p := m.policy
-	changed := false
-
-	normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), `\`, "/"))
-	for i := range p.BaselineEntries {
-		if strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.BaselineEntries[i].Path), `\`, "/")) == normPath {
-			if !strings.EqualFold(p.BaselineEntries[i].SHA256, newSHA) {
-				p.BaselineEntries[i].SHA256 = newSHA
-				if signer != "" {
-					p.BaselineEntries[i].Signer = signer
-				}
-				p.BaselineEntries[i].UpdatedAt = time.Now().Unix()
+	changed := applyHashUpdateToPolicy(&m.policy, hostID, filePath, processName, oldSHA, newSHA, signer, signedValid, source)
+	if hostID != "" {
+		if hp, ok := m.hostPolicies[strings.TrimSpace(hostID)]; ok {
+			if applyHashUpdateToPolicy(&hp, hostID, filePath, processName, oldSHA, newSHA, signer, signedValid, source) {
+				m.hostPolicies[strings.TrimSpace(hostID)] = hp
 				changed = true
 			}
+		}
+	}
+	if changed {
+		m.saveLocked()
+	}
+	return m.policy, changed
+}
+
+func applyHashUpdateToPolicy(p *common.AppControlPolicy, hostID, filePath, processName, oldSHA, newSHA, signer string, signedValid bool, source string) bool {
+	changed := false
+	now := time.Now().Unix()
+	if strings.TrimSpace(filePath) != "" {
+		normPath := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(filePath), `\`, "/"))
+		found := false
+		for i := range p.BaselineEntries {
+			if strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.BaselineEntries[i].Path), `\`, "/")) == normPath {
+				found = true
+				if !strings.EqualFold(p.BaselineEntries[i].SHA256, newSHA) {
+					p.BaselineEntries[i].SHA256 = newSHA
+					if signer != "" {
+						p.BaselineEntries[i].Signer = signer
+					}
+					if signedValid {
+						p.BaselineEntries[i].SignedValid = true
+					}
+					p.BaselineEntries[i].UpdatedAt = now
+					changed = true
+				}
+			}
+		}
+		if !found {
+			name := strings.TrimSpace(processName)
+			if name == "" {
+				name = filepath.Base(filePath)
+			}
+			src := strings.TrimSpace(source)
+			if src == "" {
+				src = "managed_deploy"
+			}
+			p.BaselineEntries = append(p.BaselineEntries, common.AppControlBaselineEntry{
+				Path:        strings.TrimSpace(filePath),
+				Name:        name,
+				SHA256:      newSHA,
+				Signer:      strings.TrimSpace(signer),
+				SignedValid: signedValid,
+				Source:      src,
+				HostID:      strings.TrimSpace(hostID),
+				UpdatedAt:   now,
+			})
+			changed = true
+		}
+	}
+
+	if len(p.BlockedHashes) > 0 {
+		filtered := p.BlockedHashes[:0]
+		removed := false
+		for _, h := range p.BlockedHashes {
+			if strings.EqualFold(strings.TrimSpace(h), newSHA) {
+				removed = true
+				continue
+			}
+			filtered = append(filtered, h)
+		}
+		if removed {
+			p.BlockedHashes = append([]string(nil), filtered...)
+			changed = true
 		}
 	}
 
@@ -432,11 +549,9 @@ func (m *Manager) ApplyHashUpdate(hostID, filePath, oldSHA, newSHA, signer strin
 
 	if changed {
 		p.Version++
-		p.UpdatedAt = time.Now().Unix()
-		m.policy = p
-		m.saveLocked()
+		p.UpdatedAt = now
 	}
-	return p, changed
+	return changed
 }
 
 func isEphemeralBuildPath(p string) bool {

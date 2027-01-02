@@ -911,6 +911,8 @@ func main() {
 	server.apexServer = NewApexServer(server, responseServer, chClient, tlsEnabled, strings.TrimSpace(os.Getenv("SENTINEL_SIGNING_KEY")) != "", pgClient != nil)
 	appControlServer := NewAppControlServer("data", streamManager, responseServer, wsHub)
 	server.appControlServer = appControlServer
+	fleetServer.SetAppControl(appControlServer)
+	fleetServer.PreauthorizeExistingCatalog()
 	responseServer.isDrillSafeSuppress = server.predictiveServer.ShouldSuppressAutoPrevention
 	go refreshKEVFeed(threatIntelCtx, kevClient, 12*time.Hour)
 
@@ -938,11 +940,11 @@ func main() {
 	log.Println("Wazuh integration manager initialized (bidirectional SIEM/XDR 4.x & 5.x)")
 
 	server.onStreamConnected = func(hostID string) {
+		appControlServer.SyncHost(hostID)
 		fleetServer.DispatchQueuedJobsForHost(hostID)
 		maintenanceServer.SyncHost(hostID)
 		protectionServer.SyncHost(hostID)
 		_ = vpatchServer.SyncHost(hostID)
-		appControlServer.SyncHost(hostID)
 		endpointAuthMgr.SyncHost(hostID)
 	}
 

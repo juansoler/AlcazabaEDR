@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 import {
-  Package, RefreshCw, Upload, Rocket, ShieldAlert, ListChecks, Search,
+  Package, RefreshCw, Upload, Rocket, ShieldAlert, ShieldCheck, ListChecks, Search,
   Trash2, ArrowUpCircle, Plus, CheckCircle2, XCircle, Clock, Play, ChevronDown, ChevronRight
 } from 'lucide-react';
 import type {
@@ -199,7 +199,10 @@ export function SoftwareView({
       const r = await apiFetch('/fleet/packages/upload', { method: 'POST', body: fd });
       const d = await r.json().catch(() => ({}));
       if (r.ok) {
-        onNotify(`Instalador subido (SHA-256: ${String(d.package?.sha256 || '').slice(0, 12)})`, 'success');
+        const msg = d.appcontrol_preauthorized
+          ? `Instalador subido y preautorizado en Control de Apps (SHA-256: ${String(d.package?.sha256 || '').slice(0, 12)})`
+          : `Instalador subido (SHA-256: ${String(d.package?.sha256 || '').slice(0, 12)})`;
+        onNotify(msg, 'success');
         setUploadFile(null);
         if (uploadInputRef.current) uploadInputRef.current.value = '';
         setUploadMeta({ name: '', version: '', os: 'windows', silent_args: '' });
@@ -245,7 +248,10 @@ export function SoftwareView({
       });
       const d = await r.json().catch(() => ({}));
       if (r.ok) {
-        onNotify(`Despliegue "${deployModal.packageName}" creado (${d.status})`, 'success');
+        const msg = d.appcontrol_preauthorized
+          ? `Despliegue "${deployModal.packageName}" creado y preautorizado en Control de Apps (${d.status})`
+          : `Despliegue "${deployModal.packageName}" creado (${d.status})`;
+        onNotify(msg, 'success');
         setDeployModal(m => ({ ...m, open: false }));
         setSubTab('jobs');
         await loadJobs();
@@ -518,6 +524,16 @@ export function SoftwareView({
       {/* CATALOG */}
       {subTab === 'catalog' && (
         <div className="space-y-6">
+          <div className="bg-emerald-950/30 border border-emerald-800/60 rounded-xl px-4 py-3 flex items-start gap-3">
+            <ShieldCheck className="w-5 h-5 text-emerald-400 shrink-0 mt-0.5" />
+            <div className="text-xs text-emerald-100/90 leading-relaxed">
+              <span className="font-semibold text-emerald-300">Preautorización automática en Control de Apps:</span>{' '}
+              Todo instalador subido al catálogo (SHA-256) y cualquier paquete desplegado desde aquí se autoriza automáticamente
+              en las políticas de Control de Aplicaciones antes del despliegue, y los ejecutables recién instalados se legitimizan
+              al finalizar para evitar bloqueos.
+            </div>
+          </div>
+
           {/* Quick templates */}
           <div className="bg-slate-900 border border-slate-800 rounded-xl p-4 space-y-3">
             <div className="text-sm font-semibold text-white">Plantillas rápidas (1 clic al catálogo)</div>
@@ -675,7 +691,17 @@ export function SoftwareView({
                     </td>
                     <td className="p-3 text-xs">{pkg.os} • {pkg.provider}</td>
                     <td className="p-3 text-xs font-mono text-slate-300">{pkg.package_id || pkg.file_name || '-'}</td>
-                    <td className="p-3 text-xs font-mono text-slate-400">{pkg.sha256 ? `${pkg.sha256.slice(0, 12)}...` : '-'}</td>
+                    <td className="p-3 text-xs font-mono text-slate-400">
+                      {pkg.sha256 ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{pkg.sha256.slice(0, 12)}...</span>
+                          <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-950/70 border border-emerald-700/60 text-emerald-300 font-sans text-[10px] font-medium">
+                            <ShieldCheck className="w-3 h-3" />
+                            Preautorizado
+                          </span>
+                        </div>
+                      ) : '-'}
+                    </td>
                     <td className="p-3 text-right space-x-1.5 whitespace-nowrap">
                       <button
                         onClick={() => setDeployModal({

@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -10,6 +12,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"sentinel/pkg/common"
+	"sentinel/pkg/server/fleet"
 )
 
 func TestAppControlAPI_EndToEnd(t *testing.T) {
@@ -80,5 +83,102 @@ func TestAppControlAPI_EndToEnd(t *testing.T) {
 	r.ServeHTTP(wPol, httptest.NewRequest(http.MethodGet, "/api/v1/appcontrol/policy", nil))
 	if !bytes.Contains(wPol.Body.Bytes(), []byte("def456")) {
 		t.Fatalf("expected hash_updated to replace abc123 with def456, got %s", wPol.Body.String())
+	}
+}
+
+func TestFleetUploadAndDeploy_PreauthorizesAppControl(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	api := r.Group("/api/v1")
+	api.Use(func(c *gin.Context) {
+		c.Set("auth_role", RoleAdmin)
+		c.Next()
+	})
+
+	fleetMgr := fleet.NewManager(t.TempDir())
+	acSrv := NewAppControlServer(t.TempDir(), nil, nil, nil)
+	fleetSrv := NewFleetServer(fleetMgr, nil, nil, nil, "test-key")
+	fleetSrv.SetAppControl(acSrv)
+
+	// Pre-existing catalog package saved before SetAppControl / restart.
+	existingPkg, err := fleetMgr.SaveUploadedInstaller(fleet.SoftwarePackage{
+		Name: "mesh-existing",
+		OS:   "windows",
+	}, "mesh-existing.msi", bytes.NewBufferString("existing-msi-bytes"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if added := fleetSrv.PreauthorizeExistingCatalog(); added != 1 {
+		t.Fatalf("expected 1 existing catalog package pre-authorized, got %d", added)
+	}
+	foundExisting := false
+	for _, h := range acSrv.mgr.GetPolicy().AllowedHashes {
+		if h == existingPkg.SHA256 {
+			foundExisting = true
+		}
+	}
+	if !foundExisting {
+		t.Fatalf("expected existing package SHA256 %s in AllowedHashes", existingPkg.SHA256)
+	}
+
+	acSrv.SetupRoutes(api)
+	fleetSrv.SetupRoutes(api)
+
+	// Upload a new custom installer via multipart POST.
+	var body bytes.Buffer
+	writer := multipart.NewWriter(&body)
+	part, err := writer.CreateFormFile("file", "mcc-gui-windows-amd64-v1.16.0.msi")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := part.Write([]byte("fake-msi-installer-content")); err != nil {
+		t.Fatal(err)
+	}
+	_ = writer.WriteField("name", "mesh")
+	_ = writer.WriteField("os", "windows")
+	_ = writer.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/fleet/packages/upload", &body)
+	req.Header.Set("Content-Type", writer.FormDataContentType())
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("upload expected 201, got %d: %s", w.Code, w.Body.String())
+	}
+	var resp struct {
+		Package                 fleet.SoftwarePackage `json:"package"`
+		AppControlPreauthorized bool                  `json:"appcontrol_preauthorized"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.AppControlPreauthorized {
+		t.Fatalf("expected appcontrol_preauthorized=true, got %s", w.Body.String())
+	}
+	foundUploaded := false
+	for _, h := range acSrv.mgr.GetPolicy().AllowedHashes {
+		if h == resp.Package.SHA256 {
+			foundUploaded = true
+		}
+	}
+	if !foundUploaded {
+		t.Fatalf("expected uploaded SHA256 %s in AllowedHashes", resp.Package.SHA256)
+	}
+
+	// Simulate managed_deploy hash_updated event from endpoint after install finishes.
+	acSrv.HandleAgentEvent(context.Background(), nil, common.AppControlEventPayload{
+		EventID:     "evt-deploy-1",
+		HostID:      "WS-1",
+		Action:      "hash_updated",
+		Category:    "managed_deploy",
+		ProcessName: "MeshCentralClient.exe",
+		FilePath:    `C:\Program Files\MeshCentral Client\MeshCentralClient.exe`,
+		SHA256:      "installed_app_sha_001",
+		SignedValid: true,
+		Signer:      "MeshCentral",
+	})
+	pol := acSrv.mgr.GetPolicy()
+	if len(pol.BaselineEntries) != 1 || pol.BaselineEntries[0].SHA256 != "installed_app_sha_001" || pol.BaselineEntries[0].Source != "managed_deploy" {
+		t.Fatalf("expected managed_deploy BaselineEntry recorded, got %+v", pol.BaselineEntries)
 	}
 }

@@ -317,12 +317,14 @@ func executeAction(action *pb.Action) actionResult {
 		if params.Software == nil {
 			return actionFail("missing software parameters")
 		}
-		beginAuthorizedAppControlInstall()
-		defer endAuthorizedAppControlInstall()
 		req := *params.Software
 		if req.Operation == "" {
 			req.Operation = strings.TrimPrefix(strings.ToLower(action.ActionType), "software_")
 		}
+		opLower := strings.ToLower(strings.TrimSpace(req.Operation))
+		captureNew := opLower == "install" || opLower == "update"
+		snap := beginAuthorizedAppControlInstall(captureNew)
+		defer endAuthorizedAppControlInstall(snap)
 		if req.APIKey == "" {
 			req.APIKey = params.APIKey
 		}
@@ -375,8 +377,8 @@ func executeAction(action *pb.Action) actionResult {
 		}
 		return actionResult{Success: true, Message: string(raw)}
 	case "apply_os_updates":
-		beginAuthorizedAppControlInstall()
-		defer endAuthorizedAppControlInstall()
+		snap := beginAuthorizedAppControlInstall(false)
+		defer endAuthorizedAppControlInstall(snap)
 		uCtx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 		defer cancel()
 		msg, err := sysmgmt.ApplyOSUpdates(uCtx, params.Packages)

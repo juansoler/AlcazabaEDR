@@ -120,3 +120,62 @@ func TestManager_RejectsCAsAndEphemeralBuildPaths(t *testing.T) {
 		t.Fatalf("expected ephemeral go-build path rejected from SuggestedPaths, got %v", exp.SuggestedPaths)
 	}
 }
+
+func TestManager_PreauthorizeHashAndUpsertManagedDeploy(t *testing.T) {
+	m := NewManager(t.TempDir())
+
+	// Seed a host override that explicitly blocks the installer hash.
+	hp := common.DefaultAppControlPolicy()
+	hp.Mode = common.AppControlModeStrictAllowlist
+	hp.BlockedHashes = []string{"b805bf2eb7ca"}
+	if _, err := m.SetHostPolicy("WS-1", hp); err != nil {
+		t.Fatal(err)
+	}
+
+	gp := common.DefaultAppControlPolicy()
+	gp.Mode = common.AppControlModeStrictAllowlist
+	gp.BlockedHashes = []string{"b805bf2eb7ca"}
+	if _, err := m.SetPolicy(gp); err != nil {
+		t.Fatal(err)
+	}
+
+	// PreauthorizeHash must allow on global + host override and clear BlockedHashes.
+	updated, added := m.PreauthorizeHash("B805BF2EB7CA")
+	if !added {
+		t.Fatalf("expected PreauthorizeHash to report added=true")
+	}
+	if len(updated.BlockedHashes) != 0 || !containsFold(updated.AllowedHashes, "b805bf2eb7ca") {
+		t.Fatalf("expected global policy updated, got %+v", updated)
+	}
+	eff := m.EffectivePolicy("WS-1")
+	if len(eff.BlockedHashes) != 0 || !containsFold(eff.AllowedHashes, "b805bf2eb7ca") {
+		t.Fatalf("expected host override updated, got %+v", eff)
+	}
+
+	// Second call is idempotent (no version bump).
+	verBefore := m.GetPolicy().Version
+	if _, addedAgain := m.PreauthorizeHash("b805bf2eb7ca"); addedAgain {
+		t.Fatalf("expected idempotent PreauthorizeHash to return added=false")
+	}
+	if m.GetPolicy().Version != verBefore {
+		t.Fatalf("expected policy version unchanged on idempotent preauthorize")
+	}
+
+	// UpsertHashUpdate for a brand-new managed_deploy executable creates a BaselineEntry.
+	p, changed := m.UpsertHashUpdate("WS-1", `C:\Program Files\Mesh\mesh.exe`, "mesh.exe", "", "mesh_sha_v1", "Mesh Corp", true, "managed_deploy")
+	if !changed {
+		t.Fatalf("expected UpsertHashUpdate to insert new entry")
+	}
+	if len(p.BaselineEntries) != 1 || p.BaselineEntries[0].Source != "managed_deploy" || p.BaselineEntries[0].SHA256 != "mesh_sha_v1" {
+		t.Fatalf("unexpected BaselineEntries: %+v", p.BaselineEntries)
+	}
+	if !containsFold(p.AllowedHashes, "mesh_sha_v1") {
+		t.Fatalf("expected mesh_sha_v1 in AllowedHashes: %+v", p.AllowedHashes)
+	}
+
+	// Subsequent update refreshes the existing BaselineEntry in place.
+	p2, changed2 := m.UpsertHashUpdate("WS-1", `C:\Program Files\Mesh\mesh.exe`, "mesh.exe", "mesh_sha_v1", "mesh_sha_v2", "Mesh Corp", true, "baseline_update")
+	if !changed2 || len(p2.BaselineEntries) != 1 || p2.BaselineEntries[0].SHA256 != "mesh_sha_v2" {
+		t.Fatalf("expected in-place update to mesh_sha_v2, got %+v", p2.BaselineEntries)
+	}
+}

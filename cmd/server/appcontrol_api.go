@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/gin-gonic/gin"
@@ -74,6 +75,37 @@ func (a *AppControlServer) SyncAllConnected() int {
 	return len(hosts)
 }
 
+// PreauthorizeInstaller adds sha256 (when non-empty) to the global and host
+// override Application Control policies and syncs either all connected hosts
+// (when syncAll is true and the hash was newly added) or the specified targetHosts.
+func (a *AppControlServer) PreauthorizeInstaller(sha256 string, targetHosts []string, syncAll bool) (bool, int) {
+	if a == nil || a.mgr == nil {
+		return false, 0
+	}
+	added := false
+	if strings.TrimSpace(sha256) != "" {
+		_, added = a.mgr.PreauthorizeHash(sha256)
+	}
+	synced := 0
+	if syncAll {
+		if added {
+			synced = a.SyncAllConnected()
+		}
+		return added, synced
+	}
+	seen := make(map[string]bool, len(targetHosts))
+	for _, hostID := range targetHosts {
+		hostID = strings.TrimSpace(hostID)
+		if hostID == "" || seen[hostID] {
+			continue
+		}
+		seen[hostID] = true
+		a.SyncHost(hostID)
+		synced++
+	}
+	return added, synced
+}
+
 // HandleAgentEvent records an endpoint block/audit/hash_updated event, pushes it
 // over WebSocket, auto-refreshes policy hashes on verified updates, and publishes
 // threat alerts for blocked/audited executions.
@@ -83,7 +115,7 @@ func (a *AppControlServer) HandleAgentEvent(ctx context.Context, server *Server,
 	}
 	a.mgr.RecordEvent(ev)
 	if ev.Action == "hash_updated" && ev.SHA256 != "" {
-		a.mgr.ApplyHashUpdate(ev.HostID, ev.FilePath, ev.OldSHA256, ev.SHA256, ev.Signer)
+		a.mgr.UpsertHashUpdate(ev.HostID, ev.FilePath, ev.ProcessName, ev.OldSHA256, ev.SHA256, ev.Signer, ev.SignedValid, ev.Category)
 		if a.wsHub != nil {
 			a.wsHub.BroadcastEvent(map[string]interface{}{
 				"type":  "appcontrol_event",
