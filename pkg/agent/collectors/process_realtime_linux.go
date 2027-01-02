@@ -117,6 +117,8 @@ func (c *ProcessCollector) handleLinuxExec(ctx context.Context, pid uint32, even
 		created = time.Now().Unix()
 	}
 
+	isContainer := detectLinuxContainerProcess(int(pid), exe)
+
 	entry := ProcessEntry{
 		Name:            comm,
 		ProcessID:       pid,
@@ -125,6 +127,7 @@ func (c *ProcessCollector) handleLinuxExec(ctx context.Context, pid uint32, even
 		CommandLine:     cmdline,
 		CreateTime:      created,
 		SessionID:       int(session),
+		IsContainer:     isContainer,
 	}
 
 	byPID, fresh := c.recordRealtimeEntry(entry)
@@ -134,6 +137,9 @@ func (c *ProcessCollector) handleLinuxExec(ctx context.Context, pid uint32, even
 
 	data := c.describe(entry, byPID, false)
 	if cgroupRaw, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid)); err == nil {
+		if IsContainerCgroup(string(cgroupRaw)) {
+			data.IsContainer = true
+		}
 		if rt, cid := ParseCgroupContainer(string(cgroupRaw)); rt != "" && cid != "" {
 			if data.Username == "" || data.Username == unknownUser {
 				data.Username = fmt.Sprintf("%s:%s", rt, cid)

@@ -9,7 +9,50 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 )
+
+var (
+	selfNSOnce sync.Once
+	selfPidNS  string
+	selfMntNS  string
+)
+
+func loadSelfNamespaces() {
+	selfNSOnce.Do(func() {
+		selfPidNS, _ = os.Readlink("/proc/self/ns/pid")
+		selfMntNS, _ = os.Readlink("/proc/self/ns/mnt")
+	})
+}
+
+// detectLinuxContainerProcess determines whether pid runs inside a container
+// while /proc/<pid> is still alive. It checks PID namespace divergence first,
+// then cgroup membership, and finally mount-namespace paths absent on the host.
+func detectLinuxContainerProcess(pid int, exe string) bool {
+	if pid <= 0 {
+		return false
+	}
+	loadSelfNamespaces()
+	if selfPidNS != "" {
+		if pidNS, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/pid", pid)); err == nil && pidNS != "" && pidNS != selfPidNS {
+			return true
+		}
+	}
+	if cg, err := os.ReadFile(fmt.Sprintf("/proc/%d/cgroup", pid)); err == nil && IsContainerCgroup(string(cg)) {
+		return true
+	}
+	if exe != "" && selfMntNS != "" {
+		if mntNS, err := os.Readlink(fmt.Sprintf("/proc/%d/ns/mnt", pid)); err == nil && mntNS != "" && mntNS != selfMntNS {
+			cleanExe := strings.TrimSuffix(exe, " (deleted)")
+			if cleanExe != "" {
+				if _, err := os.Stat(cleanExe); os.IsNotExist(err) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
 
 // clockTicks is USER_HZ, the unit of the process start time in /proc/<pid>/stat.
 const clockTicks = 100
@@ -51,6 +94,8 @@ func (c *ProcessCollector) getProcessesNative() ([]ProcessEntry, error) {
 			comm = filepath.Base(strings.TrimSuffix(exe, " (deleted)"))
 		}
 
+		isContainer := detectLinuxContainerProcess(pid, exe)
+
 		procs = append(procs, ProcessEntry{
 			Name:            comm,
 			ProcessID:       uint32(pid),
@@ -59,6 +104,7 @@ func (c *ProcessCollector) getProcessesNative() ([]ProcessEntry, error) {
 			CommandLine:     cmdline,
 			CreateTime:      bootTime + startTime/clockTicks,
 			SessionID:       int(session),
+			IsContainer:     isContainer,
 		})
 	}
 

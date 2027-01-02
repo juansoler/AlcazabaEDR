@@ -33,6 +33,9 @@ type ProcessData struct {
 	// Baseline marks the processes that were already running when the agent
 	// started (first snapshot), as opposed to processes created afterwards.
 	Baseline bool `json:"baseline"`
+	// IsContainer reports whether the process ran inside a container namespace
+	// (captured while /proc/<pid> was still alive on Linux).
+	IsContainer bool `json:"is_container,omitempty"`
 }
 
 // ProcessEntry is one row of a process snapshot. The platform-specific code
@@ -45,6 +48,7 @@ type ProcessEntry struct {
 	CommandLine     string
 	CreateTime      int64 // Unix seconds, 0 when unknown
 	SessionID       int   // 0 when unknown
+	IsContainer     bool
 }
 
 // ProcessLookup resolves a PID to its executable using the latest snapshot.
@@ -239,6 +243,14 @@ func newProcessData(p ProcessEntry, byPID map[uint32]ProcessEntry, baseline bool
 		ParentID:    int(p.ParentProcessID),
 		CreateTime:  p.CreateTime,
 		Baseline:    baseline,
+		IsContainer: p.IsContainer,
+	}
+	if !data.IsContainer && p.ParentProcessID != 0 {
+		if parent, ok := byPID[p.ParentProcessID]; ok && parent.IsContainer {
+			if p.CreateTime == 0 || parent.CreateTime <= p.CreateTime {
+				data.IsContainer = true
+			}
+		}
 	}
 	parentName, parentPath := resolveParent(p, byPID)
 	data.ParentPath = parentPath

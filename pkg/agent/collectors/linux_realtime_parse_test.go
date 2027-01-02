@@ -62,3 +62,50 @@ func TestParseCgroupContainer(t *testing.T) {
 		})
 	}
 }
+
+func TestIsContainerCgroup(t *testing.T) {
+	tests := []struct {
+		name    string
+		content string
+		want    bool
+	}{
+		{"proxmox lxc nested docker", "0::/lxc.payload.110/ns/system.slice/docker-abc123def456.scope", true},
+		{"proxmox lxc direct", "0::/lxc/110/system.slice/ssh.service", true},
+		{"pve container marker", "0::/pve-container/101", true},
+		{"machine slice", "0::/machine.slice/libpod-123456.scope", true},
+		{"host ssh service", "0::/system.slice/ssh.service", false},
+		{"host user slice", "0::/user.slice/user-1000.slice/session-1.scope", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := IsContainerCgroup(tt.content); got != tt.want {
+				t.Fatalf("IsContainerCgroup(%q) = %v, want %v", tt.content, got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcessData_IsContainerPropagation(t *testing.T) {
+	byPID := map[uint32]ProcessEntry{
+		100: {ProcessID: 100, Name: "containerd-shim", CreateTime: 1000, IsContainer: true},
+		200: {ProcessID: 200, Name: "recycled-parent", CreateTime: 5000, IsContainer: true},
+	}
+
+	// Direct flag preserved.
+	direct := newProcessData(ProcessEntry{ProcessID: 10, Name: "watchtower", IsContainer: true}, nil, false)
+	if !direct.IsContainer {
+		t.Fatalf("expected direct IsContainer=true preserved")
+	}
+
+	// Inherited from older container parent.
+	inherited := newProcessData(ProcessEntry{ProcessID: 101, ParentProcessID: 100, CreateTime: 1005, Name: "watchtower"}, byPID, false)
+	if !inherited.IsContainer {
+		t.Fatalf("expected IsContainer inherited from older container parent")
+	}
+
+	// Not inherited when candidate parent is younger (PID recycled).
+	recycled := newProcessData(ProcessEntry{ProcessID: 201, ParentProcessID: 200, CreateTime: 2000, Name: "hostproc"}, byPID, false)
+	if recycled.IsContainer {
+		t.Fatalf("expected IsContainer NOT inherited from younger recycled parent PID")
+	}
+}

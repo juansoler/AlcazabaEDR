@@ -133,8 +133,30 @@ func TestEngine_StrictAllowlistAllowsLinuxSystemAndContainers(t *testing.T) {
 	if !ParseLinuxCgroupIsContainer("0::/system.slice/docker-0123456789abcdef.scope\n") {
 		t.Fatalf("expected Docker cgroup to be recognized as container")
 	}
+	if !ParseLinuxCgroupIsContainer("0::/lxc.payload.110/ns/system.slice/docker-0123456789abcdef.scope\n") {
+		t.Fatalf("expected Proxmox LXC payload cgroup to be recognized as container")
+	}
 	if ParseLinuxCgroupIsContainer("0::/user.slice/user-1000.slice/session-1.scope\n") {
 		t.Fatalf("expected host user slice NOT to be recognized as container")
+	}
+
+	// Watchtower healthcheck inside container must be allowed under BOTH block_untrusted and strict_allowlist.
+	for _, mode := range []string{common.AppControlModeBlockUntrusted, common.AppControlModeStrictAllowlist} {
+		mp := common.DefaultAppControlPolicy()
+		mp.Mode = mode
+		if err := eng.SetPolicy(mp); err != nil {
+			t.Fatal(err)
+		}
+		dec := eng.Evaluate(ProcessCandidate{
+			PID: 15, ProcessName: "watchtower", FilePath: "/watchtower",
+			CommandLine: "/watchtower --health-check", IsContainer: true, OS: "linux",
+		})
+		if !dec.Allowed {
+			t.Fatalf("expected container /watchtower healthcheck ALLOWED in mode=%s, got %+v", mode, dec)
+		}
+	}
+	if err := eng.SetPolicy(p); err != nil {
+		t.Fatal(err)
 	}
 
 	allowed := []ProcessCandidate{

@@ -542,6 +542,7 @@ func ParseLinuxCgroupIsContainer(content string) bool {
 	for _, marker := range []string{
 		"docker", "containerd", "kubepods", "libpod", "podman",
 		"lxc", "crio", "cri-containerd", "pve-container",
+		"machine.slice", "lxc.payload",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

@@ -257,7 +257,7 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 		User:        d.Username,
 		SHA256:      d.Hash,
 		OS:          runtime.GOOS,
-		IsContainer: appcontrol.IsContainerProcess(uint32(d.ID)),
+		IsContainer: d.IsContainer || appcontrol.IsContainerProcess(uint32(d.ID)),
 	}
 	if runtime.GOOS == "windows" && resolvedPath != "" {
 		meta := lookupExeMeta(resolvedPath)
@@ -300,11 +300,13 @@ func enforceAppControlOnProcess(d *collectors.ProcessData) {
 			_ = killPID(uint32(d.ID))
 		}
 		if policy.AutoQuarantineBlocked && resolvedPath != "" {
-			actionTaken = "quarantined"
-			go func(p string) {
-				time.Sleep(50 * time.Millisecond)
-				_ = quarantineFileWithMeta(p, "Cuarentena automática por Control de Aplicaciones", "appcontrol")
-			}(resolvedPath)
+			if _, err := os.Stat(resolvedPath); err == nil {
+				actionTaken = "quarantined"
+				go func(p string) {
+					time.Sleep(50 * time.Millisecond)
+					_ = quarantineFileWithMeta(p, "Cuarentena automática por Control de Aplicaciones", "appcontrol")
+				}(resolvedPath)
+			}
 		}
 		if sharedApex.bpf != nil && resolvedPath != "" {
 			sharedApex.bpf.BlockExecPath(resolvedPath)
